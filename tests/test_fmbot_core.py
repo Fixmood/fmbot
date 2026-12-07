@@ -121,3 +121,20 @@ def test_autonomy_heartbeat_triggers_due_goal_and_notifies(tmp_path: Path):
     assert notified == ["巡检完毕，指标正常。"]
     updated = [x for x in store.list_goals() if x["id"] == g["id"]][0]
     assert updated["last_run_at"] > 0
+
+
+def test_onebot_split_proxy_claiming(tmp_path: Path):
+    from fmbot.onebot import OneBotClient, _format_onebot_msg
+    cfg = BotConfig(bot_qq="3471095459", owner_ids=["2822751355"], active_users=["2822751355"], active_groups=["999999"])
+    vault = CredentialVault()
+    store = StateStore(tmp_path / "fmbot.db")
+    forge = SkillForge(tmp_path / "skills", tmp_path / "ws")
+    tools = ToolRegistry(cfg, vault, store, forge)
+    react = ReactEngine(cfg, vault, store, MockLLM([]), tools)
+    ob = OneBotClient(cfg, vault, react)
+
+    assert ob.is_claimed_event({"post_type": "message", "message_type": "private", "user_id": 2822751355}) is True
+    assert ob.is_claimed_event({"post_type": "message", "message_type": "private", "user_id": 11111111}) is False
+    assert ob.is_claimed_event({"post_type": "message", "message_type": "group", "group_id": 999999, "user_id": 123}) is True
+    assert ob.is_claimed_event({"post_type": "message", "message_type": "group", "group_id": 776227233, "user_id": 2822751355}) is False
+    assert _format_onebot_msg("看图 [image] http://172.20.0.1/a.jpg") == "看图 [CQ:image,file=http://172.20.0.1/a.jpg]"

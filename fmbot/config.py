@@ -55,6 +55,8 @@ class BotConfig:
     onebot_ws_url: str = "ws://172.20.0.2:3001/"
     onebot_http_url: str = "http://172.20.0.2:3000"
     onebot_enabled: bool = False
+    proxy_enabled: bool = True
+    proxy_port: int = 18801
     autonomy_enabled: bool = True
     autonomy_interval_sec: int = 900
     require_approval_for_forge: bool = False
