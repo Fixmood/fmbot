@@ -12,8 +12,12 @@ from .config import BotConfig, CredentialVault
 from .react import ReactEngine
 
 
+def _format_onebot_msg(text: str) -> str:
+    return re.sub(r"\[image\]\s*(https?://\S+|file://\S+)", r"[CQ:image,file=\1]", text or "").strip()
+
+
 def _split_humanlike_chunks(text: str) -> list[str]:
-    clean = (text or "").strip()
+    clean = _format_onebot_msg(text)
     if not clean:
         return []
     # Preserve multi-line markdown lists/code as single block
