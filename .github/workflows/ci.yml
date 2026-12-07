@@ -1,0 +1,20 @@
+name: FMBot CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install websockets pytest
+      - run: python3 ops/check_secrets.py
+      - run: python3 -m py_compile $(find fmbot tests ops -name "*.py")
+      - run: pytest -v

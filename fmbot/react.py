@@ -1,0 +1,133 @@
+"""Native asynchronous ReAct autonomous decision engine."""
+from __future__ import annotations
+
+import json
+import time
+
+from .config import BotConfig, CredentialVault
+from .llm import LLMRouter
+from .store import StateStore
+from .tools import ToolRegistry
+
+
+SYSTEM_BASE = """你是 FM，运行在独立原生 Agent 内核 `fmbot` 上的自主智能体（具备 Muse 式自主规划、沙箱探索与自主造工具能力）。
+
+核心行为准则：
+1. 主动思考与组合工具：需要事实、网页、实时信息或计算验证时，优先直接调用合适的工具。如果现有工具里没有能直接解决的接口，你可以使用 `run_python` 在沙箱里现写代码验证，或用 `forge_skill` 把可复用的新能力沉淀成长期技能。
+2. 严禁虚构结果：只根据工具真实返回作答；若失败，说明报错并换一种方法再试一次，不要编造。
+3. 凭据边界：所有密钥均由可信网关层自动注入并对外输出脱敏，禁止在沙箱代码里试图读取任何系统配置或密码文件。
+4. 回答简洁、口吻自然接地气，不输出多余系统说教。"""
+
+
+class ReactEngine:
+    def __init__(self, cfg: BotConfig, vault: CredentialVault, store: StateStore, llm: LLMRouter, tools: ToolRegistry):
+        self.cfg = cfg
+        self.vault = vault
+        self.store = store
+        self.llm = llm
+        self.tools = tools
+
+    def _build_system_prompt(self, is_owner: bool, extra_ctx: str = "") -> str:
+        goals = self.store.list_goals("active")
+        skills = self.tools.forge.list_skills()
+        parts = [SYSTEM_BASE]
+        if skills:
+            parts.append("当前已自主沉淀的自定义技能：" + ", ".join(s["name"] for s in skills[:12]))
+        if goals:
+            parts.append("当前活跃盯梢目标：" + " | ".join(f"{g['id']}:{g['title']}" for g in goals[:6]))
+        parts.append(f"当前调用身份：{'主人(Owner，全权开放)' if is_owner else '普通群友(只读/安全工具)'}")
+        if extra_ctx:
+            parts.append(extra_ctx)
+        return "\n\n".join(parts)
+
+    def run(
+        self,
+        user_text: str,
+        conv_key: str = "api_default",
+        is_owner: bool = False,
+        source: str = "api",
+        max_turns: int = 10,
+        tier: str = "smart",
+        extra_ctx: str = "",
+        approved: bool = False,
+    ) -> dict:
+        t0 = time.time()
+        history = self.store.recent_messages(conv_key, limit=10)
+        messages: list[dict] = [{"role": "system", "content": self._build_system_prompt(is_owner, extra_ctx=extra_ctx)}]
+        for h in history:
+            r = "assistant" if h["role"] == "assistant" else "user"
+            messages.append({"role": r, "content": h["content"]})
+        messages.append({"role": "user", "content": user_text})
+
+        steps_trace: list[dict] = []
+        provider_used = ""
+        final_answer = ""
+
+        for turn in range(1, max(1, int(max_turns)) + 1):
+            # Dynamically refresh tool schemas each turn so newly forged SkillForge tools become callable immediately
+            tool_schemas = self.tools.openai_schemas(is_owner=is_owner)
+            resp = self.llm.chat(messages, tools=tool_schemas, tier=tier)
+            if not resp.get("ok"):
+                final_answer = f"模型调用暂不可用：{resp.get('error') or 'unknown error'}"
+                steps_trace.append({"turn": turn, "error": resp.get("error")})
+                break
+
+            provider_used = str(resp.get("provider") or provider_used)
+            content = str(resp.get("content") or "").strip()
+            tool_calls = resp.get("tool_calls") or []
+
+            if not tool_calls:
+                final_answer = content or "已完成。"
+                break
+
+            # Append assistant tool call request message
+            messages.append({
+                "role": "assistant",
+                "content": content,
+                "tool_calls": [
+                    {
+                        "id": tc["id"],
+                        "type": "function",
+                        "function": {"name": tc["name"], "arguments": json.dumps(tc["arguments"], ensure_ascii=False)},
+                    }
+                    for tc in tool_calls
+                ],
+            })
+
+            for tc in tool_calls:
+                tname = tc["name"]
+                targs = tc["arguments"]
+                tres = self.tools.execute(
+                    tname,
+                    targs,
+                    ctx={"is_owner": is_owner, "source": source, "conv_key": conv_key, "approved": approved},
+                )
+                steps_trace.append({
+                    "turn": turn,
+                    "tool": tname,
+                    "args": targs,
+                    "ok": bool(tres.get("ok")),
+                    "preview": self.vault.redact(json.dumps(tres, ensure_ascii=False)[:400]),
+                })
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": tc["id"],
+                    "name": tname,
+                    "content": self.vault.redact(json.dumps(tres, ensure_ascii=False)[:4000]),
+                })
+        else:
+            final_answer = content or "已达到单轮最大自主思考步数限制。"
+
+        final_answer = self.vault.redact(final_answer)
+        dur_ms = int((time.time() - t0) * 1000)
+        self.store.add_message(conv_key, "user" if not is_owner else "owner", "user", user_text)
+        self.store.add_message(conv_key, "fmbot", "assistant", final_answer)
+        trace_id = self.store.record_trace(source, conv_key, user_text, steps_trace, final_answer, provider_used, dur_ms)
+        return {
+            "ok": True,
+            "trace_id": trace_id,
+            "provider": provider_used,
+            "steps": steps_trace,
+            "answer": final_answer,
+            "duration_ms": dur_ms,
+        }

@@ -1,0 +1,123 @@
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+from fmbot.autonomy import AutonomyEngine
+from fmbot.config import BotConfig, CredentialVault
+from fmbot.llm import is_quota_error
+from fmbot.react import ReactEngine
+from fmbot.sandbox import run_python_sandbox
+from fmbot.skill_forge import SkillForge
+from fmbot.store import StateStore
+from fmbot.tools import ToolRegistry
+
+
+class MockLLM:
+    def __init__(self, script: list[dict]):
+        self.script = list(script)
+        self.calls: list[dict] = []
+
+    def chat(self, messages, tools=None, tier="smart", timeout_s=75.0):
+        self.calls.append({"messages": messages, "tools": tools, "tier": tier})
+        if self.script:
+            return self.script.pop(0)
+        return {"ok": True, "provider": "mock", "content": "done", "tool_calls": []}
+
+
+def test_credential_redaction_and_sandbox_isolation(tmp_path: Path):
+    vault = CredentialVault(deepseek_api_key=("sk-" + "dummykey1234567890abcdef"), tavily_keys=[("tvly-" + "dummytoken1234567890")])
+    masked = vault.redact(f"leak {'sk-' + 'dummykey1234567890abcdef'} and {'tvly-' + 'dummytoken1234567890'}")
+    assert "dummykey1234567890" not in masked
+    assert "dummytoken1234567890" not in masked
+
+    # Sandbox must not inherit secrets and must block reading legacy config.toml
+    r_env = run_python_sandbox("import os; print(sorted(os.environ.keys()))", tmp_path)
+    assert r_env["ok"] is True
+    assert "DEEPSEEK" not in r_env["stdout"]
+
+    r_blk = run_python_sandbox("open('/opt/fm-cosmobot/runtime/config.toml').read()", tmp_path)
+    assert r_blk["ok"] is False
+    assert "Blocked" in r_blk["error"]
+
+
+def test_quota_detector_avoids_qq_429_false_positive():
+    assert is_quota_error('[[TOOL_CALL:{"name":"qq_like_max","arguments":{"user_id":"2433321429"}}]]') is False
+    assert is_quota_error("HTTP Error 429: Too Many Requests") is True
+
+
+def test_skill_forge_approval_and_hot_execution(tmp_path: Path):
+    cfg = BotConfig(require_approval_for_forge=True)
+    vault = CredentialVault()
+    store = StateStore(tmp_path / "fmbot.db")
+    forge = SkillForge(tmp_path / "skills", tmp_path / "ws")
+
+    skill_code = '''
+def run(args: dict):
+    a = int(args.get("a", 0))
+    b = int(args.get("b", 0))
+    return {"sum": a + b}
+'''
+    # Simulate ReAct: turn 1 calls forge_skill -> creates pending approval -> turn 2 replies
+    llm = MockLLM([
+        {
+            "ok": True,
+            "provider": "mock",
+            "content": "",
+            "tool_calls": [{
+                "id": "c1",
+                "name": "forge_skill",
+                "arguments": {
+                    "name": "add_numbers",
+                    "description": "Add two integers",
+                    "parameters": {"type": "object", "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}}},
+                    "code": skill_code,
+                    "test_args": {"a": 2, "b": 3},
+                },
+            }],
+        },
+        {"ok": True, "provider": "mock", "content": "已生成工具 add_numbers 并提交审批。", "tool_calls": []},
+    ])
+    tools = ToolRegistry(cfg, vault, store, forge)
+    react = ReactEngine(cfg, vault, store, llm, tools)
+    res = react.run("帮我造一个加法工具", is_owner=True, source="test")
+    assert res["ok"] is True
+    assert "add_numbers" in res["answer"]
+
+    pending = store.list_approvals("pending")
+    assert len(pending) == 1
+    assert pending[0]["kind"] == "forge_skill"
+
+    # Owner approves -> save_skill makes it immediately callable as a native schema tool
+    dec = store.decide_approval(pending[0]["id"], True)
+    p = dec["payload"]
+    saved = forge.save_skill(p["name"], p["description"], p["parameters"], p["code"], test_args=p["test_args"])
+    assert saved["ok"] is True
+
+    schemas = [s["function"]["name"] for s in tools.openai_schemas(is_owner=False)]
+    assert "add_numbers" in schemas
+    exec_res = tools.execute("add_numbers", {"a": 17, "b": 25}, ctx={"is_owner": False})
+    assert exec_res["ok"] is True
+    assert json.loads(exec_res["stdout"]) == {"sum": 42}
+
+
+def test_autonomy_heartbeat_triggers_due_goal_and_notifies(tmp_path: Path):
+    cfg = BotConfig(autonomy_enabled=True)
+    vault = CredentialVault()
+    store = StateStore(tmp_path / "fmbot.db")
+    forge = SkillForge(tmp_path / "skills", tmp_path / "ws")
+    g = store.add_goal("巡检测试", "检查某数据状态并决定是否通知主人", interval_min=30)
+
+    notified: list[str] = []
+    llm = MockLLM([{"ok": True, "provider": "mock", "content": "NOTIFY:巡检完毕，指标正常。", "tool_calls": []}])
+    tools = ToolRegistry(cfg, vault, store, forge)
+    react = ReactEngine(cfg, vault, store, llm, tools)
+    auto = AutonomyEngine(cfg, store, react, notify_cb=lambda m: notified.append(m))
+
+    res = auto.tick(force=True)
+    assert res["ok"] is True
+    assert res["notified"] is True
+    assert notified == ["巡检完毕，指标正常。"]
+    updated = [x for x in store.list_goals() if x["id"] == g["id"]][0]
+    assert updated["last_run_at"] > 0

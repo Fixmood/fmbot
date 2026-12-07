@@ -1,0 +1,156 @@
+"""Unified LLM client with native OpenAI tool_calls & multi-provider failover."""
+from __future__ import annotations
+
+import json
+import re
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
+
+from .config import BotConfig, CredentialVault
+
+
+def is_quota_error(text: str) -> bool:
+    raw = text or ""
+    if "[[TOOL_CALL:" in raw or '"tool_calls"' in raw:
+        return False
+    low = raw.lower()
+    if re.search(
+        r"(?:http|status|code|error|rate|too\s*many|resource|quota)[^\n]{0,24}\b429\b|\b429\s*(?:too\s*many|rate|limit|error|exhausted)",
+        low,
+    ):
+        return True
+    return any(k in low for k in ("quota reached", "resource_exhausted", "rate limit", "too many requests", "insufficient_quota"))
+
+
+def _normalize_json_tool_calls(content: str) -> tuple[str, list[dict]]:
+    """Extract structured tool calls when a bridge returns inline JSON or [[TOOL_CALL:...]] blocks."""
+    calls: list[dict] = []
+    txt = (content or "").strip()
+
+    # 1) Legacy/bridge [[TOOL_CALL:{...}]]
+    for idx, m in enumerate(re.finditer(r"\[\[TOOL_CALL:(\{[\s\S]*?\})\]\]", txt), 1):
+        try:
+            obj = json.loads(m.group(1))
+            name = str(obj.get("name") or "").strip()
+            args = obj.get("arguments") or {}
+            if isinstance(args, str):
+                args = json.loads(args)
+            if name:
+                calls.append({"id": f"call_{idx}", "name": name, "arguments": args if isinstance(args, dict) else {}})
+        except Exception:
+            pass
+    if calls:
+        cleaned = re.sub(r"\[\[TOOL_CALL:\{[\s\S]*?\}\]\]", "", txt).strip()
+        return cleaned, calls
+
+    # 2) Explicit JSON tool_call object
+    m_obj = re.match(r"^```(?:json)?\s*(\{[\s\S]*\})\s*```$", txt)
+    cand = m_obj.group(1) if m_obj else txt
+    if cand.startswith("{") and '"tool_call"' in cand:
+        try:
+            obj = json.loads(cand)
+            tc = obj.get("tool_call")
+            if isinstance(tc, dict) and tc.get("name"):
+                args = tc.get("arguments") or {}
+                if isinstance(args, str):
+                    args = json.loads(args)
+                return "", [{"id": "call_1", "name": str(tc["name"]), "arguments": args if isinstance(args, dict) else {}}]
+        except Exception:
+            pass
+    return txt, []
+
+
+class LLMRouter:
+    def __init__(self, cfg: BotConfig, vault: CredentialVault):
+        self.cfg = cfg
+        self.vault = vault
+
+    def _provider_chain(self, tier: str = "smart") -> list[tuple[str, str, str, str]]:
+        # (name, url, api_key, model)
+        ds_model = "deepseek-chat"
+        agy_model = "gemini-4-hydrogen-low" if tier == "fast" else "gemini-4-hydrogen-medium"
+        chain_map = {
+            "agy": [
+                ("agy", self.cfg.agy_url.rstrip("/") + "/v1/chat/completions", "", agy_model),
+                ("codex", self.cfg.codex_url.rstrip("/") + "/v1/chat/completions", self.vault.codex_api_key, "gpt-6.2-sol"),
+                ("deepseek", self.cfg.deepseek_url.rstrip("/") + "/v1/chat/completions", self.vault.deepseek_api_key, ds_model),
+            ],
+            "deepseek": [
+                ("deepseek", self.cfg.deepseek_url.rstrip("/") + "/v1/chat/completions", self.vault.deepseek_api_key, ds_model),
+                ("codex", self.cfg.codex_url.rstrip("/") + "/v1/chat/completions", self.vault.codex_api_key, "gpt-6.2-sol"),
+                ("agy", self.cfg.agy_url.rstrip("/") + "/v1/chat/completions", "", agy_model),
+            ],
+            "codex": [
+                ("codex", self.cfg.codex_url.rstrip("/") + "/v1/chat/completions", self.vault.codex_api_key, "gpt-6.2-sol"),
+                ("deepseek", self.cfg.deepseek_url.rstrip("/") + "/v1/chat/completions", self.vault.deepseek_api_key, ds_model),
+                ("agy", self.cfg.agy_url.rstrip("/") + "/v1/chat/completions", "", agy_model),
+            ],
+        }
+        chain = chain_map.get(self.cfg.primary_provider, chain_map["agy"])
+        return [(n, u, k, m) for (n, u, k, m) in chain if (n == "agy" or bool(k))]
+
+    def chat(
+        self,
+        messages: list[dict],
+        tools: list[dict] | None = None,
+        tier: str = "smart",
+        timeout_s: float = 75.0,
+    ) -> dict:
+        errors: list[str] = []
+        for pname, url, api_key, model in self._provider_chain(tier):
+            payload: dict = {
+                "model": model,
+                "messages": messages,
+                "temperature": 0.4 if tier == "smart" else 0.2,
+                "stream": False,
+            }
+            if tools:
+                payload["tools"] = tools
+                payload["tool_choice"] = "auto"
+            headers = {"Content-Type": "application/json"}
+            if pname == "agy":
+                headers["X-FM-Raw"] = "1"
+            if api_key:
+                headers["Authorization"] = f"Bearer {api_key}"
+            req = Request(url, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"), headers=headers, method="POST")
+            try:
+                with urlopen(req, timeout=timeout_s) as resp:
+                    raw = json.loads(resp.read().decode("utf-8", errors="replace"))
+                msg = (((raw.get("choices") or [{}])[0]).get("message") or {})
+                content = str(msg.get("content") or "")
+                raw_tcs = msg.get("tool_calls") or []
+                parsed_tcs: list[dict] = []
+                if isinstance(raw_tcs, list) and raw_tcs:
+                    for i, tc in enumerate(raw_tcs, 1):
+                        fn = tc.get("function") if isinstance(tc, dict) else {}
+                        name = str((fn or {}).get("name") or "").strip()
+                        raw_args = (fn or {}).get("arguments")
+                        try:
+                            args = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
+                        except Exception:
+                            args = {}
+                        if name:
+                            parsed_tcs.append({
+                                "id": str(tc.get("id") or f"call_{i}"),
+                                "name": name,
+                                "arguments": args if isinstance(args, dict) else {},
+                            })
+                if not parsed_tcs and content:
+                    content, parsed_tcs = _normalize_json_tool_calls(content)
+                return {
+                    "ok": True,
+                    "provider": f"{pname}:{model}",
+                    "content": content,
+                    "tool_calls": parsed_tcs,
+                }
+            except HTTPError as he:
+                body = ""
+                try:
+                    body = he.read().decode("utf-8", errors="replace")[:300]
+                except Exception:
+                    pass
+                errors.append(f"{pname}: HTTP {he.code} {body}")
+            except (URLError, Exception) as exc:
+                errors.append(f"{pname}: {exc}")
+
+        return {"ok": False, "provider": "none", "content": "", "tool_calls": [], "error": " | ".join(errors)}

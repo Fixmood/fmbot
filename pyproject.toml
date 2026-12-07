@@ -1,0 +1,12 @@
+[project]
+name = "fmbot"
+version = "0.1.0"
+description = "Autonomous Muse-style AI Agent runtime with self-forged tools, sandboxed browser/code execution, and OneBot v11 gateway."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+  "websockets>=12.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
