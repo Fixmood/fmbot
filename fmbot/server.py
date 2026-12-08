@@ -51,6 +51,7 @@ def create_http_server(
                     "humanlike_scopes": tools.humanlike.all_scopes(),
                     "matrix_enabled": cfg.matrix_enabled,
                     "matrix_active_rooms": cfg.matrix_active_rooms,
+                    "matrix_qq_bridges": cfg.matrix_qq_bridges,
                 })
                 return
             if self.path.startswith("/v1/reflections"):

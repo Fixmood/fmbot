@@ -249,3 +249,43 @@ def test_self_improve_and_skill_upgrade(tmp_path: Path):
 
     refs = forge.recent_reflections(5)
     assert any("ping_tool" in item["lesson"] for item in refs)
+
+
+def test_matrix_to_qq_bridge_mirror_and_echo_guard(tmp_path: Path):
+    import asyncio
+    from fmbot.matrix import MatrixClient
+
+    sent_qq: list[tuple[str, dict]] = []
+
+    class FakeOneBot:
+        async def send_action(self, action: str, params: dict):
+            sent_qq.append((action, params))
+            return {"status": "ok"}
+
+    cfg = BotConfig(
+        bot_qq="999888777",
+        matrix_enabled=True,
+        matrix_bot_id="@fm:example.org",
+        matrix_active_rooms=["!moran:example.org"],
+        matrix_qq_bridges={"!moran:example.org": "906230999"},
+    )
+    vault = CredentialVault()
+    store = StateStore(tmp_path / "mxq.db")
+    forge = SkillForge(tmp_path / "skills", tmp_path / "ws")
+    tools = ToolRegistry(cfg, vault, store, forge)
+    react = ReactEngine(cfg, vault, store, None, tools)  # type: ignore[arg-type]
+    mx = MatrixClient(cfg, vault, react, onebot=FakeOneBot())
+
+    # Bridged message from bot's own QQ must be ignored to stop echo loops
+    assert mx._should_handle_event("!moran:example.org", {
+        "type": "m.room.message", "event_id": "$echo1",
+        "sender": "@qq_999888777:pfeiwu.com",
+        "content": {"msgtype": "m.text", "body": "@fm hello"},
+    })[0] is False
+
+    asyncio.run(mx._mirror_to_qq("!moran:example.org", "@qq_123456:pfeiwu.com", "结论：**正常**，状态 `ok`。", is_hl=False))
+    assert len(sent_qq) == 1
+    action, params = sent_qq[0]
+    assert action == "send_group_msg" and params["group_id"] == 906230999
+    assert params["message"].startswith("[CQ:at,qq=123456] ")
+    assert "**" not in params["message"] and "`ok`" not in params["message"]

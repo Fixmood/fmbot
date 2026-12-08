@@ -84,6 +84,7 @@ class BotConfig:
     matrix_direct_rooms: list[str] = field(default_factory=list)
     matrix_active_rooms: list[str] = field(default_factory=list)
     matrix_gate_enabled: bool = False
+    matrix_qq_bridges: dict[str, str] = field(default_factory=dict)
 
 
 def load_runtime() -> tuple[BotConfig, CredentialVault]:
@@ -123,6 +124,18 @@ def load_runtime() -> tuple[BotConfig, CredentialVault]:
                 vault.matrix_password = str(dm["login_password"])
             if dm.get("login_access_token") or dm.get("access_token"):
                 vault.matrix_access_token = str(dm.get("login_access_token") or dm.get("access_token"))
+        except Exception:
+            pass
+
+    legacy_bridge = Path("/opt/fm-cosmobot/runtime/fm-bridge-config.json")
+    if legacy_bridge.is_file():
+        try:
+            bobj = json.loads(legacy_bridge.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(bobj, dict) and bobj.get("enabled"):
+                mrid = str(bobj.get("matrix_room_id") or "").strip()
+                qgid = str(bobj.get("qq_group_id") or "").strip()
+                if mrid and qgid:
+                    cfg.matrix_qq_bridges[mrid] = qgid
         except Exception:
             pass
 

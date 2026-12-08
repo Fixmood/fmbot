@@ -50,7 +50,7 @@ def main() -> None:
     tools = ToolRegistry(cfg, vault, store, forge, humanlike=hl)
     react = ReactEngine(cfg, vault, store, llm, tools, humanlike=hl)
     ob = OneBotClient(cfg, vault, react)
-    mx = MatrixClient(cfg, vault, react)
+    mx = MatrixClient(cfg, vault, react, onebot=ob)
     tools.ws_action = ob.send_action_sync
     autonomy = AutonomyEngine(cfg, store, react, notify_cb=ob.notify_owner if cfg.onebot_enabled else None)
 

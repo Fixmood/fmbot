@@ -13,7 +13,7 @@ from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
 from .config import BotConfig, CredentialVault
-from .persona import format_reply
+from .persona import format_qq_reply, format_reply
 from .react import ReactEngine
 
 
@@ -108,10 +108,11 @@ def markdown_to_matrix_html(text: str) -> str:
 
 
 class MatrixClient:
-    def __init__(self, cfg: BotConfig, vault: CredentialVault, react: ReactEngine):
+    def __init__(self, cfg: BotConfig, vault: CredentialVault, react: ReactEngine, onebot=None):
         self.cfg = cfg
         self.vault = vault
         self.react = react
+        self.onebot = onebot
         self._running = False
         self._loop: asyncio.AbstractEventLoop | None = None
         self._sent_event_ids: deque[str] = deque(maxlen=256)
@@ -276,6 +277,9 @@ class MatrixClient:
         bot_id = (self.cfg.matrix_bot_id or self.cfg.matrix_user or "").strip()
         if not sender or (bot_id and sender == bot_id):
             return False, "", False, ""
+        # echo guard for bridged own bot QQ (e.g. @qq_<bot_qq>:pfeiwu.com)
+        if self.cfg.bot_qq and sender.startswith(f"@qq_{self.cfg.bot_qq}:"):
+            return False, "", False, ""
 
         content = evt.get("content") if isinstance(evt.get("content"), dict) else {}
         if str(content.get("msgtype") or "") != "m.text":
@@ -367,6 +371,33 @@ class MatrixClient:
             await asyncio.to_thread(self.send_text_sync, room_id, chunk, reply_to if idx == 0 else "", True)
             if idx + 1 < len(chunks):
                 await asyncio.sleep(0.35)
+        await self._mirror_to_qq(room_id, sender, ans, is_hl)
+
+    async def _mirror_to_qq(self, room_id: str, sender: str, raw_answer: str, is_hl: bool) -> None:
+        if not self.onebot or not raw_answer:
+            return
+        gid_str = str((self.cfg.matrix_qq_bridges or {}).get(room_id) or "").strip()
+        if not gid_str or not gid_str.isdigit():
+            return
+        qq_chunks = format_qq_reply(raw_answer, is_hl=is_hl)
+        if not qq_chunks:
+            return
+        m_qq = re.match(r"^@qq_(\d+):", sender or "")
+        if m_qq:
+            prefix = f"[CQ:at,qq={m_qq.group(1)}] "
+        else:
+            uname = (sender or "").lstrip("@").split(":", 1)[0].strip()
+            prefix = f"[Matrix {uname}] " if uname else "[Matrix] "
+        qq_chunks[0] = prefix + qq_chunks[0]
+        target_gid = int(gid_str)
+        for chunk in qq_chunks:
+            try:
+                r = await self.onebot.send_action("send_group_msg", {"group_id": target_gid, "message": chunk})
+                if isinstance(r, dict) and r.get("status") != "ok":
+                    print(f"[fmbot-mx-qq] mirror send failed: {r}", flush=True)
+            except Exception as exc:
+                print(f"[fmbot-mx-qq] mirror send error: {exc}", flush=True)
+            await asyncio.sleep(0.35)
 
     async def run_forever(self) -> None:
         if not self.cfg.matrix_enabled:
