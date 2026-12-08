@@ -208,23 +208,27 @@ def build_persona_context(
         blocks.append(
             "[表达模式：Gemini 原生自然模式]\n"
             "- 保持聪明机灵、熟稔自然的原生说话性格（对 Fix哥 亲近护短，对群友反应快、有点冷幽默不端着），严禁客服汇报模板；\n"
-            "- 顺应提问复杂度：闲聊或简单问句 1~2 句直接自然接话；遇到需要认真对比、排查或科普的问题再拆成 2~4 个自然段（段间用空行隔开，QQ 端会按自然段自动分段发送）；"
+            "- 段落留白与不挤字原则：简单问句 1~2 句直接接话；回答较长或有多个模块时，每段 1~2 句别写太满，**用简短分组名（如 `功能一：`）+ 空行（双换行）把段落彻底隔开**，让手机上看起清爽通透、绝不堆成密密麻麻一堵字墙；"
             f"{fmt_rule}{md_rule}"
         )
 
     return "\n\n".join(blocks)
 
 
-def _split_native_paragraphs(clean: str, max_bubbles: int = 4) -> list[str]:
-    """Split Gemini-style prose on natural blank-line paragraph boundaries while keeping code fences and lead-in lists intact."""
-    # Protect fenced code blocks from internal blank-line splitting
+def _split_native_paragraphs(clean: str, max_bubbles: int = 2, single_limit: int = 550) -> list[str]:
+    """Keep standard QQ replies inside 1 spacious bubble with preserved blank lines; only split truly long replies (>550 chars) cleanly on blank lines."""
+    # Normalize 3+ newlines into double-newline paragraph spacing
+    normalized = re.sub(r"\n{3,}", "\n\n", clean).strip()
+    if not normalized or len(normalized) <= single_limit:
+        return [normalized] if normalized else []
+
     tokens: list[str] = []
 
     def _hold_fence(m: re.Match) -> str:
         tokens.append(m.group(0))
         return f"\x00FENCE{len(tokens) - 1}\x00"
 
-    held = re.sub(r"```[\s\S]*?```", _hold_fence, clean)
+    held = re.sub(r"```[\s\S]*?```", _hold_fence, normalized)
     raw_paras = [p.strip() for p in re.split(r"\n\s*\n+", held) if p.strip()]
     for idx, p in enumerate(raw_paras):
         for t_i, tok in enumerate(tokens):
@@ -232,39 +236,28 @@ def _split_native_paragraphs(clean: str, max_bubbles: int = 4) -> list[str]:
         raw_paras[idx] = p
 
     if len(raw_paras) <= 1:
-        return [clean]
+        return [normalized]
 
-    def _is_list_or_code(blk: str) -> bool:
-        b = blk.lstrip()
-        return (
-            b.startswith(("```", "- ", "* ", "> ", "| "))
-            or bool(re.match(r"^\d+[\.、)]\s", b))
-        )
-
-    merged: list[str] = []
+    # Pack paragraphs evenly into at most max_bubbles (default 2) keeping \n\n inside each bubble
+    target_per = max(200, (len(normalized) // max(1, max_bubbles)) + 40)
+    bubbles: list[str] = []
+    cur: list[str] = []
+    cur_len = 0
     for para in raw_paras:
-        if not merged:
-            merged.append(para)
-            continue
-        prev = merged[-1]
-        prev_ends_colon = prev.rstrip().endswith((":", "："))
-        # Keep lead-in + list/code together, and absorb short (<12 chars) transitional lines
-        if (prev_ends_colon and (_is_list_or_code(para) or len(prev) <= 40)) or len(prev) < 12 or len(para) < 12:
-            merged[-1] = prev + "\n\n" + para
+        if cur and (cur_len + len(para) > target_per) and len(bubbles) + 1 < max_bubbles:
+            bubbles.append("\n\n".join(cur))
+            cur = [para]
+            cur_len = len(para)
         else:
-            merged.append(para)
-
-    if len(merged) <= 1:
-        return merged
-    if len(merged) > max_bubbles:
-        head = merged[: max_bubbles - 1]
-        tail = "\n\n".join(merged[max_bubbles - 1 :])
-        return head + [tail]
-    return merged
+            cur.append(para)
+            cur_len += len(para) + 2
+    if cur:
+        bubbles.append("\n\n".join(cur))
+    return bubbles
 
 
 def format_reply(text: str, is_hl: bool = False, platform: str = "qq") -> list[str]:
-    """Format outgoing reply by platform: Matrix preserves full Markdown; QQ splits natural paragraphs & strips unsupported Markdown."""
+    """Format outgoing reply by platform: Matrix preserves full Markdown; QQ preserves clean blank-line paragraphs in 1-2 spacious bubbles."""
     raw = (text or "").strip()
     if not raw:
         return []
@@ -299,7 +292,7 @@ def format_reply(text: str, is_hl: bool = False, platform: str = "qq") -> list[s
         return parts[:4] if parts else [clean]
 
     if not allow_md:
-        return _split_native_paragraphs(clean, max_bubbles=4)
+        return _split_native_paragraphs(clean, max_bubbles=2, single_limit=550)
 
     if len(clean) > 1600:
         chunks = [c.strip() for c in clean.split("\n\n") if c.strip()]
