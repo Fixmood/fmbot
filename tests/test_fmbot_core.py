@@ -791,3 +791,24 @@ def test_quoted_message_images_and_sender_knowledge_base(tmp_path):
     finally:
         ob_mod._download_image_data_uri = orig_dl
         react.run = orig_run
+
+
+def test_builtin_skills_catalog_complete(tmp_path):
+    from fmbot.config import BotConfig, CredentialVault
+    from fmbot.skill_forge import SkillForge
+    from fmbot.store import StateStore
+    from fmbot.tools import ToolRegistry
+
+    cfg = BotConfig()
+    tr = ToolRegistry(
+        cfg,
+        CredentialVault(tmp_path / "vault.json"),
+        StateStore(tmp_path / "fmbot.db"),
+        SkillForge(tmp_path / "skills", tmp_path / "workspace"),
+    )
+    items = tr.builtin_skills()
+    names = {it["name"]: it for it in items}
+    assert len(items) >= 35
+    assert names["web_search"]["category"] == "联网与检索"
+    assert names["forge_skill"]["owner_only"] is True
+    assert names["sender_memory"]["owner_only"] is False

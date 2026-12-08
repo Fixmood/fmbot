@@ -69,6 +69,60 @@ class ToolRegistry:
         }
         self._handlers[name] = handler
 
+    _TOOL_CATEGORIES = {
+        "web_search": "联网与检索",
+        "web_browse": "联网与检索",
+        "run_python": "沙箱与自造",
+        "run_shell": "沙箱与自造",
+        "forge_skill": "沙箱与自造",
+        "self_improve": "沙箱与自造",
+        "improve_skill": "沙箱与自造",
+        "list_custom_skills": "沙箱与自造",
+        "workspace_write": "沙箱与自造",
+        "workspace_read": "沙箱与自造",
+        "chat_log": "记忆与聊记",
+        "chat_search": "记忆与聊记",
+        "memory_search": "记忆与聊记",
+        "sender_memory": "记忆与聊记",
+        "memory_save": "记忆与聊记",
+        "humanlike_mode": "记忆与聊记",
+        "goal_add": "盯梢与调度",
+        "goal_list": "盯梢与调度",
+        "goal_complete": "盯梢与调度",
+        "qq_like_max": "QQ 生态",
+        "qzone_publish": "QQ 生态",
+        "qzone_read": "QQ 生态",
+        "qzone_interact": "QQ 生态",
+        "qq_group_members": "QQ 生态",
+        "qq_member_info": "QQ 生态",
+        "relay_message": "QQ 生态",
+        "bili_hot": "冲浪与足迹",
+        "bili_search": "冲浪与足迹",
+        "douyin_hot": "冲浪与足迹",
+        "douyin_inspect": "冲浪与足迹",
+        "world_where": "冲浪与足迹",
+        "world_go": "冲浪与足迹",
+        "typing_domain": "冲浪与足迹",
+        "ai_draw": "创作与多媒体",
+        "audio_generate": "创作与多媒体",
+        "typst_render": "创作与多媒体",
+        "meme_pick": "创作与多媒体",
+        "send_file": "创作与多媒体",
+    }
+
+    def builtin_skills(self) -> list[dict]:
+        """返回全量原生内置工具清单，按用途分类供后台展示。"""
+        out: list[dict] = []
+        for name, spec in self._specs.items():
+            fn = spec.get("function") or {}
+            out.append({
+                "name": name,
+                "description": str(fn.get("description") or ""),
+                "category": self._TOOL_CATEGORIES.get(name, "其它能力"),
+                "owner_only": bool(spec.get("_owner_only")),
+            })
+        return out
+
     def openai_schemas(self, is_owner: bool = False) -> list[dict]:
         out: list[dict] = []
         for name, spec in self._specs.items():

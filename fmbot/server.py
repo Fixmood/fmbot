@@ -66,7 +66,7 @@ def create_http_server(
                 self._send_json(HTTPStatus.OK, {"ok": True, "reflections": tools.forge.recent_reflections(20)})
                 return
             if self.path.startswith("/v1/skills"):
-                self._send_json(HTTPStatus.OK, {"ok": True, "skills": tools.forge.list_skills()})
+                self._send_json(HTTPStatus.OK, {"ok": True, "skills": tools.forge.list_skills(), "builtin_skills": tools.builtin_skills()})
                 return
             if self.path.startswith("/v1/goals/complete"):
                 gid = str(body.get("id") or "").strip()
