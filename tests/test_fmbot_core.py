@@ -615,3 +615,29 @@ def test_cjk_nospace_fm_trigger_and_bridged_onebot_priority(tmp_path):
         "content": {"msgtype": "m.text", "body": "fm是什么模型"},
     })
     assert mx_own_ok is True and mx_is_own is True and mx_txt == "是什么模型"
+
+
+
+def test_gemini_native_personality_and_paragraph_splitting(tmp_path):
+    from fmbot.persona import build_persona_context, format_qq_reply, format_reply
+
+    # 1. Standard mode uses natural Gemini personality without rigid checklist enforcement
+    ctx = build_persona_context(BotConfig(memory_dir=str(tmp_path)), "group", "90001", "10001", "在吗", False, platform="qq")
+    assert "Gemini 原生自然模式" in ctx
+    assert "短横线分条清晰列出" not in ctx
+
+    # 2. QQ splits Gemini's natural multi-paragraph prose cleanly, strips heading #, preserves code blocks
+    msg = (
+        "### 总结对比\n"
+        "这两个项目其实路线完全不一样，fmbot 更偏向有后台和自造工具的完整数字生命。\n\n"
+        "而 elbot 走的是 Go 极致轻量极简路线，几乎零内存开销，适合单纯挂机转发。\n\n"
+        "```bash\nfmbot --run\n\n# second line inside code\n```"
+    )
+    qq_chunks = format_qq_reply(msg, is_hl=False)
+    assert len(qq_chunks) == 3
+    assert "###" not in qq_chunks[0]
+    assert "# second line inside code" in qq_chunks[2]
+
+    # 3. Matrix keeps single Markdown block under 1600 chars
+    mx_chunks = format_reply(msg, is_hl=False, platform="matrix")
+    assert len(mx_chunks) == 1 and "### 总结对比" in mx_chunks[0]
