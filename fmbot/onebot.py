@@ -292,7 +292,67 @@ class OneBotClient:
                 print(f"[fmbot-onebot] reconnect in 5s ({exc})", flush=True)
                 await asyncio.sleep(5)
 
-    async def _send_reply_chunks(self, mtype: str, target_id: int, chunks: list[str]) -> None:
+    @staticmethod
+    def _parse_cq_segments(text: str) -> list[dict]:
+        segs: list[dict] = []
+        pos = 0
+        for m in re.finditer(r"\[CQ:image,file=([^\]]+)\]", text or ""):
+            if m.start() > pos:
+                t = text[pos:m.start()]
+                if t.strip():
+                    segs.append({"type": "text", "data": {"text": t.strip()}})
+            f = m.group(1).strip()
+            if f:
+                segs.append({"type": "image", "data": {"file": f}})
+            pos = m.end()
+        tail = (text or "")[pos:]
+        if tail.strip():
+            segs.append({"type": "text", "data": {"text": tail.strip()}})
+        return segs
+
+    @staticmethod
+    def _should_collapse_forward(chunks: list[str]) -> bool:
+        joined = "\n\n".join(c for c in chunks if c and c.strip())
+        if not joined:
+            return False
+        img_cnt = len(re.findall(r"\[CQ:image,file=[^\]]+\]", joined))
+        if img_cnt >= 2:
+            return True
+        plain = re.sub(r"\[CQ:[^\]]+\]", "", joined).strip()
+        if len(plain) > 700:
+            return True
+        if len([ln for ln in plain.splitlines() if ln.strip()]) >= 18:
+            return True
+        return False
+
+    def _build_forward_nodes(self, chunks: list[str]) -> list[dict]:
+        merged = "\n\n".join(c.strip() for c in chunks if c and c.strip())
+        segs = self._parse_cq_segments(merged)
+        if not segs:
+            return []
+        return [{
+            "type": "node",
+            "data": {
+                "name": "FM",
+                "uin": str(self.cfg.bot_qq or "10000"),
+                "content": segs,
+            },
+        }]
+
+    async def _send_reply_chunks(self, mtype: str, target_id: int, chunks: list[str], allow_forward: bool = True) -> None:
+        if allow_forward and self._should_collapse_forward(chunks):
+            nodes = self._build_forward_nodes(chunks)
+            if nodes:
+                action = "send_group_forward_msg" if mtype == "group" else "send_private_forward_msg"
+                key = "group_id" if mtype == "group" else "user_id"
+                r = await self.send_action(action, {key: target_id, "messages": nodes})
+                if isinstance(r, dict) and r.get("status") == "ok":
+                    mid = str(((r.get("data") or {}).get("message_id")) or "")
+                    if mid:
+                        self._sent_msg_ids.append(mid)
+                    return
+                print(f"[fmbot-onebot] forward fallback ({action}): {r}", flush=True)
+
         for chunk in chunks:
             if mtype == "group":
                 r = await self.send_action("send_group_msg", {"group_id": target_id, "message": chunk})

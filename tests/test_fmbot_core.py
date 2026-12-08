@@ -649,3 +649,58 @@ def test_gemini_native_personality_and_paragraph_splitting(tmp_path):
     # 4. Matrix keeps single Markdown block under 1600 chars
     mx_chunks = format_reply(msg, is_hl=False, platform="matrix")
     assert len(mx_chunks) == 1 and "### 总结对比" in mx_chunks[0]
+
+
+
+def test_long_reply_and_multi_image_collapse_to_forward(tmp_path):
+    import asyncio
+    from fmbot.llm import LLMRouter
+    from fmbot.onebot import OneBotClient
+    from fmbot.react import ReactEngine
+    from fmbot.tools import ToolRegistry
+
+    cfg = BotConfig(bot_qq="999000111", owner_ids=["10001"], active_groups=["90001"])
+    vault = CredentialVault()
+    store = StateStore(tmp_path / "fwd.db")
+    llm = LLMRouter(cfg, vault)
+    forge = SkillForge(tmp_path / "skills", tmp_path / "ws")
+    tools = ToolRegistry(cfg, vault, store, forge)
+    react = ReactEngine(cfg, vault, store, llm, tools)
+    ob = OneBotClient(cfg, vault, react)
+
+    sent: list[tuple[str, dict]] = []
+    fail_forward = {"on": False}
+
+    async def fake_send(action, params, timeout_s=15.0):
+        sent.append((action, params))
+        if fail_forward["on"] and "forward" in action:
+            return {"status": "failed", "retcode": 100}
+        return {"status": "ok", "data": {"message_id": "mid_123"}}
+
+    ob.send_action = fake_send  # type: ignore[method-assign]
+
+    # 1. Short bursts do NOT collapse
+    asyncio.run(ob._send_reply_chunks("group", 90001, ["在呢", "刚摸完鱼"]))
+    assert [a for a, _ in sent] == ["send_group_msg", "send_group_msg"]
+
+    # 2. Long task output (>700 chars) collapses into 1 send_group_forward_msg card
+    sent.clear()
+    long_txt = "1. 第一阶段排查完成\n\n" + ("详细日志与对比说明内容。" * 65)
+    asyncio.run(ob._send_reply_chunks("group", 90001, [long_txt]))
+    assert len(sent) == 1 and sent[0][0] == "send_group_forward_msg"
+    node = sent[0][1]["messages"][0]
+    assert node["type"] == "node" and node["data"]["name"] == "FM"
+
+    # 3. 2+ images + text collapses into 1 forward card with text + image segments
+    sent.clear()
+    multi_img = "我现在在这边兜风呢\n[CQ:image,file=https://example.com/1.jpg]\n[CQ:image,file=https://example.com/2.jpg]"
+    asyncio.run(ob._send_reply_chunks("private", 10001, [multi_img]))
+    assert len(sent) == 1 and sent[0][0] == "send_private_forward_msg"
+    segs = sent[0][1]["messages"][0]["data"]["content"]
+    assert [s["type"] for s in segs] == ["text", "image", "image"]
+
+    # 4. Graceful fallback to normal message if forward API fails
+    sent.clear()
+    fail_forward["on"] = True
+    asyncio.run(ob._send_reply_chunks("group", 90001, [long_txt]))
+    assert [a for a, _ in sent] == ["send_group_forward_msg", "send_group_msg"]
