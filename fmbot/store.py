@@ -70,6 +70,16 @@ class StateStore:
                     created_at REAL NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS room_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    conv_key TEXT NOT NULL,
+                    sender_id TEXT NOT NULL,
+                    sender_name TEXT DEFAULT '',
+                    content TEXT NOT NULL,
+                    created_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_rlog_conv ON room_logs(conv_key, id);
+
                 CREATE TABLE IF NOT EXISTS kv_state (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL,
@@ -205,3 +215,32 @@ class StateStore:
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
                 (key, value, time.time()),
             )
+
+    def add_room_log(self, conv_key: str, sender_id: str, sender_name: str, content: str) -> None:
+        txt = " ".join((content or "").split()).strip()[:600]
+        if not txt or not conv_key:
+            return
+        with self._lock, self._conn() as c:
+            c.execute(
+                "INSERT INTO room_logs(conv_key, sender_id, sender_name, content, created_at) VALUES(?,?,?,?,?)",
+                (conv_key, str(sender_id or ""), str(sender_name or "")[:60], txt, time.time()),
+            )
+
+    def recent_room_logs(self, conv_key: str, limit: int = 25, keyword: str = "") -> list[dict]:
+        lim = max(1, min(80, int(limit)))
+        kw = (keyword or "").strip()
+        with self._lock, self._conn() as c:
+            if kw:
+                like = f"%{kw}%"
+                rows = c.execute(
+                    "SELECT sender_id, sender_name, content, created_at FROM room_logs "
+                    "WHERE conv_key=? AND (content LIKE ? OR sender_name LIKE ?) ORDER BY id DESC LIMIT ?",
+                    (conv_key, like, like, lim),
+                ).fetchall()
+            else:
+                rows = c.execute(
+                    "SELECT sender_id, sender_name, content, created_at FROM room_logs "
+                    "WHERE conv_key=? ORDER BY id DESC LIMIT ?",
+                    (conv_key, lim),
+                ).fetchall()
+        return [dict(r) for r in reversed(rows)]

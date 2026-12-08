@@ -297,3 +297,37 @@ def test_matrix_to_qq_bridge_mirror_and_echo_guard(tmp_path: Path):
     asyncio.run(mx._mirror_to_qq("!moran:example.org", "@owner:example.org", "你好 **Fix哥**", is_hl=False))
     assert sent_qq[0][1]["message"] == "😼 Fixmood：fm hi"
     assert sent_qq[1][1]["message"] == "你好 Fix哥"
+
+
+def test_room_log_passive_capture_and_chat_log_tool(tmp_path: Path):
+    from fmbot.matrix import MatrixClient
+
+    mem_qq = tmp_path / "qq"
+    mem_qq.mkdir(parents=True, exist_ok=True)
+    (mem_qq / "sender_profiles.json").write_text(json.dumps({"2152756517": {"name": "9号"}}), encoding="utf-8")
+
+    cfg = BotConfig(
+        memory_dir=str(tmp_path),
+        matrix_enabled=True,
+        matrix_bot_id="@fm:example.org",
+        matrix_active_rooms=["!moran:example.org"],
+    )
+    vault = CredentialVault()
+    store = StateStore(tmp_path / "rlog.db")
+    forge = SkillForge(tmp_path / "skills", tmp_path / "ws")
+    tools = ToolRegistry(cfg, vault, store, forge)
+    react = ReactEngine(cfg, vault, store, None, tools)  # type: ignore[arg-type]
+    mx = MatrixClient(cfg, vault, react)
+
+    # Non-trigger chatter must still be captured silently with resolved nickname
+    mx._capture_room_log("!moran:example.org", {
+        "type": "m.room.message",
+        "event_id": "$chat1",
+        "sender": "@qq_2152756517:pfeiwu.com",
+        "content": {"msgtype": "m.text", "body": "2.5D 和 3D 封装说的是裸片怎么封在一起"},
+    })
+    sys_prompt = react._build_system_prompt(True, "group", "!moran:example.org", "@owner:example.org", "他们说的是什么", False, platform="matrix", conv_key="mx_room_!moran:example.org")
+    assert "9号(2152756517): 2.5D 和 3D 封装说的是裸片怎么封在一起" in sys_prompt
+
+    res = tools.execute("chat_log", {"limit": 10, "keyword": "2.5D"}, {"is_owner": False, "conv_key": "mx_room_!moran:example.org"})
+    assert res["ok"] is True and res["count"] == 1 and "2.5D" in res["lines"][0]

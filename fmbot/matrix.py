@@ -10,6 +10,7 @@ import time
 import uuid
 from collections import deque
 from urllib.parse import quote, urlencode
+from pathlib import Path
 from urllib.request import Request, urlopen
 
 from .config import BotConfig, CredentialVault
@@ -117,6 +118,10 @@ class MatrixClient:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._sent_event_ids: deque[str] = deque(maxlen=256)
         self._seen_event_ids: deque[str] = deque(maxlen=512)
+        self._logged_event_ids: deque[str] = deque(maxlen=1024)
+        self._member_names: dict[str, str] = {}
+        self._qq_profiles: dict[str, str] = {}
+        self._qq_profiles_mtime: float = 0.0
         self._start_ms = int(time.time() * 1000)
 
     def _base_url(self) -> str:
@@ -259,6 +264,70 @@ class MatrixClient:
         except Exception:
             return False
 
+    def _refresh_qq_profiles(self) -> None:
+        fp = Path(self.cfg.memory_dir) / "qq" / "sender_profiles.json"
+        try:
+            if not fp.is_file():
+                return
+            mt = fp.stat().st_mtime
+            if mt <= self._qq_profiles_mtime:
+                return
+            obj = json.loads(fp.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(obj, dict):
+                self._qq_profiles = {str(k): str(v.get("name") or k) for k, v in obj.items() if isinstance(v, dict)}
+                self._qq_profiles_mtime = mt
+        except Exception:
+            pass
+
+    def _resolve_sender_name(self, sender: str) -> str:
+        s = (sender or "").strip()
+        if not s:
+            return "群友"
+        m_qq = re.match(r"^@qq_(\d+):", s)
+        if m_qq:
+            qid = m_qq.group(1)
+            self._refresh_qq_profiles()
+            nm = self._qq_profiles.get(qid)
+            return f"{nm}({qid})" if nm and nm != qid else qid
+        if s in self._member_names:
+            return self._member_names[s]
+        return s.lstrip("@").split(":", 1)[0]
+
+    def _capture_room_log(self, room_id: str, evt: dict) -> None:
+        if not self.is_claimed_room(room_id):
+            return
+        etype = str(evt.get("type") or "")
+        if etype == "m.room.member":
+            sk = str(evt.get("state_key") or "")
+            dn = str(((evt.get("content") or {}).get("displayname") or "")).strip()
+            if sk and dn:
+                self._member_names[sk] = dn
+            return
+        if etype != "m.room.message":
+            return
+        eid = str(evt.get("event_id") or "")
+        if not eid or eid in self._logged_event_ids:
+            return
+        self._logged_event_ids.append(eid)
+        ts = int(evt.get("origin_server_ts") or 0)
+        if ts and ts < self._start_ms - 5000:
+            return
+        sender = str(evt.get("sender") or "")
+        bot_id = (self.cfg.matrix_bot_id or self.cfg.matrix_user or "").strip()
+        if not sender or (bot_id and sender == bot_id):
+            return
+        if self.cfg.bot_qq and sender.startswith(f"@qq_{self.cfg.bot_qq}:"):
+            return
+        content = evt.get("content") if isinstance(evt.get("content"), dict) else {}
+        mtype = str(content.get("msgtype") or "")
+        body = str(content.get("body") or "").strip()
+        if mtype == "m.image":
+            body = f"[图片: {body}]" if body else "[图片]"
+        elif mtype != "m.text" or not body:
+            return
+        who = self._resolve_sender_name(sender)
+        self.react.store.add_room_log(f"mx_room_{room_id}", sender, who, body)
+
     def _should_handle_event(self, room_id: str, evt: dict) -> tuple[bool, str, bool, str]:
         if not self.is_claimed_room(room_id):
             return False, "", False, ""
@@ -371,6 +440,8 @@ class MatrixClient:
             await asyncio.to_thread(self.send_text_sync, room_id, chunk, reply_to if idx == 0 else "", True)
             if idx + 1 < len(chunks):
                 await asyncio.sleep(0.35)
+        if ans:
+            self.react.store.add_room_log(conv_key, self.cfg.matrix_bot_id or '@fm', 'FM', ans)
         await self._mirror_to_qq(room_id, sender, ans, is_hl)
 
     async def _relay_owner_to_qq(self, room_id: str, sender: str, body: str) -> None:
@@ -444,10 +515,15 @@ class MatrixClient:
 
                     joined = ((res.get("rooms") or {}).get("join") or {}) if isinstance(res.get("rooms"), dict) else {}
                     for room_id, rdata in joined.items():
+                        if isinstance(rdata, dict):
+                            for se in ((rdata.get("state") or {}).get("events") or []):
+                                if isinstance(se, dict):
+                                    self._capture_room_log(room_id, se)
                         events = ((rdata.get("timeline") or {}).get("events") or []) if isinstance(rdata, dict) else []
                         for evt in events:
                             if not isinstance(evt, dict):
                                 continue
+                            await asyncio.to_thread(self._capture_room_log, room_id, evt)
                             ok, txt, is_owner, eid = await asyncio.to_thread(self._should_handle_event, room_id, evt)
                             sender_now = str((evt or {}).get("sender") or "")
                             body_now = str(((evt or {}).get("content") or {}).get("body") or "").strip() if isinstance((evt or {}).get("content"), dict) else ""

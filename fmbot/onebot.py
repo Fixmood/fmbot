@@ -102,6 +102,11 @@ class OneBotClient:
                 if isinstance(seg, dict) and seg.get("type") == "text"
             )
         if mtype == "group":
+            gid = str(evt.get("group_id") or "")
+            s_info = evt.get("sender") if isinstance(evt.get("sender"), dict) else {}
+            sname = str(s_info.get("card") or s_info.get("nickname") or uid)
+            if gid and raw_msg.strip():
+                self.react.store.add_room_log(f"qq_group_{gid}", uid, sname, raw_msg.strip())
             addressed = f"[CQ:at,qq={self.cfg.bot_qq}]" in raw_msg or raw_msg.lower().startswith(("fm ", "fm,", "@fm"))
             cleaned = re.sub(r"\[CQ:at,qq=\d+\]", "", raw_msg).strip()
             cleaned = re.sub(r"^(?:fm[,，:：\s]+)", "", cleaned, flags=re.IGNORECASE).strip()

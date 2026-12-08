@@ -30,7 +30,7 @@ class ReactEngine:
         self.tools = tools
         self.humanlike = humanlike or tools.humanlike
 
-    def _build_system_prompt(self, is_owner: bool, chat_kind: str, chat_id: str, sender_id: str, user_text: str, is_hl: bool, extra_ctx: str = "", platform: str = "qq") -> str:
+    def _build_system_prompt(self, is_owner: bool, chat_kind: str, chat_id: str, sender_id: str, user_text: str, is_hl: bool, extra_ctx: str = "", platform: str = "qq", conv_key: str = "") -> str:
         goals = self.store.list_goals("active")
         skills = self.tools.forge.list_skills()
         parts = [SYSTEM_BASE]
@@ -39,6 +39,25 @@ class ReactEngine:
             parts.append(persona_blk)
         if skills:
             parts.append("当前已自主沉淀的自定义技能：" + ", ".join(s["name"] for s in skills[:12]))
+        if conv_key and (chat_kind == "group" or conv_key.startswith(("mx_room_", "qq_group_"))):
+            rlogs = self.store.recent_room_logs(conv_key, limit=25)
+            if rlogs:
+                from datetime import datetime
+                r_lines = []
+                total_len = 0
+                for rl in rlogs:
+                    ts_s = datetime.fromtimestamp(float(rl.get("created_at") or 0)).strftime("%H:%M")
+                    who = str(rl.get("sender_name") or rl.get("sender_id") or "群友")
+                    ln = f"[{ts_s}] {who}: {rl.get('content', '')}"
+                    total_len += len(ln)
+                    if total_len > 2600:
+                        break
+                    r_lines.append(ln)
+                if r_lines:
+                    parts.append(
+                        "[近期房间/群内聊天旁听记录（按时间先后，供理解群友刚才在讨论什么，如需更早记录可调 chat_log 工具）]\n"
+                        + "\n".join(r_lines)
+                    )
         reflections = self.tools.forge.recent_reflections(8)
         if reflections:
             parts.append("[自我改进进化经验（已沉淀，持续遵守）]\n" + "\n".join(f"- [{r.get('category','workflow')}] {r.get('lesson')}" for r in reflections))
@@ -70,7 +89,7 @@ class ReactEngine:
         is_hl = is_humanlike_override if is_humanlike_override is not None else self.humanlike.is_enabled(chat_kind, eff_cid)
         history = self.store.recent_messages(conv_key, limit=12)
         plat = "matrix" if (source or "").lower() in ("matrix", "mx") else "qq"
-        sys_txt = self._build_system_prompt(is_owner, chat_kind, eff_cid, sender_id, user_text, is_hl, extra_ctx=extra_ctx, platform=plat)
+        sys_txt = self._build_system_prompt(is_owner, chat_kind, eff_cid, sender_id, user_text, is_hl, extra_ctx=extra_ctx, platform=plat, conv_key=conv_key)
         messages: list[dict] = [{"role": "system", "content": sys_txt}]
         for h in history:
             r = "assistant" if h["role"] == "assistant" else "user"

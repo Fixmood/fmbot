@@ -413,6 +413,33 @@ class ToolRegistry:
             fp.write_text(merged + "\n", encoding="utf-8")
             return {"ok": True, "file": str(fp)}
 
+        def _chat_log(a: dict, ctx: dict) -> dict:
+            ck = str(ctx.get("conv_key") or "").strip()
+            if not ck:
+                return {"ok": False, "error": "missing conv_key"}
+            lim = min(80, max(5, int(a.get("limit") or 30)))
+            kw = str(a.get("keyword") or "").strip()
+            rows = self.store.recent_room_logs(ck, limit=lim, keyword=kw)
+            from datetime import datetime
+            lines = []
+            for r in rows:
+                tstr = datetime.fromtimestamp(float(r.get("created_at") or 0)).strftime("%H:%M:%S")
+                who = str(r.get("sender_name") or r.get("sender_id") or "成员")
+                lines.append(f"[{tstr}] {who}: {r.get('content','')}")
+            return {"ok": True, "conv_key": ck, "count": len(lines), "lines": lines}
+
+        self.register(
+            "chat_log",
+            "读取当前群聊或 Matrix 房间最近的日常旁听聊天记录（支持按条数 limit 和关键词 keyword 过滤，只访问当前房间）。",
+            {
+                "type": "object",
+                "properties": {
+                    "limit": {"type": "integer", "default": 30},
+                    "keyword": {"type": "string", "description": "可选：按关键词或发言人名筛选"},
+                },
+            },
+            _chat_log,
+        )
         self.register("memory_search", "检索长期记忆库（人设、跨群黑话、群友档案与历史备忘）。", {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}, _mem_search)
         self.register("memory_save", "把需要长期记住的规则、习惯或备忘写入长期记忆库。", {"type": "object", "properties": {"topic": {"type": "string"}, "content": {"type": "string"}}, "required": ["topic", "content"]}, _mem_save, owner_only=True)
 
