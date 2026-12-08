@@ -83,7 +83,7 @@ class BotConfig:
     matrix_superusers: list[str] = field(default_factory=list)
     matrix_direct_rooms: list[str] = field(default_factory=list)
     matrix_active_rooms: list[str] = field(default_factory=list)
-    matrix_gate_enabled: bool = True
+    matrix_gate_enabled: bool = False
 
 
 def load_runtime() -> tuple[BotConfig, CredentialVault]:

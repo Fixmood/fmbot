@@ -289,6 +289,10 @@ class MatrixClient:
         if is_direct:
             return True, body, is_owner, eid
 
+        # Ignore typical bot/relay prefix replies like "* FM，..." to prevent bot-to-bot loops
+        if body.startswith("* ") and any(k in body for k in ("不用", "收到", "没问题", "已忽略")):
+            return False, "", False, ""
+
         mentions = ((content.get("m.mentions") or {}).get("user_ids") or []) if isinstance(content.get("m.mentions"), dict) else []
         rel = content.get("m.relates_to") if isinstance(content.get("m.relates_to"), dict) else {}
         reply_evt = str((rel.get("m.in_reply_to") or {}).get("event_id") or "") if isinstance(rel.get("m.in_reply_to"), dict) else ""
@@ -297,7 +301,9 @@ class MatrixClient:
         if bot_id and (bot_id in mentions or bot_id in body):
             addressed = True
         elif reply_evt and reply_evt in self._sent_event_ids:
-            addressed = True
+            # Skip one-word/bot ack replies when replying to FM
+            if body not in ("收到", "好", "好的", "ok", "OK", "嗯", "咦") and not body.startswith("* "):
+                addressed = True
         elif re.match(r"^(?:@?fm(?:bot)?|FM)(?:[\s,:，：]+|$)", body):
             addressed = True
 

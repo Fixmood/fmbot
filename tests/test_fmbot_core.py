@@ -214,6 +214,8 @@ def test_matrix_markdown_html_and_room_routing(tmp_path: Path):
     assert mx._should_handle_event("!moran:example.org", {"type": "m.room.message", "event_id": "$2", "sender": "@fm:example.org", "content": {"msgtype": "m.text", "body": "self"}})[0] is False
     # Ignore casual non-addressed chatter when gate disabled
     assert mx._should_handle_event("!moran:example.org", {"type": "m.room.message", "event_id": "$3", "sender": "@qq_123:example.org", "content": {"msgtype": "m.text", "body": "今天天气不错"}})[0] is False
+    for noise in ("krkr 显卡等效讲解一下", "你签个到", "咦", "收到", "* FM，不用补充啦。"):
+        assert mx._should_handle_event("!moran:example.org", {"type": "m.room.message", "event_id": f"$n_{hash(noise)}", "sender": "@qq_123:example.org", "content": {"msgtype": "m.text", "body": noise}})[0] is False
     # Trigger on explicit fm mention
     ok, body, is_owner, eid = mx._should_handle_event("!moran:example.org", {"type": "m.room.message", "event_id": "$4", "sender": "@owner:example.org", "content": {"msgtype": "m.text", "body": "fm 帮我查下词库"}})
     assert (ok, body, is_owner, eid) == (True, "fm 帮我查下词库", True, "$4") or (ok and is_owner and eid == "$4")
