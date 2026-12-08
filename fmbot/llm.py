@@ -60,6 +60,26 @@ def _normalize_json_tool_calls(content: str) -> tuple[str, list[dict]]:
     return txt, []
 
 
+def _sanitize_messages_for_provider(messages: list[dict], pname: str) -> list[dict]:
+    if pname in ("agy", "codex"):
+        return messages
+    out: list[dict] = []
+    for m in messages:
+        c = m.get("content")
+        if isinstance(c, list):
+            txts = [str(p.get("text") or "") for p in c if isinstance(p, dict) and p.get("type") == "text"]
+            n_img = sum(1 for p in c if isinstance(p, dict) and p.get("type") in ("image_url", "input_image"))
+            merged = " ".join(t for t in txts if t).strip()
+            if n_img:
+                merged = (merged + f" [附带 {n_img} 张图片]").strip()
+            m2 = dict(m)
+            m2["content"] = merged
+            out.append(m2)
+        else:
+            out.append(m)
+    return out
+
+
 class LLMRouter:
     def __init__(self, cfg: BotConfig, vault: CredentialVault):
         self.cfg = cfg
@@ -100,7 +120,7 @@ class LLMRouter:
         for pname, url, api_key, model in self._provider_chain(tier):
             payload: dict = {
                 "model": model,
-                "messages": messages,
+                "messages": _sanitize_messages_for_provider(messages, pname),
                 "temperature": 0.4 if tier == "smart" else 0.2,
                 "stream": False,
             }

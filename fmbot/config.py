@@ -74,7 +74,7 @@ class BotConfig:
     memory_dir: str = "/opt/fm-cosmobot/runtime/memory"
     humanlike_dir: str = "/opt/fm-cosmobot/runtime/humanlike"
     humanlike_cache_ttl: float = 15.0
-    group_gate_enabled: bool = True
+    group_gate_enabled: bool = False
     matrix_enabled: bool = False
     matrix_homeserver: str = ""
     matrix_user: str = ""
@@ -176,3 +176,20 @@ def load_runtime() -> tuple[BotConfig, CredentialVault]:
     for d in (DATA_DIR, WORKSPACE_DIR, CUSTOM_SKILLS_DIR, DATA_DIR / "traces"):
         d.mkdir(parents=True, exist_ok=True)
     return cfg, vault
+
+
+def save_runtime_overrides(updates: dict) -> None:
+    """Persist runtime config overrides (non-secret) cleanly into runtime/config.json."""
+    RUNTIME_CFG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    cur: dict = {}
+    if RUNTIME_CFG_FILE.is_file():
+        try:
+            obj = json.loads(RUNTIME_CFG_FILE.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(obj, dict):
+                cur = obj
+        except Exception:
+            cur = {}
+    cur.update(updates or {})
+    tmp = RUNTIME_CFG_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(cur, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(RUNTIME_CFG_FILE)

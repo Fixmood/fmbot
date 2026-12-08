@@ -366,3 +366,53 @@ def test_matrix_owner_image_relay_to_qq(tmp_path: Path):
     msg = sent_qq[0][1]["message"]
     expected_b64 = base64.b64encode(b"PNG_BYTES").decode("ascii")
     assert msg == f"😼 Fixmood：[CQ:image,file=base64://{expected_b64}]"
+
+
+def test_vision_model_switch_reply_and_poke(tmp_path: Path, monkeypatch):
+    import asyncio
+    import fmbot.config as cfg_mod
+    from fmbot.llm import _sanitize_messages_for_provider
+    from fmbot.onebot import OneBotClient
+
+    monkeypatch.setattr(cfg_mod, "RUNTIME_CFG_FILE", tmp_path / "rt_cfg.json")
+    import fmbot.react as react_mod
+    monkeypatch.setattr(react_mod, "save_runtime_overrides", lambda upd: (tmp_path / "rt_cfg.json").write_text(json.dumps(upd), encoding="utf-8"))
+
+    mm = [{"role": "user", "content": [{"type": "text", "text": "看图"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}}]}]
+    assert isinstance(_sanitize_messages_for_provider(mm, "agy")[0]["content"], list)
+    assert "[附带 1 张图片]" in _sanitize_messages_for_provider(mm, "deepseek")[0]["content"]
+
+    cfg = BotConfig(bot_qq="999000111", owner_ids=["1000001"], active_groups=["2000001"], group_gate_enabled=False)
+    vault = CredentialVault()
+    store = StateStore(tmp_path / "full.db")
+    forge = SkillForge(tmp_path / "skills", tmp_path / "ws")
+    tools = ToolRegistry(cfg, vault, store, forge)
+    react = ReactEngine(cfg, vault, store, None, tools)  # type: ignore[arg-type]
+
+    # Quick model switch
+    sw = react.try_quick_command("用codex", "qq_priv_1000001", True, "private", "1000001")
+    assert sw and "codex" in sw and cfg.primary_provider == "codex"
+    sw2 = react.try_quick_command("切gemini", "qq_priv_1000001", True, "private", "1000001")
+    assert sw2 and "agy" in sw2 and cfg.primary_provider == "agy"
+
+    # OneBot reply-to-bot trigger + image extraction + poke cooldown
+    ob = OneBotClient(cfg, vault, react)
+    ob._sent_msg_ids.append("998877")
+    ok, body, is_own, imgs = ob._should_handle({
+        "post_type": "message", "message_type": "group", "group_id": 2000001, "user_id": 123456,
+        "message": [
+            {"type": "reply", "data": {"id": "998877"}},
+            {"type": "text", "data": {"text": "帮我看下"}},
+            {"type": "image", "data": {"url": "https://example.com/a.jpg"}},
+        ],
+    })
+    assert ok and body == "帮我看下" and not is_own and imgs == ["https://example.com/a.jpg"]
+
+    sent: list[dict] = []
+    async def _fake_send(action, params, timeout_s=15.0):
+        sent.append({"action": action, "params": params})
+        return {"status": "ok"}
+    ob.send_action = _fake_send  # type: ignore[method-assign]
+    asyncio.run(ob._handle_poke({"post_type": "notice", "sub_type": "poke", "group_id": 2000001, "user_id": 123456, "target_id": 999000111}))
+    asyncio.run(ob._handle_poke({"post_type": "notice", "sub_type": "poke", "group_id": 2000001, "user_id": 123456, "target_id": 999000111}))
+    assert len(sent) == 1 and sent[0]["action"] == "send_group_msg"

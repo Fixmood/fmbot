@@ -124,6 +124,7 @@ class MatrixClient:
         self._member_names: dict[str, str] = {}
         self._qq_profiles: dict[str, str] = {}
         self._qq_profiles_mtime: float = 0.0
+        self._event_images: dict[str, str] = {}
         self._start_ms = int(time.time() * 1000)
 
     def _base_url(self) -> str:
@@ -333,6 +334,9 @@ class MatrixClient:
         mtype = str(content.get("msgtype") or "")
         body = str(content.get("body") or "").strip()
         if mtype == "m.image":
+            mxc = str(content.get("url") or "").strip()
+            if mxc.startswith("mxc://"):
+                self._event_images[eid] = mxc
             body = f"[图片: {body}]" if body else "[图片]"
         elif mtype != "m.text" or not body:
             return
@@ -362,7 +366,11 @@ class MatrixClient:
             return False, "", False, ""
 
         content = evt.get("content") if isinstance(evt.get("content"), dict) else {}
-        if str(content.get("msgtype") or "") != "m.text":
+        msgtype = str(content.get("msgtype") or "")
+        is_direct = room_id in {str(x).strip() for x in self.cfg.matrix_direct_rooms if str(x).strip()}
+        if msgtype == "m.image" and is_direct:
+            return True, "请看一下这张图片内容", sender in {str(x).strip() for x in self.cfg.matrix_superusers if str(x).strip()}, eid
+        if msgtype != "m.text":
             return False, "", False, ""
         body = str(content.get("body") or "").strip()
         if not body:
@@ -404,25 +412,18 @@ class MatrixClient:
             return True, cleaned, is_owner, eid
         return False, "", False, ""
 
-    async def _dispatch(self, room_id: str, sender: str, text: str, is_owner: bool, reply_to: str) -> None:
+    async def _dispatch(self, room_id: str, sender: str, text: str, is_owner: bool, reply_to: str, img_mxc: str = "") -> None:
         conv_key = f"mx_room_{room_id}"
-        if is_owner and text.strip() in ("/reset", "重置对话", "清空记忆"):
-            with self.react.store._lock, self.react.store._conn() as c:
-                c.execute("DELETE FROM messages WHERE conv_key=?", (conv_key,))
-            await asyncio.to_thread(self.send_text_sync, room_id, "好嘞，当前 Matrix 房间会话上下文已清空", reply_to, True)
+        quick = self.react.try_quick_command(text, conv_key, is_owner, "group", room_id, scope_override=f"matrix:room:{room_id}")
+        if quick is not None:
+            await asyncio.to_thread(self.send_text_sync, room_id, quick, reply_to, True)
             return
 
-        if is_owner and text.strip() in ("开启拟人模式", "打开拟人模式", "拟人模式开启"):
-            r = self.react.humanlike.set_enabled("group", room_id, True, scope_override=f"matrix:room:{room_id}")
-            msg = "好哒，已为当前 Matrix 房间开启拟人模式，后台也同步改好啦～" if r.get("ok") else f"切换失败：{r.get('error')}"
-            await asyncio.to_thread(self.send_text_sync, room_id, msg, reply_to, True)
-            return
-
-        if is_owner and text.strip() in ("关闭拟人模式", "退出拟人模式", "平常模式"):
-            r = self.react.humanlike.set_enabled("group", room_id, False, scope_override=f"matrix:room:{room_id}")
-            msg = "已切回标准助手模式，后台同步已关闭拟人。" if r.get("ok") else f"切换失败：{r.get('error')}"
-            await asyncio.to_thread(self.send_text_sync, room_id, msg, reply_to, True)
-            return
+        data_uris: list[str] = []
+        if img_mxc and img_mxc.startswith("mxc://"):
+            raw = await asyncio.to_thread(self._download_mxc_sync, img_mxc)
+            if raw:
+                data_uris.append("data:image/jpeg;base64," + base64.b64encode(raw).decode("ascii"))
 
         def _pre_ack(ack_txt: str) -> None:
             if ack_txt:
@@ -443,6 +444,7 @@ class MatrixClient:
             sender,
             None,
             _pre_ack,
+            data_uris,
         )
         ans = str(res.get("answer") or "").strip()
         is_hl = bool(res.get("humanlike", False))
@@ -487,7 +489,7 @@ class MatrixClient:
         mtype = str(content.get("msgtype") or "")
         body = str(content.get("body") or "").strip()
         if mtype == "m.text":
-            if not body or body in ("/reset", "重置对话", "清空记忆", "开启拟人模式", "打开拟人模式", "拟人模式开启", "关闭拟人模式", "退出拟人模式", "平常模式"):
+            if not body or body in ("/reset", "重置对话", "清空记忆", "开启拟人模式", "打开拟人模式", "拟人模式开启", "关闭拟人模式", "退出拟人模式", "平常模式", "现在什么模型", "当前模型", "查看模型") or (len(body) <= 16 and any(w in body for w in ("用", "切", "换")) and any(m in body.lower() for m in ("codex", "deepseek", "gemini", "agy", "gpt"))):
                 return
             msg_out = f"😼 Fixmood：{body}"
         elif mtype == "m.image":
@@ -585,7 +587,11 @@ class MatrixClient:
                             ):
                                 asyncio.create_task(self._relay_owner_to_qq(room_id, sender_now, evt))
                             if ok and txt:
-                                asyncio.create_task(self._dispatch(room_id, sender_now, txt, is_owner, eid))
+                                c_now = (evt or {}).get("content") if isinstance((evt or {}).get("content"), dict) else {}
+                                r_now = (c_now.get("m.relates_to") or {}).get("m.in_reply_to") if isinstance(c_now.get("m.relates_to"), dict) else {}
+                                rep_eid = str((r_now or {}).get("event_id") or "") if isinstance(r_now, dict) else ""
+                                img_mxc = str(c_now.get("url") or "") if str(c_now.get("msgtype") or "") == "m.image" else self._event_images.get(rep_eid, "")
+                                asyncio.create_task(self._dispatch(room_id, sender_now, txt, is_owner, eid, img_mxc))
             except Exception as exc:
                 msg = str(exc)
                 if "401" in msg or "M_UNKNOWN_TOKEN" in msg:

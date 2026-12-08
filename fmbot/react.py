@@ -5,7 +5,8 @@ import json
 import time
 from typing import Callable
 
-from .config import BotConfig, CredentialVault
+import re
+from .config import BotConfig, CredentialVault, save_runtime_overrides
 from .llm import LLMRouter
 from .persona import HumanlikeManager, build_persona_context
 from .store import StateStore
@@ -68,6 +69,49 @@ class ReactEngine:
             parts.append(extra_ctx)
         return "\n\n".join(parts)
 
+    def try_quick_command(
+        self,
+        text: str,
+        conv_key: str,
+        is_owner: bool,
+        chat_kind: str,
+        chat_id: str,
+        scope_override: str = "",
+    ) -> str | None:
+        raw = (text or "").strip()
+        if not is_owner or not raw:
+            return None
+        if raw in ("/reset", "重置对话", "清空记忆"):
+            with self.store._lock, self.store._conn() as c:
+                c.execute("DELETE FROM messages WHERE conv_key=?", (conv_key,))
+            return "好嘞，当前会话上下文已清空"
+        if raw in ("开启拟人模式", "打开拟人模式", "拟人模式开启"):
+            r = self.humanlike.set_enabled(chat_kind, chat_id, True, scope_override=scope_override)
+            return "好哒，已为你开启拟人模式，后台也同步改好啦～" if r.get("ok") else f"切换失败：{r.get('error')}"
+        if raw in ("关闭拟人模式", "退出拟人模式", "平常模式"):
+            r = self.humanlike.set_enabled(chat_kind, chat_id, False, scope_override=scope_override)
+            return "已切回标准助手模式，后台同步已关闭拟人。" if r.get("ok") else f"切换失败：{r.get('error')}"
+        if raw in ("现在什么模型", "当前模型", "查看模型"):
+            return f"当前主模型源：{self.cfg.primary_provider}（支持：用codex / 切deepseek / 用gemini）"
+        compact = re.sub(r"\s+", "", raw.lower())
+        if len(compact) <= 16 and any(w in compact for w in ("用", "切", "换")):
+            target = ""
+            if "codex" in compact or "gpt" in compact:
+                target = "codex"
+            elif "deepseek" in compact or "ds" in compact:
+                target = "deepseek"
+            elif "gemini" in compact or "agy" in compact or "默认" in compact:
+                target = "agy"
+            if target:
+                self.cfg.primary_provider = target
+                try:
+                    save_runtime_overrides({"primary_provider": target})
+                except Exception:
+                    pass
+                label = {"agy": "agy (Gemini)", "codex": "codex (GPT)", "deepseek": "deepseek"}[target]
+                return f"已切换主模型源为：{label}"
+        return None
+
     def run(
         self,
         user_text: str,
@@ -83,6 +127,7 @@ class ReactEngine:
         sender_id: str = "",
         is_humanlike_override: bool | None = None,
         pre_ack_cb: Callable[[str], None] | None = None,
+        image_urls: list[str] | None = None,
     ) -> dict:
         t0 = time.time()
         eff_cid = chat_id or (conv_key.split("_")[-1] if "_" in conv_key else "")
@@ -94,7 +139,14 @@ class ReactEngine:
         for h in history:
             r = "assistant" if h["role"] == "assistant" else "user"
             messages.append({"role": r, "content": h["content"]})
-        messages.append({"role": "user", "content": user_text})
+        imgs = [u for u in (image_urls or []) if isinstance(u, str) and u.strip()][:3]
+        if imgs:
+            parts_u: list[dict] = [{"type": "text", "text": user_text or "请看一下图片内容"}]
+            for iu in imgs:
+                parts_u.append({"type": "image_url", "image_url": {"url": iu}})
+            messages.append({"role": "user", "content": parts_u})
+        else:
+            messages.append({"role": "user", "content": user_text})
 
         steps_trace: list[dict] = []
         provider_used = ""
