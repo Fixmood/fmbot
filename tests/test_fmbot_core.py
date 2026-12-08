@@ -293,7 +293,7 @@ def test_matrix_to_qq_bridge_mirror_and_echo_guard(tmp_path: Path):
 
     # Owner message relay + clean owner mirror (no stiff [Matrix owner] prefix)
     sent_qq.clear()
-    asyncio.run(mx._relay_owner_to_qq("!moran:example.org", "@owner:example.org", "fm hi"))
+    asyncio.run(mx._relay_owner_to_qq("!moran:example.org", "@owner:example.org", {"type": "m.room.message", "content": {"msgtype": "m.text", "body": "fm hi"}}))
     asyncio.run(mx._mirror_to_qq("!moran:example.org", "@owner:example.org", "你好 **Fix哥**", is_hl=False))
     assert sent_qq[0][1]["message"] == "😼 Fixmood：fm hi"
     assert sent_qq[1][1]["message"] == "你好 Fix哥"
@@ -331,3 +331,38 @@ def test_room_log_passive_capture_and_chat_log_tool(tmp_path: Path):
 
     res = tools.execute("chat_log", {"limit": 10, "keyword": "2.5D"}, {"is_owner": False, "conv_key": "mx_room_!moran:example.org"})
     assert res["ok"] is True and res["count"] == 1 and "2.5D" in res["lines"][0]
+
+
+def test_matrix_owner_image_relay_to_qq(tmp_path: Path):
+    import asyncio, base64
+    from fmbot.matrix import MatrixClient
+
+    sent_qq: list[tuple[str, dict]] = []
+
+    class FakeOneBot:
+        async def send_action(self, action: str, params: dict):
+            sent_qq.append((action, params))
+            return {"status": "ok"}
+
+    cfg = BotConfig(
+        matrix_enabled=True,
+        matrix_superusers=["@owner:example.org"],
+        matrix_active_rooms=["!moran:example.org"],
+        matrix_qq_bridges={"!moran:example.org": "906230999"},
+    )
+    vault = CredentialVault()
+    store = StateStore(tmp_path / "img.db")
+    forge = SkillForge(tmp_path / "skills", tmp_path / "ws")
+    tools = ToolRegistry(cfg, vault, store, forge)
+    react = ReactEngine(cfg, vault, store, None, tools)  # type: ignore[arg-type]
+    mx = MatrixClient(cfg, vault, react, onebot=FakeOneBot())
+    mx._download_mxc_sync = lambda mxc: b"PNG_BYTES" if mxc == "mxc://example.org/abc" else None  # type: ignore[method-assign]
+
+    asyncio.run(mx._relay_owner_to_qq("!moran:example.org", "@owner:example.org", {
+        "type": "m.room.message",
+        "content": {"msgtype": "m.image", "body": "image.png", "url": "mxc://example.org/abc"},
+    }))
+    assert len(sent_qq) == 1
+    msg = sent_qq[0][1]["message"]
+    expected_b64 = base64.b64encode(b"PNG_BYTES").decode("ascii")
+    assert msg == f"😼 Fixmood：[CQ:image,file=base64://{expected_b64}]"

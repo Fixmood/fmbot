@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import html
 import json
 import mimetypes
@@ -444,18 +445,54 @@ class MatrixClient:
             self.react.store.add_room_log(conv_key, self.cfg.matrix_bot_id or '@fm', 'FM', ans)
         await self._mirror_to_qq(room_id, sender, ans, is_hl)
 
-    async def _relay_owner_to_qq(self, room_id: str, sender: str, body: str) -> None:
-        if not self.onebot or not body:
+    def _download_mxc_sync(self, mxc_url: str) -> bytes | None:
+        m = re.match(r"^mxc://([^/]+)/([^/?#]+)", (mxc_url or "").strip())
+        if not m:
+            return None
+        srv, mid = quote(m.group(1)), quote(m.group(2))
+        tok = self._ensure_login_sync()
+        for path in (
+            f"/_matrix/client/v1/media/download/{srv}/{mid}",
+            f"/_matrix/media/v3/download/{srv}/{mid}",
+        ):
+            try:
+                req = Request(self._base_url() + path, headers={"Authorization": f"Bearer {tok}", "User-Agent": "FMBot/1.0"})
+                with urlopen(req, timeout=20.0) as resp:
+                    raw = resp.read(12 * 1024 * 1024)
+                if raw:
+                    return raw
+            except Exception:
+                continue
+        return None
+
+    async def _relay_owner_to_qq(self, room_id: str, sender: str, evt: dict) -> None:
+        if not self.onebot or not isinstance(evt, dict):
             return
         if sender not in {str(x).strip() for x in self.cfg.matrix_superusers if str(x).strip()}:
-            return
-        if body.strip() in ("/reset", "重置对话", "清空记忆", "开启拟人模式", "打开拟人模式", "拟人模式开启", "关闭拟人模式", "退出拟人模式", "平常模式"):
             return
         gid_str = str((self.cfg.matrix_qq_bridges or {}).get(room_id) or "").strip()
         if not gid_str or not gid_str.isdigit():
             return
+        content = evt.get("content") if isinstance(evt.get("content"), dict) else {}
+        mtype = str(content.get("msgtype") or "")
+        body = str(content.get("body") or "").strip()
+        if mtype == "m.text":
+            if not body or body in ("/reset", "重置对话", "清空记忆", "开启拟人模式", "打开拟人模式", "拟人模式开启", "关闭拟人模式", "退出拟人模式", "平常模式"):
+                return
+            msg_out = f"😼 Fixmood：{body}"
+        elif mtype == "m.image":
+            mxc = str(content.get("url") or "").strip()
+            raw = await asyncio.to_thread(self._download_mxc_sync, mxc)
+            if not raw:
+                return
+            b64 = base64.b64encode(raw).decode("ascii")
+            is_auto_fname = bool(re.fullmatch(r"(?:image|screenshot|img|photo|pic)[_-]?\d*\.(?:png|jpe?g|gif|webp)", body, flags=re.IGNORECASE))
+            cap = "" if (not body or is_auto_fname) else (body + " ")
+            msg_out = f"😼 Fixmood：{cap}[CQ:image,file=base64://{b64}]"
+        else:
+            return
         try:
-            r = await self.onebot.send_action("send_group_msg", {"group_id": int(gid_str), "message": f"😼 Fixmood：{body.strip()}"})
+            r = await self.onebot.send_action("send_group_msg", {"group_id": int(gid_str), "message": msg_out})
             if isinstance(r, dict) and r.get("status") != "ok":
                 print(f"[fmbot-mx-qq] owner relay failed: {r}", flush=True)
         except Exception as exc:
@@ -526,16 +563,17 @@ class MatrixClient:
                             await asyncio.to_thread(self._capture_room_log, room_id, evt)
                             ok, txt, is_owner, eid = await asyncio.to_thread(self._should_handle_event, room_id, evt)
                             sender_now = str((evt or {}).get("sender") or "")
-                            body_now = str(((evt or {}).get("content") or {}).get("body") or "").strip() if isinstance((evt or {}).get("content"), dict) else ""
+                            content_now = (evt or {}).get("content") if isinstance((evt or {}).get("content"), dict) else {}
+                            mtype_now = str(content_now.get("msgtype") or "")
                             if (
                                 self.is_claimed_room(room_id)
                                 and str((evt or {}).get("type") or "") == "m.room.message"
-                                and body_now
+                                and mtype_now in ("m.text", "m.image")
                                 and int((evt or {}).get("origin_server_ts") or 0) >= self._start_ms - 5000
                                 and sender_now in {str(x).strip() for x in self.cfg.matrix_superusers if str(x).strip()}
                                 and (not self.cfg.bot_qq or not sender_now.startswith(f"@qq_{self.cfg.bot_qq}:"))
                             ):
-                                asyncio.create_task(self._relay_owner_to_qq(room_id, sender_now, body_now))
+                                asyncio.create_task(self._relay_owner_to_qq(room_id, sender_now, evt))
                             if ok and txt:
                                 asyncio.create_task(self._dispatch(room_id, sender_now, txt, is_owner, eid))
             except Exception as exc:
