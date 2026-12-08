@@ -65,6 +65,10 @@ class BotConfig:
     require_approval_for_forge: bool = False
     require_approval_for_high_risk: bool = True
     primary_provider: str = "agy"  # agy | deepseek | codex
+    agy_model: str = ""
+    codex_model: str = "gpt-6.2-sol"
+    deepseek_model: str = "deepseek-chat"
+    reasoning_effort: str = ""
     agy_url: str = "http://172.20.0.1:18788"
     codex_url: str = "http://172.20.0.1:18787"
     deepseek_url: str = "https://api.deepseek.com"

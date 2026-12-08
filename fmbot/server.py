@@ -4,11 +4,13 @@ from __future__ import annotations
 import json
 import threading
 from http import HTTPStatus
+from urllib.parse import parse_qs, urlparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from .autonomy import AutonomyEngine
-from .config import BotConfig, CredentialVault
+from .config import BotConfig, CredentialVault, save_runtime_overrides
 from .react import ReactEngine
+from .admin_queries import AdminQueryService
 from .store import StateStore
 from .tools import ToolRegistry
 
@@ -21,6 +23,8 @@ def create_http_server(
     react: ReactEngine,
     autonomy: AutonomyEngine,
 ) -> ThreadingHTTPServer:
+    admin_q = AdminQueryService(store)
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, _fmt: str, *_args: object) -> None:
             return
@@ -43,6 +47,10 @@ def create_http_server(
                     "ok": True,
                     "service": "fmbot",
                     "primary_provider": cfg.primary_provider,
+                    "agy_model": getattr(cfg, "agy_model", ""),
+                    "codex_model": getattr(cfg, "codex_model", "gpt-6.2-sol"),
+                    "deepseek_model": getattr(cfg, "deepseek_model", "deepseek-chat"),
+                    "reasoning_effort": getattr(cfg, "reasoning_effort", ""),
                     "onebot_enabled": cfg.onebot_enabled,
                     "active_groups": cfg.active_groups,
                     "custom_skills": len(tools.forge.list_skills()),
@@ -83,6 +91,10 @@ def create_http_server(
                     "host": cfg.host,
                     "port": cfg.port,
                     "primary_provider": cfg.primary_provider,
+                    "agy_model": getattr(cfg, "agy_model", ""),
+                    "codex_model": getattr(cfg, "codex_model", "gpt-6.2-sol"),
+                    "deepseek_model": getattr(cfg, "deepseek_model", "deepseek-chat"),
+                    "reasoning_effort": getattr(cfg, "reasoning_effort", ""),
                     "onebot_enabled": cfg.onebot_enabled,
                     "active_groups": cfg.active_groups,
                     "active_users": cfg.active_users,
@@ -94,6 +106,56 @@ def create_http_server(
                     "secrets_redacted": True,
                 })
                 return
+
+            parsed = urlparse(self.path)
+            p = parsed.path
+            qs = parse_qs(parsed.query)
+            def qstr(k: str, d: str = "") -> str:
+                v = qs.get(k)
+                return str(v[0]) if v else d
+            def qint(k: str, d: int = 0) -> int:
+                try:
+                    return int(qstr(k, str(d)))
+                except Exception:
+                    return d
+
+            if p == "/v1/admin/overview":
+                self._send_json(HTTPStatus.OK, admin_q.overview_stats())
+                return
+            if p == "/v1/admin/messages":
+                self._send_json(HTTPStatus.OK, admin_q.query_messages(
+                    q=qstr("q"),
+                    chat=qstr("chat"),
+                    days=qint("days", 0),
+                    limit=qint("limit", 100),
+                    offset=qint("offset", 0),
+                    bot_only=qstr("bot").lower() in ("1", "true", "yes"),
+                ))
+                return
+            if p == "/v1/admin/analytics/messages":
+                self._send_json(HTTPStatus.OK, admin_q.analytics_messages(days=qint("days", 14), chat=qstr("chat")))
+                return
+            if p == "/v1/admin/analytics/latency":
+                self._send_json(HTTPStatus.OK, admin_q.analytics_latency(days=qint("days", 7)))
+                return
+            if p == "/v1/admin/analytics/groups":
+                self._send_json(HTTPStatus.OK, admin_q.analytics_groups(days=qint("days", 30), limit=qint("limit", 15)))
+                return
+            if p == "/v1/admin/groups/counts":
+                self._send_json(HTTPStatus.OK, admin_q.groups_counts())
+                return
+            if p == "/v1/admin/groups/detail":
+                self._send_json(HTTPStatus.OK, admin_q.group_detail(qstr("group_id")))
+                return
+            if p == "/v1/admin/tools":
+                self._send_json(HTTPStatus.OK, admin_q.tools_stats_and_audit(
+                    days=qint("days", 7), tool=qstr("tool"), status=qstr("status"), limit=qint("limit", 200),
+                ))
+                return
+            if p == "/v1/admin/members":
+                self._send_json(HTTPStatus.OK, admin_q.search_members(q=qstr("q"), limit=qint("limit", 500)))
+                return
+
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
 
         def do_POST(self) -> None:
@@ -103,6 +165,39 @@ def create_http_server(
                 self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
                 return
 
+            if self.path.startswith("/v1/models/switch"):
+                raw_p = str(body.get("provider") or "").strip().lower()
+                alias_map = {"fm-codex": "codex", "codex": "codex", "gpt": "codex", "agy": "agy", "agy-acp": "agy", "gemini": "agy"}
+                target = alias_map.get(raw_p, "deepseek" if "deepseek" in raw_p else "")
+                if target not in ("agy", "codex", "deepseek"):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"unsupported provider: {raw_p}"})
+                    return
+                updates: dict[str, Any] = {"primary_provider": target}
+                cfg.primary_provider = target
+                mid = str(body.get("model_id") or "").strip()
+                eff = str(body.get("effort") or "").strip().lower()
+                if mid:
+                    if target == "agy":
+                        cfg.agy_model = mid
+                        updates["agy_model"] = mid
+                    elif target == "codex":
+                        cfg.codex_model = mid
+                        updates["codex_model"] = mid
+                    else:
+                        cfg.deepseek_model = mid
+                        updates["deepseek_model"] = mid
+                if eff:
+                    cfg.reasoning_effort = eff
+                    updates["reasoning_effort"] = eff
+                save_runtime_overrides(updates)
+                self._send_json(HTTPStatus.OK, {
+                    "ok": True,
+                    "primary_provider": target,
+                    "model_id": mid,
+                    "effort": eff,
+                    "via": "fmbot",
+                })
+                return
             if self.path.startswith("/v1/ask"):
                 txt = str(body.get("prompt") or body.get("text") or "").strip()
                 if not txt:

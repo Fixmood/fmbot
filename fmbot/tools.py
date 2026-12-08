@@ -469,6 +469,46 @@ class ToolRegistry:
             },
             _chat_log,
         )
+        def _chat_search(a: dict, ctx: dict) -> dict:
+            is_owner = bool(ctx.get("is_owner"))
+            req_scope = str(a.get("scope") or "").strip()
+            cur_ck = str(ctx.get("conv_key") or "").strip()
+            if req_scope == "all":
+                ck = "all" if is_owner else cur_ck
+            elif req_scope and is_owner:
+                ck = f"qq_group_{req_scope}" if req_scope.isdigit() else req_scope
+            else:
+                ck = cur_ck or ("all" if is_owner else "")
+            if not ck:
+                return {"ok": False, "error": "missing chat scope"}
+            lim = min(100, max(5, int(a.get("limit") or 30)))
+            kw = str(a.get("keyword") or "").strip()
+            snd = str(a.get("sender") or "").strip()
+            bef = float(a.get("before_ts") or 0.0)
+            res = self.store.search_room_logs(keyword=kw, conv_key=ck, sender=snd, limit=lim, before_ts=bef)
+            from datetime import datetime
+            lines = []
+            for r in res["rows"]:
+                tstr = datetime.fromtimestamp(float(r.get("created_at") or 0)).strftime("%Y-%m-%d %H:%M")
+                who = str(r.get("sender_name") or r.get("sender_id") or "成员")
+                lines.append(f"[{tstr}] ({r.get('conv_key','')}) {who}: {r.get('content','')}")
+            return {"ok": True, "scope": ck, "total_matches": res["total"], "returned": len(lines), "lines": lines}
+
+        self.register(
+            "chat_search",
+            "全量历史聊天检索工具（默认搜索全部历史时间范围，含全部已迁移历史与实时消息；支持 keyword 关键词、sender 发送人 QQ/昵称、scope='all' 跨全群仅主人可用，并返回真实命中总次数 total_matches）。",
+            {
+                "type": "object",
+                "properties": {
+                    "keyword": {"type": "string"},
+                    "sender": {"type": "string", "description": "发送人 QQ 号或昵称"},
+                    "scope": {"type": "string", "description": "可选：'all' 全库跨群（仅主人）或指定群号"},
+                    "limit": {"type": "integer", "default": 30},
+                    "before_ts": {"type": "number", "description": "可选：翻页用 UNIX 时间戳上限"},
+                },
+            },
+            _chat_search,
+        )
         self.register("memory_search", "检索长期记忆库（人设、跨群黑话、群友档案与历史备忘）。", {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}, _mem_search)
         self.register("memory_save", "把需要长期记住的规则、习惯或备忘写入长期记忆库。", {"type": "object", "properties": {"topic": {"type": "string"}, "content": {"type": "string"}}, "required": ["topic", "content"]}, _mem_save, owner_only=True)
 

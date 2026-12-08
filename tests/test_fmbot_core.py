@@ -445,3 +445,51 @@ def test_remaining_tools_typst_fish_memes_sendfile_and_typing(tmp_path: Path):
     mf = tmp_path / "memes.json"
     mf.write_text("[]", encoding="utf-8")
     assert pick_meme_bytes(BotConfig(memes_file=str(mf)))["ok"] is False
+
+
+def test_full_history_chat_search(tmp_path: Path):
+    cfg = BotConfig()
+    vault = CredentialVault()
+    store = StateStore(tmp_path / "hist.db")
+    forge = SkillForge(tmp_path / "skills", tmp_path / "ws")
+    tools = ToolRegistry(cfg, vault, store, forge)
+
+    store.add_room_log("qq_group_1001", "111", "张三", "今天魔然真好用")
+    store.add_room_log("qq_group_1002", "222", "李四", "魔然确实丝滑")
+
+    r_local = tools.execute("chat_search", {"keyword": "魔然"}, {"is_owner": False, "conv_key": "qq_group_1001"})
+    assert r_local["ok"] is True and r_local["total_matches"] == 1
+
+    r_all = tools.execute("chat_search", {"keyword": "魔然", "scope": "all"}, {"is_owner": True, "conv_key": "qq_group_1001"})
+    assert r_all["ok"] is True and r_all["total_matches"] == 2
+
+
+
+def test_admin_queries_and_model_switch(tmp_path):
+    from fmbot.admin_queries import AdminQueryService
+
+    store = StateStore(tmp_path / "admin.db")
+    store.add_room_log("qq_group_1001", "20001", "Alice", "hello world")
+    store.add_room_log("qq_group_1001", "FM", "FM", "hi alice")
+    store.record_trace("qq", "qq_group_1001", "ping", [{"tool": "chat_search", "ok": True, "preview": "ok"}], "pong", "agy", 420)
+
+    aq = AdminQueryService(store)
+    ov = aq.overview_stats()
+    assert ov["messages"] == 2
+    assert ov["bot_messages"] == 1
+
+    msgs = aq.query_messages(q="hello", chat="1001", days=7)
+    assert msgs["total"] == 1
+    assert msgs["rows"][0]["sender_username"] == "Alice"
+
+    an = aq.analytics_messages(days=7)
+    assert an["totals"]["messages"] == 2
+    assert an["source"] == "fmbot:room_logs"
+
+    lat = aq.analytics_latency(days=7)
+    assert lat["count"] == 1
+    assert lat["ms"]["p50"] == 420.0
+
+    tools = aq.tools_stats_and_audit(days=7)
+    assert tools["total_calls"] == 1
+    assert tools["stats_rows"][0]["tool"] == "chat_search"

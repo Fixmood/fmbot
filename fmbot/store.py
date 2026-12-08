@@ -79,6 +79,9 @@ class StateStore:
                     created_at REAL NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_rlog_conv ON room_logs(conv_key, id);
+                CREATE INDEX IF NOT EXISTS idx_rlog_conv_ts ON room_logs(conv_key, created_at);
+                CREATE INDEX IF NOT EXISTS idx_rlog_ts ON room_logs(created_at);
+                CREATE INDEX IF NOT EXISTS idx_rlog_sender ON room_logs(sender_id, created_at);
 
                 CREATE TABLE IF NOT EXISTS kv_state (
                     key TEXT PRIMARY KEY,
@@ -98,7 +101,7 @@ class StateStore:
     def recent_messages(self, conv_key: str, limit: int = 16) -> list[dict]:
         with self._lock, self._conn() as c:
             rows = c.execute(
-                "SELECT sender_id, sender_name, role, content, created_at FROM messages WHERE conv_key=? ORDER BY id DESC LIMIT ?",
+                "SELECT sender_id, sender_name, role, content, created_at FROM messages WHERE conv_key=? ORDER BY created_at DESC, id DESC LIMIT ?",
                 (conv_key, max(1, int(limit))),
             ).fetchall()
         return [dict(r) for r in reversed(rows)]
@@ -234,13 +237,50 @@ class StateStore:
                 like = f"%{kw}%"
                 rows = c.execute(
                     "SELECT sender_id, sender_name, content, created_at FROM room_logs "
-                    "WHERE conv_key=? AND (content LIKE ? OR sender_name LIKE ?) ORDER BY id DESC LIMIT ?",
+                    "WHERE conv_key=? AND (content LIKE ? OR sender_name LIKE ?) ORDER BY created_at DESC, id DESC LIMIT ?",
                     (conv_key, like, like, lim),
                 ).fetchall()
             else:
                 rows = c.execute(
                     "SELECT sender_id, sender_name, content, created_at FROM room_logs "
-                    "WHERE conv_key=? ORDER BY id DESC LIMIT ?",
+                    "WHERE conv_key=? ORDER BY created_at DESC, id DESC LIMIT ?",
                     (conv_key, lim),
                 ).fetchall()
         return [dict(r) for r in reversed(rows)]
+
+    def search_room_logs(
+        self,
+        keyword: str = "",
+        conv_key: str = "",
+        sender: str = "",
+        limit: int = 30,
+        before_ts: float = 0.0,
+    ) -> dict:
+        lim = max(1, min(100, int(limit)))
+        where = ["1=1"]
+        params: list[object] = []
+        ck = (conv_key or "").strip()
+        if ck and ck != "all":
+            where.append("conv_key=?")
+            params.append(ck)
+        kw = (keyword or "").strip()
+        if kw:
+            where.append("content LIKE ?")
+            params.append(f"%{kw}%")
+        snd = (sender or "").strip()
+        if snd:
+            where.append("(sender_id=? OR sender_name LIKE ?)")
+            params.extend([snd, f"%{snd}%"])
+        if before_ts and float(before_ts) > 0:
+            where.append("created_at < ?")
+            params.append(float(before_ts))
+        wsql = " WHERE " + " AND ".join(where)
+        with self._lock, self._conn() as c:
+            total = int(c.execute("SELECT COUNT(*) FROM room_logs" + wsql, tuple(params)).fetchone()[0])
+            rows = c.execute(
+                "SELECT conv_key, sender_id, sender_name, content, created_at FROM room_logs"
+                + wsql
+                + " ORDER BY created_at DESC, id DESC LIMIT ?",
+                tuple(params) + (lim,),
+            ).fetchall()
+        return {"total": total, "rows": [dict(r) for r in reversed(rows)]}

@@ -87,21 +87,23 @@ class LLMRouter:
 
     def _provider_chain(self, tier: str = "smart") -> list[tuple[str, str, str, str]]:
         # (name, url, api_key, model)
-        ds_model = "deepseek-chat"
-        agy_model = "gemini-4-hydrogen-low" if tier == "fast" else "gemini-4-hydrogen-medium"
+        ds_model = (getattr(self.cfg, "deepseek_model", "") or "").strip() or "deepseek-chat"
+        agy_override = (getattr(self.cfg, "agy_model", "") or "").strip()
+        agy_model = agy_override or ("gemini-4-hydrogen-low" if tier == "fast" else "gemini-4-hydrogen-medium")
+        codex_model = (getattr(self.cfg, "codex_model", "") or "").strip() or codex_model
         chain_map = {
             "agy": [
                 ("agy", self.cfg.agy_url.rstrip("/") + "/v1/chat/completions", "", agy_model),
-                ("codex", self.cfg.codex_url.rstrip("/") + "/v1/chat/completions", self.vault.codex_api_key, "gpt-6.2-sol"),
+                ("codex", self.cfg.codex_url.rstrip("/") + "/v1/chat/completions", self.vault.codex_api_key, codex_model),
                 ("deepseek", self.cfg.deepseek_url.rstrip("/") + "/v1/chat/completions", self.vault.deepseek_api_key, ds_model),
             ],
             "deepseek": [
                 ("deepseek", self.cfg.deepseek_url.rstrip("/") + "/v1/chat/completions", self.vault.deepseek_api_key, ds_model),
-                ("codex", self.cfg.codex_url.rstrip("/") + "/v1/chat/completions", self.vault.codex_api_key, "gpt-6.2-sol"),
+                ("codex", self.cfg.codex_url.rstrip("/") + "/v1/chat/completions", self.vault.codex_api_key, codex_model),
                 ("agy", self.cfg.agy_url.rstrip("/") + "/v1/chat/completions", "", agy_model),
             ],
             "codex": [
-                ("codex", self.cfg.codex_url.rstrip("/") + "/v1/chat/completions", self.vault.codex_api_key, "gpt-6.2-sol"),
+                ("codex", self.cfg.codex_url.rstrip("/") + "/v1/chat/completions", self.vault.codex_api_key, codex_model),
                 ("deepseek", self.cfg.deepseek_url.rstrip("/") + "/v1/chat/completions", self.vault.deepseek_api_key, ds_model),
                 ("agy", self.cfg.agy_url.rstrip("/") + "/v1/chat/completions", "", agy_model),
             ],
