@@ -48,6 +48,7 @@ class OneBotClient:
         self.react = react
         self._running = False
         self._ws = None
+        self.matrix = None
         self._pending: dict[str, asyncio.Future] = {}
         self._loop: asyncio.AbstractEventLoop | None = None
         self._sent_msg_ids: deque[str] = deque(maxlen=256)
@@ -176,11 +177,12 @@ class OneBotClient:
 
             addressed = (
                 f"[CQ:at,qq={self.cfg.bot_qq}]" in clean_raw
-                or bool(re.match(r"^(?:@?fm(?:bot)?|FM)(?:[\s,:，：]+|$)", clean_raw))
+                or bool(re.match(r"^(?:@?(?:fm(?:bot)?))(?:$|[\s,:，：?!？！~～]|[^\x00-\x7f])", clean_raw, flags=re.IGNORECASE))
                 or (bool(reply_id) and reply_id in self._sent_msg_ids)
             )
             cleaned = re.sub(r"\[CQ:at,qq=\d+\]", "", clean_raw).strip()
-            cleaned = re.sub(r"^(?:@?fm(?:bot)?|FM)[,，:：\s]*", "", cleaned).strip()
+            if re.match(r"^(?:@?(?:fm(?:bot)?))(?:$|[\s,:，：?!？！~～]|[^\x00-\x7f])", cleaned, flags=re.IGNORECASE):
+                cleaned = re.sub(r"^(?:@?(?:fm(?:bot)?))[,，:：\s]*", "", cleaned, count=1, flags=re.IGNORECASE).strip()
             if addressed:
                 if not cleaned and img_urls:
                     cleaned = "请看一下图片内容"
@@ -354,3 +356,10 @@ class OneBotClient:
             self.react.store.add_room_log(conv_key, str(self.cfg.bot_qq or "fm"), "FM", ans)
         chunks = format_qq_reply(ans, is_hl=is_hl)
         await self._send_reply_chunks(mtype, target_id, chunks)
+        if ans and mtype == "group" and self.matrix is not None:
+            for room_id, b_gid in (self.cfg.matrix_qq_bridges or {}).items():
+                if str(b_gid).strip() == gid:
+                    try:
+                        await asyncio.to_thread(self.matrix.send_text_sync, room_id, ans, "", True)
+                    except Exception as exc:
+                        print(f"[fmbot-qq-mx] mirror error: {exc}", flush=True)

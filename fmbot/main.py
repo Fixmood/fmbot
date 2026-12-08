@@ -51,6 +51,7 @@ def main() -> None:
     react = ReactEngine(cfg, vault, store, llm, tools, humanlike=hl)
     ob = OneBotClient(cfg, vault, react)
     mx = MatrixClient(cfg, vault, react, onebot=ob)
+    ob.matrix = mx
     tools.ws_action = ob.send_action_sync
     tools.mx_client = mx
     autonomy = AutonomyEngine(cfg, store, react, notify_cb=ob.notify_owner if cfg.onebot_enabled else None)

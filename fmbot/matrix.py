@@ -313,6 +313,12 @@ class MatrixClient:
         except Exception:
             pass
 
+    def _onebot_claims_room(self, room_id: str) -> bool:
+        if not self.cfg.onebot_enabled:
+            return False
+        bgid = str((self.cfg.matrix_qq_bridges or {}).get(room_id) or "").strip()
+        return bool(bgid and bgid in {str(x).strip() for x in self.cfg.active_groups if str(x).strip()})
+
     def _is_owner_sender(self, sender: str) -> bool:
         s = (sender or "").strip()
         if not s:
@@ -364,6 +370,8 @@ class MatrixClient:
             return
         if self.cfg.bot_qq and sender.startswith(f"@qq_{self.cfg.bot_qq}:"):
             return
+        if sender.startswith("@qq_") and self._onebot_claims_room(room_id):
+            return
         content = evt.get("content") if isinstance(evt.get("content"), dict) else {}
         mtype = str(content.get("msgtype") or "")
         body = str(content.get("body") or "").strip()
@@ -395,8 +403,10 @@ class MatrixClient:
         bot_id = (self.cfg.matrix_bot_id or self.cfg.matrix_user or "").strip()
         if not sender or (bot_id and sender == bot_id):
             return False, "", False, ""
-        # echo guard for bridged own bot QQ (e.g. @qq_<bot_qq>:pfeiwu.com)
+        # echo guard for bridged own bot QQ or bridged QQ group already handled directly by OneBot
         if self.cfg.bot_qq and sender.startswith(f"@qq_{self.cfg.bot_qq}:"):
+            return False, "", False, ""
+        if sender.startswith("@qq_") and self._onebot_claims_room(room_id):
             return False, "", False, ""
 
         content = evt.get("content") if isinstance(evt.get("content"), dict) else {}
@@ -430,15 +440,14 @@ class MatrixClient:
             # Skip one-word/bot ack replies when replying to FM
             if body not in ("收到", "好", "好的", "ok", "OK", "嗯", "咦") and not body.startswith("* "):
                 addressed = True
-        elif re.match(r"^(?:@?(?:fm(?:bot)?|FM))(?:[\s,:，：]+|$)", body, flags=re.IGNORECASE):
+        elif re.match(r"^(?:@?(?:fm(?:bot)?))(?:$|[\s,:，：?!？！~～]|[^\x00-\x7f])", body, flags=re.IGNORECASE):
             addressed = True
 
         cleaned = body
         if bot_id:
             cleaned = cleaned.replace(bot_id, "").strip()
-        cleaned = re.sub(r"^@(?:fm(?:bot)?)\s*[,:，：]*\s*", "", cleaned, flags=re.IGNORECASE).strip()
-        if re.match(r"^fm(?:bot)?(?:[\s,:，：]+|$)", cleaned, flags=re.IGNORECASE):
-            cleaned = re.sub(r"^fm(?:bot)?[\s,:，：]*", "", cleaned, count=1, flags=re.IGNORECASE).strip()
+        if re.match(r"^(?:@?(?:fm(?:bot)?))(?:$|[\s,:，：?!？！~～]|[^\x00-\x7f])", cleaned, flags=re.IGNORECASE):
+            cleaned = re.sub(r"^(?:@?(?:fm(?:bot)?))[,，:：\s]*", "", cleaned, count=1, flags=re.IGNORECASE).strip()
         if not cleaned:
             cleaned = "在呢？" if addressed else ""
 

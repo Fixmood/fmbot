@@ -549,3 +549,69 @@ def test_matrix_qq_bridged_owner_identity_at_fm_and_no_owner_at(tmp_path):
     asyncio.run(mx._mirror_to_qq("!room:example.org", "@qq_10001:bridge.local", "好的，我帮你去 GitHub 找找", False))
     assert len(sent_qq) == 1
     assert "[CQ:at," not in sent_qq[0][1]["message"]
+
+
+
+def test_cjk_nospace_fm_trigger_and_bridged_onebot_priority(tmp_path):
+    import time
+    from fmbot.llm import LLMRouter
+    from fmbot.matrix import MatrixClient
+    from fmbot.onebot import OneBotClient
+    from fmbot.react import ReactEngine
+    from fmbot.tools import ToolRegistry
+
+    cfg = BotConfig(
+        bot_qq="999000111",
+        owner_ids=["10001"],
+        onebot_enabled=True,
+        active_groups=["90001"],
+        matrix_enabled=True,
+        matrix_bot_id="@fm:example.org",
+        matrix_superusers=["@owner:example.org"],
+        matrix_active_rooms=["!room:example.org"],
+        matrix_qq_bridges={"!room:example.org": "90001"},
+        memory_dir=str(tmp_path / "mem"),
+        humanlike_dir=str(tmp_path / "hl"),
+        group_gate_enabled=False,
+    )
+    vault = CredentialVault()
+    store = StateStore(tmp_path / "test.db")
+    llm = LLMRouter(cfg, vault)
+    forge = SkillForge(tmp_path / "skills", tmp_path / "ws")
+    tools = ToolRegistry(cfg, vault, store, forge)
+    react = ReactEngine(cfg, vault, store, llm, tools)
+    ob = OneBotClient(cfg, vault, react)
+    mx = MatrixClient(cfg, vault, react, onebot=ob)
+
+    # CJK without space triggers, ASCII word ffmpeg does NOT
+    ok1, body1, is_own1, _ = ob._should_handle({
+        "post_type": "message", "message_type": "group", "group_id": 90001, "user_id": 20002,
+        "message": [{"type": "text", "data": {"text": "fm是什么模型"}}],
+    })
+    assert ok1 is True and body1 == "是什么模型" and is_own1 is False
+
+    ok2, _, _, _ = ob._should_handle({
+        "post_type": "message", "message_type": "group", "group_id": 90001, "user_id": 20002,
+        "message": [{"type": "text", "data": {"text": "ffmpeg怎么压制"}}],
+    })
+    assert ok2 is False
+
+    # Bridged @qq_... events in Matrix yield to OneBot when group is in active_groups (prevents double reply & bridge dependency)
+    mx_qq_ok, _, _, _ = mx._should_handle_event("!room:example.org", {
+        "type": "m.room.message",
+        "event_id": "$qqshadow1",
+        "sender": "@qq_10001:bridge.local",
+        "origin_server_ts": int(time.time() * 1000),
+        "content": {"msgtype": "m.text", "body": "fm 对比一下"},
+    })
+    assert mx_qq_ok is False
+
+    # Native Matrix owner message still triggers Matrix directly
+    mx_own_ok, mx_txt, mx_is_own, _ = mx._should_handle_event("!room:example.org", {
+        "type": "m.room.message",
+        "event_id": "$mxowner1",
+        "sender": "@owner:example.org",
+        "origin_server_ts": int(time.time() * 1000),
+        "content": {"msgtype": "m.text", "body": "fm是什么模型"},
+    })
+    assert mx_own_ok is True and mx_is_own is True and mx_txt == "是什么模型"
