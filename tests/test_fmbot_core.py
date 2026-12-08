@@ -704,3 +704,90 @@ def test_long_reply_and_multi_image_collapse_to_forward(tmp_path):
     fail_forward["on"] = True
     asyncio.run(ob._send_reply_chunks("group", 90001, [long_txt]))
     assert [a for a, _ in sent] == ["send_group_forward_msg", "send_group_msg"]
+
+
+
+def test_quoted_message_images_and_sender_knowledge_base(tmp_path):
+    import asyncio
+    import fmbot.onebot as ob_mod
+    from fmbot.llm import LLMRouter
+    from fmbot.onebot import OneBotClient
+    from fmbot.persona import build_persona_context
+    from fmbot.react import ReactEngine
+    from fmbot.tools import ToolRegistry
+
+    mem_dir = tmp_path / "mem"
+    cfg = BotConfig(bot_qq="999000111", owner_ids=["10001"], active_groups=["90001"], memory_dir=str(mem_dir))
+    vault = CredentialVault()
+    store = StateStore(tmp_path / "qk.db")
+    llm = LLMRouter(cfg, vault)
+    forge = SkillForge(tmp_path / "skills", tmp_path / "ws")
+    tools = ToolRegistry(cfg, vault, store, forge)
+    react = ReactEngine(cfg, vault, store, llm, tools)
+    ob = OneBotClient(cfg, vault, react)
+
+    # 1. Non-owner CAN read & save to their isolated sender_memory / memory_save without touching global/other files
+    non_owner_tools = {s["function"]["name"] for s in tools.openai_schemas(is_owner=False)}
+    assert "sender_memory" in non_owner_tools and "memory_save" in non_owner_tools
+
+    r1 = tools.execute("sender_memory", {"action": "append", "content": "自然码拆字笔记：双拼先看声母"}, {"is_owner": False, "sender_id": "20002"})
+    assert r1["ok"] is True and r1["sender_id"] == "20002"
+    r2 = tools.execute("memory_save", {"topic": "快捷键", "content": "Ctrl+Shift+R 强刷"}, {"is_owner": False, "sender_id": "20002"})
+    assert r2["ok"] is True
+    assert not (mem_dir / "self" / "fmbot_快捷键.md").exists()
+
+    ctx = build_persona_context(cfg, "group", "90001", "20002", "查下我的笔记", False)
+    assert "自然码拆字笔记" in ctx and "Ctrl+Shift+R" in ctx
+
+    # 2. Quoted message fetches text + images via get_msg and forwards both into react.run
+    captured = {}
+
+    async def fake_send(action, params, timeout_s=15.0):
+        if action == "get_msg":
+            return {
+                "status": "ok",
+                "data": {
+                    "sender": {"nickname": "滑顺吐司", "user_id": 30003},
+                    "message": [
+                        {"type": "text", "data": {"text": "这是两张评测长图"}},
+                        {"type": "image", "data": {"url": "https://example.com/q1.png"}},
+                        {"type": "image", "data": {"url": "https://example.com/q2.png"}},
+                    ],
+                },
+            }
+        return {"status": "ok", "data": {"message_id": "out_1"}}
+
+    ob.send_action = fake_send  # type: ignore[method-assign]
+    orig_dl = ob_mod._download_image_data_uri
+    ob_mod._download_image_data_uri = lambda u: f"data:image/png;base64,FAKE_{u[-6:]}"
+    orig_run = react.run
+    def fake_run(prompt, **kw):
+        captured["prompt"] = prompt
+        captured["images"] = kw.get("image_urls")
+        return {"ok": True, "answer": "收到，总结完毕。", "humanlike": False}
+    # capture positional args accurately by wrapping
+    def wrap_run(*args, **kwargs):
+        captured["prompt"] = args[0]
+        captured["images"] = args[13] if len(args) > 13 else kwargs.get("image_urls")
+        return {"ok": True, "answer": "收到，总结完毕。", "humanlike": False}
+    react.run = wrap_run  # type: ignore[method-assign]
+    try:
+        evt = {
+            "post_type": "message",
+            "message_type": "group",
+            "group_id": 90001,
+            "user_id": 20002,
+            "sender": {"nickname": "阿亮"},
+            "message": [
+                {"type": "reply", "data": {"id": "777888"}},
+                {"type": "text", "data": {"text": "fm 100字概括一下"}},
+            ],
+        }
+        ok, body, is_own, imgs = ob._should_handle(evt)
+        assert ok is True and body == "100字概括一下" and evt.get("_fm_reply_id") == "777888"
+        asyncio.run(ob._dispatch(evt, body, is_own, imgs))
+        assert "[引用 滑顺吐司 的消息（附带 2 张图片）：这是两张评测长图]" in captured["prompt"]
+        assert len(captured["images"]) == 2
+    finally:
+        ob_mod._download_image_data_uri = orig_dl
+        react.run = orig_run

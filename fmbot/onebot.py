@@ -141,8 +141,22 @@ class OneBotClient:
             mr = re.search(r"\[CQ:reply,id=(-?\d+)\]", raw_msg)
             if mr:
                 reply_id = mr.group(1)
-        clean_raw = re.sub(r"\[CQ:(?:image|reply|face),[^\]]*\]", "", raw_msg).strip()
-        return clean_raw, img_urls[:3], reply_id
+        fwd_id = ""
+        if isinstance(segs, list):
+            for seg in segs:
+                if isinstance(seg, dict) and seg.get("type") == "forward":
+                    sd = seg.get("data") if isinstance(seg.get("data"), dict) else {}
+                    fwd_id = str(sd.get("id") or sd.get("res_id") or "").strip()
+                    if fwd_id:
+                        break
+        if not fwd_id and raw_msg:
+            mf = re.search(r"\[CQ:forward,id=([^,\]]+)\]", raw_msg)
+            if mf:
+                fwd_id = mf.group(1).strip()
+        if fwd_id:
+            evt["_fm_forward_id"] = fwd_id
+        clean_raw = re.sub(r"\[CQ:(?:image|reply|face|forward),[^\]]*\]", "", raw_msg).strip()
+        return clean_raw, img_urls[:4], reply_id
 
     def _group_gate_pass(self, text: str) -> bool:
         if not self.cfg.group_gate_enabled:
@@ -165,6 +179,8 @@ class OneBotClient:
         is_owner = uid in set(self.cfg.owner_ids)
         mtype = evt.get("message_type")
         clean_raw, img_urls, reply_id = self._extract_text_and_images(evt)
+        if reply_id:
+            evt["_fm_reply_id"] = reply_id
         log_txt = clean_raw + (" [图片]" if img_urls and "[图片]" not in clean_raw else "")
 
         if mtype == "group":
@@ -366,6 +382,69 @@ class OneBotClient:
                     print(f"[fmbot-onebot] send error: {r}", flush=True)
             await asyncio.sleep(0.35)
 
+    async def _fetch_forward_summary(self, fwd_id: str) -> tuple[str, list[str]]:
+        if not fwd_id:
+            return "", []
+        resp = await self.send_action("get_forward_msg", {"id": fwd_id}, timeout_s=8.0)
+        if not (isinstance(resp, dict) and resp.get("status") == "ok"):
+            resp = await self.send_action("get_forward_msg", {"message_id": fwd_id}, timeout_s=8.0)
+        if not (isinstance(resp, dict) and resp.get("status") == "ok"):
+            return "", []
+        data = resp.get("data") if isinstance(resp.get("data"), dict) else {}
+        nodes = data.get("messages") or data.get("message") or []
+        if not isinstance(nodes, list):
+            return "", []
+        lines: list[str] = []
+        imgs: list[str] = []
+        for nd in nodes[:6]:
+            if not isinstance(nd, dict):
+                continue
+            nd_data = nd.get("data") if isinstance(nd.get("data"), dict) else nd
+            snd = nd_data.get("sender") if isinstance(nd_data.get("sender"), dict) else {}
+            who = str(nd_data.get("name") or snd.get("card") or snd.get("nickname") or nd_data.get("uin") or "成员").strip()
+            fake_evt = {"message": nd_data.get("content") or nd_data.get("message") or "", "raw_message": ""}
+            ntxt, nimgs, _ = self._extract_text_and_images(fake_evt)
+            for u in nimgs:
+                if u not in imgs and len(imgs) < 4:
+                    imgs.append(u)
+            if ntxt:
+                lines.append(f"{who}: {ntxt[:220]}")
+            elif nimgs:
+                lines.append(f"{who}: [图片]")
+        return "\n".join(lines), imgs
+
+    async def _fetch_quoted_context(self, reply_id: str) -> tuple[str, list[str]]:
+        if not reply_id:
+            return "", []
+        mid: int | str = int(reply_id) if reply_id.lstrip("-").isdigit() else reply_id
+        resp = await self.send_action("get_msg", {"message_id": mid}, timeout_s=8.0)
+        if not (isinstance(resp, dict) and resp.get("status") == "ok"):
+            return "", []
+        d = resp.get("data") if isinstance(resp.get("data"), dict) else {}
+        if not d:
+            return "", []
+        snd = d.get("sender") if isinstance(d.get("sender"), dict) else {}
+        q_who = str(snd.get("card") or snd.get("nickname") or snd.get("user_id") or "原发送者").strip()
+        q_evt = {"message": d.get("message"), "raw_message": d.get("raw_message") or ""}
+        q_txt, q_imgs, _ = self._extract_text_and_images(q_evt)
+        fwd_id = str(q_evt.get("_fm_forward_id") or "")
+        if fwd_id:
+            ftxt, fimgs = await self._fetch_forward_summary(fwd_id)
+            if ftxt:
+                q_txt = (q_txt + "\n" + ftxt).strip()
+            for u in fimgs:
+                if u not in q_imgs and len(q_imgs) < 4:
+                    q_imgs.append(u)
+        if q_txt and q_imgs:
+            ctx_line = f"[引用 {q_who} 的消息（附带 {len(q_imgs)} 张图片）：{q_txt[:800]}]"
+        elif q_txt:
+            ctx_line = f"[引用 {q_who} 的消息：{q_txt[:800]}]"
+        elif q_imgs:
+            ctx_line = f"[引用 {q_who} 发送的 {len(q_imgs)} 张图片]"
+        else:
+            ctx_line = ""
+        return ctx_line, q_imgs
+
     async def _dispatch(self, evt: dict, text: str, is_owner: bool, img_urls: list[str] | None = None) -> None:
         mtype = str(evt.get("message_type") or "private")
         uid = str(evt.get("user_id") or "")
@@ -382,8 +461,26 @@ class OneBotClient:
             await self._send_reply_chunks(mtype, target_id, [quick])
             return
 
+        all_imgs = list(img_urls or [])
+        reply_id = str(evt.get("_fm_reply_id") or "")
+        if reply_id:
+            q_ctx, q_imgs = await self._fetch_quoted_context(reply_id)
+            if q_ctx:
+                text = f"{q_ctx}\n{text}".strip()
+            for qu in q_imgs:
+                if qu not in all_imgs and len(all_imgs) < 4:
+                    all_imgs.append(qu)
+        fwd_id = str(evt.get("_fm_forward_id") or "")
+        if fwd_id:
+            f_ctx, f_imgs = await self._fetch_forward_summary(fwd_id)
+            if f_ctx:
+                text = f"[转发记录内容：\n{f_ctx[:900]}]\n{text}".strip()
+            for fu in f_imgs:
+                if fu not in all_imgs and len(all_imgs) < 4:
+                    all_imgs.append(fu)
+
         data_uris: list[str] = []
-        for iu in (img_urls or []):
+        for iu in all_imgs[:4]:
             du = await asyncio.to_thread(_download_image_data_uri, iu)
             if du:
                 data_uris.append(du)

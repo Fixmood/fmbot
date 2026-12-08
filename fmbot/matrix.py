@@ -125,6 +125,7 @@ class MatrixClient:
         self._qq_profiles: dict[str, str] = {}
         self._qq_profiles_mtime: float = 0.0
         self._event_images: dict[str, str] = {}
+        self._event_texts: dict[str, tuple[str, str]] = {}
         self._start_ms = int(time.time() * 1000)
 
     def _base_url(self) -> str:
@@ -383,6 +384,9 @@ class MatrixClient:
         elif mtype != "m.text" or not body:
             return
         who = self._resolve_sender_name(sender)
+        self._event_texts[eid] = (who, body[:500])
+        if len(self._event_texts) > 600:
+            self._event_texts.pop(next(iter(self._event_texts)), None)
         self.react.store.add_room_log(f"mx_room_{room_id}", sender, who, body)
 
     def _should_handle_event(self, room_id: str, evt: dict) -> tuple[bool, str, bool, str]:
@@ -638,7 +642,9 @@ class MatrixClient:
                                 r_now = (c_now.get("m.relates_to") or {}).get("m.in_reply_to") if isinstance(c_now.get("m.relates_to"), dict) else {}
                                 rep_eid = str((r_now or {}).get("event_id") or "") if isinstance(r_now, dict) else ""
                                 img_mxc = str(c_now.get("url") or "") if str(c_now.get("msgtype") or "") == "m.image" else self._event_images.get(rep_eid, "")
-                                asyncio.create_task(self._dispatch(room_id, sender_now, txt, is_owner, eid, img_mxc))
+                                q_info = self._event_texts.get(rep_eid) if rep_eid else None
+                                txt_in = f"[引用 {q_info[0]} 的消息：{q_info[1]}]\n{txt}" if (q_info and q_info[1]) else txt
+                                asyncio.create_task(self._dispatch(room_id, sender_now, txt_in, is_owner, eid, img_mxc))
             except Exception as exc:
                 msg = str(exc)
                 if "401" in msg or "M_UNKNOWN_TOKEN" in msg:

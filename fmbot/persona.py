@@ -180,6 +180,9 @@ def build_persona_context(
     ms_txt = _read_md_safe(mem_root / "qq" / "member_style" / f"{eff_sender}.md", 600) if eff_sender else ""
     if ms_txt:
         blocks.append("[针对该成员的专属风格要求（优先遵守）]\n" + ms_txt)
+    sm_txt = _read_md_safe(mem_root / "qq" / "sender" / f"{eff_sender}.md", 800) if eff_sender else ""
+    if sm_txt:
+        blocks.append("[该成员的个人知识库与档案记录]\n" + sm_txt)
 
     life_txt = _read_life_context(user_text)
     if life_txt:

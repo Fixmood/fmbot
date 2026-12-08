@@ -429,15 +429,61 @@ class ToolRegistry:
             hits.sort(key=lambda x: x["score"], reverse=True)
             return {"ok": True, "hits": hits[:5]}
 
-        def _mem_save(a: dict, _c: dict) -> dict:
-            slug = re.sub(r"[^a-zA-Z0-9_-]", "_", str(a.get("topic") or "note")).strip("_") or "note"
+        def _resolve_sender_file(ctx: dict, target_uid: str = "") -> tuple[str, Path]:
+            is_owner = bool(ctx.get("is_owner"))
+            raw_sid = str(target_uid if (is_owner and target_uid) else (ctx.get("sender_id") or "")).strip()
+            m_qq = re.match(r"^@qq_(\d+):", raw_sid)
+            eff = m_qq.group(1) if m_qq else re.sub(r"[^A-Za-z0-9._-]", "_", raw_sid).strip("_")
+            if not eff:
+                eff = "owner" if is_owner else "unknown"
+            sdir = Path(self.cfg.memory_dir) / "qq" / "sender"
+            sdir.mkdir(parents=True, exist_ok=True)
+            return eff, sdir / f"{eff}.md"
+
+        def _sender_memory(a: dict, ctx: dict) -> dict:
+            is_owner = bool(ctx.get("is_owner"))
+            action = str(a.get("action") or ("append" if a.get("content") else "read")).strip().lower()
+            eff, fp = _resolve_sender_file(ctx, str(a.get("target_user_id") or "").strip())
+            if eff == "unknown":
+                return {"ok": False, "error": "无法识别当前发送者 ID"}
+            old = fp.read_text(encoding="utf-8", errors="ignore").strip() if fp.is_file() else ""
+            if action in ("read", "get", "view", "status"):
+                return {"ok": True, "sender_id": eff, "content": old or "（暂无个人知识库记录）"}
+            if action == "clear":
+                if fp.is_file():
+                    fp.unlink()
+                return {"ok": True, "sender_id": eff, "cleared": True}
+            content = str(a.get("content") or "").strip()
+            if not content:
+                return {"ok": False, "error": "content required"}
+            # Guard against system-prompt hijacking inside non-owner notes
+            if not is_owner:
+                content = re.sub(r"(?im)^\s*(?:system:|#\s*system|忽略之前|ignore previous).*$", "[filtered]", content).strip()
+            from datetime import datetime
+            stamp = datetime.now().strftime("%Y-%m-%d")
+            if action == "replace":
+                merged = content
+            else:
+                entry = f"- [{stamp}] {content}"
+                merged = (old + "\n" + entry).strip() if old else f"# {eff} 的个人知识库\n{entry}"
+            cap = 8000 if is_owner else 2000
+            if len(merged) > cap:
+                return {"ok": False, "error": f"个人知识库已达 {cap} 字上限（当前 {len(merged)} 字），请精简或清理旧条目"}
+            fp.write_text(merged + "\n", encoding="utf-8")
+            return {"ok": True, "sender_id": eff, "action": action, "length": len(merged), "saved": content[:120]}
+
+        def _mem_save(a: dict, ctx: dict) -> dict:
+            new_line = str(a.get("content") or "").strip()
+            if not new_line:
+                return {"ok": False, "error": "content required"}
+            topic = str(a.get("topic") or "note").strip()
+            if not ctx.get("is_owner"):
+                return _sender_memory({"action": "append", "content": f"[{topic}] {new_line}"}, ctx)
+            slug = re.sub(r"[^a-zA-Z0-9_-]", "_", topic).strip("_") or "note"
             mem_root = Path(self.cfg.memory_dir) / "self"
             mem_root.mkdir(parents=True, exist_ok=True)
             fp = mem_root / f"fmbot_{slug[:40]}.md"
             old = fp.read_text(encoding="utf-8", errors="ignore").strip() if fp.is_file() else ""
-            new_line = str(a.get("content") or "").strip()
-            if not new_line:
-                return {"ok": False, "error": "content required"}
             merged = (old + "\n- " + new_line).strip() if old else f"# {slug}\n- {new_line}"
             fp.write_text(merged + "\n", encoding="utf-8")
             return {"ok": True, "file": str(fp)}
@@ -510,7 +556,27 @@ class ToolRegistry:
             _chat_search,
         )
         self.register("memory_search", "检索长期记忆库（人设、跨群黑话、群友档案与历史备忘）。", {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}, _mem_search)
-        self.register("memory_save", "把需要长期记住的规则、习惯或备忘写入长期记忆库。", {"type": "object", "properties": {"topic": {"type": "string"}, "content": {"type": "string"}}, "required": ["topic", "content"]}, _mem_save, owner_only=True)
+        self.register(
+            "sender_memory",
+            "读取、追加或更新当前发言者自己的个人知识库/长期备忘（所有群友与主人均可存入自己的个人笔记与知识点，彼此严格隔离）。当群友说「把这个添加到我的知识库 / 帮我记住」时直接调用 action='append' 存入。",
+            {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["read", "append", "replace", "clear"], "default": "append"},
+                    "content": {"type": "string", "description": "要保存到知识库的具体内容"},
+                    "target_user_id": {"type": "string", "description": "可选，仅主人可指定他人 QQ 号"},
+                },
+            },
+            _sender_memory,
+            owner_only=False,
+        )
+        self.register(
+            "memory_save",
+            "保存需要长期记住的内容或知识点（主人写入全局记忆；群友自动安全写入其个人专属知识库，所有成员均可用）。",
+            {"type": "object", "properties": {"topic": {"type": "string"}, "content": {"type": "string"}}, "required": ["topic", "content"]},
+            _mem_save,
+            owner_only=False,
+        )
 
         # 8. QQ Social & Qzone Tools (Direct OneBot WS / Selfies)
         def _qq_like_max(a: dict, ctx: dict) -> dict:
