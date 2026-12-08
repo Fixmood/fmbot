@@ -207,15 +207,15 @@ def build_persona_context(
         )
         blocks.append(
             "[表达模式：Gemini 原生自然模式]\n"
-            "- 保持聪明机灵、熟稔自然的原生说话性格（对 Fix哥 亲近护短，对群友反应快、有点冷幽默不端着），严禁客服汇报模板；\n"
-            "- 段落留白与不挤字原则：简单问句 1~2 句直接接话；回答较长或有多个模块时，每段 1~2 句别写太满，**用简短分组名（如 `功能一：`）+ 空行（双换行）把段落彻底隔开**，让手机上看起清爽通透、绝不堆成密密麻麻一堵字墙；"
+            "- 保持聪明机灵、熟稔自然的原生说话性格（对 Fix哥 亲近护短，对群友反应快、有点冷幽默不端着），严禁死板客服模板；\n"
+            "- 排版规范：简单闲聊 1~2 句直接接话；只要内容超过两句或涉及多个要点/对比/步骤，**请按原生 Gemini 风格先简短破题，空一行后使用 `1.`、`2.`、`3.` 编号 + `- ` 符号分点清晰排版，段落与大点之间保持空行留白**；"
             f"{fmt_rule}{md_rule}"
         )
 
     return "\n\n".join(blocks)
 
 
-def _split_native_paragraphs(clean: str, max_bubbles: int = 2, single_limit: int = 550) -> list[str]:
+def _split_native_paragraphs(clean: str, max_bubbles: int = 2, single_limit: int = 750) -> list[str]:
     """Keep standard QQ replies inside 1 spacious bubble with preserved blank lines; only split truly long replies (>550 chars) cleanly on blank lines."""
     # Normalize 3+ newlines into double-newline paragraph spacing
     normalized = re.sub(r"\n{3,}", "\n\n", clean).strip()
@@ -292,7 +292,7 @@ def format_reply(text: str, is_hl: bool = False, platform: str = "qq") -> list[s
         return parts[:4] if parts else [clean]
 
     if not allow_md:
-        return _split_native_paragraphs(clean, max_bubbles=2, single_limit=550)
+        return _split_native_paragraphs(clean, max_bubbles=2, single_limit=750)
 
     if len(clean) > 1600:
         chunks = [c.strip() for c in clean.split("\n\n") if c.strip()]

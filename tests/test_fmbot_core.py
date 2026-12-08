@@ -624,7 +624,7 @@ def test_gemini_native_personality_and_paragraph_splitting(tmp_path):
     # 1. Standard mode preserves blank-line spacing & Gemini tone without checklist template
     ctx = build_persona_context(BotConfig(memory_dir=str(tmp_path)), "group", "90001", "10001", "在吗", False, platform="qq")
     assert "Gemini 原生自然模式" in ctx
-    assert "保留空行" in ctx or "空行" in ctx
+    assert "空行" in ctx and "1." in ctx
     assert "短横线分条清晰列出" not in ctx
 
     # 2. Moderate multi-paragraph QQ reply stays in ONE spacious bubble (no spam) with blank lines intact
@@ -642,7 +642,7 @@ def test_gemini_native_personality_and_paragraph_splitting(tmp_path):
     assert "# second line inside code" in qq_chunks[0]
 
     # 3. Extra-long QQ reply (>550 chars) splits into at most 2 clean bubbles
-    long_msg = ("正经干活：" + "这是一些详细说明文本。" * 20) + "\n\n" + ("创作与多媒体：" + "这里继续补充另外的实用功能介绍。" * 20)
+    long_msg = ("1. 正经干活：" + "这是一些详细说明文本。" * 35) + "\n\n" + ("2. 创作与多媒体：" + "这里继续补充另外的实用功能介绍。" * 35)
     long_chunks = format_qq_reply(long_msg, is_hl=False)
     assert len(long_chunks) == 2
 
