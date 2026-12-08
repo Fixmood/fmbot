@@ -32,10 +32,12 @@ class CredentialVault:
     codex_api_key: str = ""
     tavily_keys: list[str] = field(default_factory=list)
     service_token: str = ""
+    matrix_password: str = ""
+    matrix_access_token: str = ""
 
     def redact(self, text: str) -> str:
         out = str(text or "")
-        for secret in [self.onebot_token, self.deepseek_api_key, self.codex_api_key, self.service_token, *self.tavily_keys]:
+        for secret in [self.onebot_token, self.deepseek_api_key, self.codex_api_key, self.service_token, self.matrix_password, self.matrix_access_token, *self.tavily_keys]:
             s = (secret or "").strip()
             if len(s) >= 8 and s in out:
                 out = out.replace(s, s[:3] + "***" + s[-2:])
@@ -73,6 +75,15 @@ class BotConfig:
     humanlike_dir: str = "/opt/fm-cosmobot/runtime/humanlike"
     humanlike_cache_ttl: float = 15.0
     group_gate_enabled: bool = True
+    matrix_enabled: bool = False
+    matrix_homeserver: str = ""
+    matrix_user: str = ""
+    matrix_bot_id: str = ""
+    matrix_device_id: str = "FMBot-Matrix"
+    matrix_superusers: list[str] = field(default_factory=list)
+    matrix_direct_rooms: list[str] = field(default_factory=list)
+    matrix_active_rooms: list[str] = field(default_factory=list)
+    matrix_gate_enabled: bool = True
 
 
 def load_runtime() -> tuple[BotConfig, CredentialVault]:
@@ -97,6 +108,21 @@ def load_runtime() -> tuple[BotConfig, CredentialVault]:
             cx = chat_p.get("fm-codex") or {}
             if cx.get("api_key"):
                 vault.codex_api_key = str(cx["api_key"])
+            dm = (raw.get("driver") or {}).get("matrix") or {}
+            if dm.get("homeserver"):
+                cfg.matrix_homeserver = str(dm["homeserver"]).rstrip("/")
+            if dm.get("login_user"):
+                cfg.matrix_user = str(dm["login_user"])
+            if dm.get("bot_id"):
+                cfg.matrix_bot_id = str(dm["bot_id"])
+            elif dm.get("login_user"):
+                cfg.matrix_bot_id = str(dm["login_user"])
+            if dm.get("superusers"):
+                cfg.matrix_superusers = [str(x) for x in dm["superusers"]]
+            if dm.get("login_password"):
+                vault.matrix_password = str(dm["login_password"])
+            if dm.get("login_access_token") or dm.get("access_token"):
+                vault.matrix_access_token = str(dm.get("login_access_token") or dm.get("access_token"))
         except Exception:
             pass
 
@@ -116,7 +142,7 @@ def load_runtime() -> tuple[BotConfig, CredentialVault]:
                     if fld in ov and ov[fld] is not None:
                         setattr(cfg, fld, ov[fld])
                 sec = ov.get("secrets") if isinstance(ov.get("secrets"), dict) else {}
-                for sf in ("onebot_token", "deepseek_api_key", "codex_api_key", "service_token"):
+                for sf in ("onebot_token", "deepseek_api_key", "codex_api_key", "service_token", "matrix_password", "matrix_access_token"):
                     if sec.get(sf):
                         setattr(vault, sf, str(sec[sf]))
                 if isinstance(sec.get("tavily_keys"), list) and sec["tavily_keys"]:

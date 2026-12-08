@@ -49,6 +49,8 @@ def create_http_server(
                     "active_goals": len(store.list_goals("active")),
                     "pending_approvals": len(store.list_approvals("pending")),
                     "humanlike_scopes": tools.humanlike.all_scopes(),
+                    "matrix_enabled": cfg.matrix_enabled,
+                    "matrix_active_rooms": cfg.matrix_active_rooms,
                 })
                 return
             if self.path.startswith("/v1/skills"):
@@ -75,6 +77,8 @@ def create_http_server(
                     "onebot_enabled": cfg.onebot_enabled,
                     "active_groups": cfg.active_groups,
                     "active_users": cfg.active_users,
+                    "matrix_enabled": cfg.matrix_enabled,
+                    "matrix_active_rooms": cfg.matrix_active_rooms,
                     "autonomy_enabled": cfg.autonomy_enabled,
                     "autonomy_interval_sec": cfg.autonomy_interval_sec,
                     "require_approval_for_forge": cfg.require_approval_for_forge,

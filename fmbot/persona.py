@@ -23,6 +23,8 @@ class HumanlikeManager:
         cid = str(chat_id or "").strip()
         if not cid:
             return ""
+        if cid.startswith("!") and ":" in cid:
+            return f"matrix:room:{cid}"
         kind = "group" if chat_kind == "group" else "private"
         return f"qq:{kind}:{cid}"
 
@@ -155,14 +157,27 @@ def build_persona_context(
     mem_root = Path(cfg.memory_dir)
     blocks: list[str] = []
 
-    if chat_kind == "private":
+    is_mx = (platform or "").lower() in ("matrix", "mx") or (chat_id.startswith("!") and ":" in chat_id)
+    if is_mx:
+        safe_rid = re.sub(r"[^A-Za-z0-9._-]", "_", chat_id)
+        p_txt = (
+            _read_md_safe(mem_root / "matrix" / "room_persona" / f"{safe_rid}.md")
+            or _read_md_safe(mem_root / "matrix" / "room_persona" / "_default.md")
+            or _read_md_safe(mem_root / "qq" / "group_persona" / "_default.md")
+        )
+    elif chat_kind == "private":
         p_txt = _read_md_safe(mem_root / "qq" / "private_persona" / f"{chat_id}.md") or _read_md_safe(mem_root / "qq" / "private_persona" / "_default.md")
     else:
         p_txt = _read_md_safe(mem_root / "qq" / "group_persona" / f"{chat_id}.md") or _read_md_safe(mem_root / "qq" / "group_persona" / "_default.md")
     if p_txt:
         blocks.append("[当前对话人设]\n" + p_txt)
 
-    ms_txt = _read_md_safe(mem_root / "qq" / "member_style" / f"{sender_id}.md", 600) if sender_id else ""
+    eff_sender = sender_id
+    if is_mx and sender_id:
+        m_qq = re.match(r"^@qq_(\d+):", sender_id)
+        if m_qq:
+            eff_sender = m_qq.group(1)
+    ms_txt = _read_md_safe(mem_root / "qq" / "member_style" / f"{eff_sender}.md", 600) if eff_sender else ""
     if ms_txt:
         blocks.append("[针对该成员的专属风格要求（优先遵守）]\n" + ms_txt)
 

@@ -1,0 +1,404 @@
+"""Native Matrix Client-Server v3 async driver with Markdown HTML rendering & room gating."""
+from __future__ import annotations
+
+import asyncio
+import html
+import json
+import mimetypes
+import re
+import time
+import uuid
+from collections import deque
+from urllib.parse import quote, urlencode
+from urllib.request import Request, urlopen
+
+from .config import BotConfig, CredentialVault
+from .persona import format_reply
+from .react import ReactEngine
+
+
+def _inline_md_to_html(text: str) -> str:
+    tokens: list[str] = []
+
+    def _hold_code(m: re.Match) -> str:
+        tokens.append(f"<code>{html.escape(m.group(1))}</code>")
+        return f"\x00CODE{len(tokens) - 1}\x00"
+
+    escaped = re.sub(r"`([^`\n]+?)`", _hold_code, html.escape(text, quote=False))
+    escaped = re.sub(r"\*\*([^\n*]+?)\*\*", r"<strong>\1</strong>", escaped)
+    escaped = re.sub(r"__([^\n_]+?)__", r"<strong>\1</strong>", escaped)
+    escaped = re.sub(r"(?<!\*)\*([^\s*][^\n*]*?)(?<!\*)\*", r"<em>\1</em>", escaped)
+    escaped = re.sub(
+        r"\[([^\]\n]+)\]\((https?://[^\s)]+)\)",
+        lambda m: f'<a href="{html.escape(m.group(2), quote=True)}">{m.group(1)}</a>',
+        escaped,
+    )
+    for idx, tok in enumerate(tokens):
+        escaped = escaped.replace(f"\x00CODE{idx}\x00", tok)
+    return escaped
+
+
+def markdown_to_matrix_html(text: str) -> str:
+    """Convert Markdown to Matrix org.matrix.custom.html safely without extra dependencies."""
+    raw = (text or "").strip()
+    if not raw:
+        return ""
+    segs = re.split(r"(```[a-zA-Z0-9_-]*\n?[\s\S]*?```)", raw)
+    out: list[str] = []
+    for seg in segs:
+        if seg.startswith("```") and seg.endswith("```"):
+            inner = seg[3:-3]
+            lang = ""
+            if "\n" in inner:
+                first, rest = inner.split("\n", 1)
+                if re.fullmatch(r"[a-zA-Z0-9_-]{1,24}", first.strip()):
+                    lang = first.strip()
+                    inner = rest
+            cls = f' class="language-{html.escape(lang, quote=True)}"' if lang else ""
+            out.append(f"<pre><code{cls}>{html.escape(inner.strip(chr(10)))}</code></pre>")
+            continue
+
+        lines = seg.splitlines()
+        i = 0
+        while i < len(lines):
+            ln = lines[i]
+            s = ln.strip()
+            if not s:
+                i += 1
+                continue
+            hm = re.match(r"^(#{1,4})\s+(.*)$", s)
+            if hm:
+                lvl = len(hm.group(1))
+                out.append(f"<h{lvl}>{_inline_md_to_html(hm.group(2).strip())}</h{lvl}>")
+                i += 1
+                continue
+            if s.startswith("> "):
+                quotes: list[str] = []
+                while i < len(lines) and lines[i].strip().startswith("> "):
+                    quotes.append(_inline_md_to_html(lines[i].strip()[2:]))
+                    i += 1
+                out.append("<blockquote>" + "<br/>".join(quotes) + "</blockquote>")
+                continue
+            if re.match(r"^[-*]\s+", s):
+                items: list[str] = []
+                while i < len(lines) and re.match(r"^\s*[-*]\s+", lines[i]):
+                    li_txt = _inline_md_to_html(re.sub(r'^\s*[-*]\s+', '', lines[i]))
+                    items.append(f"<li>{li_txt}</li>")
+                    i += 1
+                out.append("<ul>" + "".join(items) + "</ul>")
+                continue
+            if re.match(r"^\d+\.\s+", s):
+                items = []
+                while i < len(lines) and re.match(r"^\s*\d+\.\s+", lines[i]):
+                    li_txt = _inline_md_to_html(re.sub(r'^\s*\d+\.\s+', '', lines[i]))
+                    items.append(f"<li>{li_txt}</li>")
+                    i += 1
+                out.append("<ol>" + "".join(items) + "</ol>")
+                continue
+            para: list[str] = []
+            while i < len(lines):
+                cur = lines[i].strip()
+                if not cur or re.match(r"^(#{1,4}\s+|[-*]\s+|\d+\.\s+|>\s+)", cur):
+                    break
+                para.append(_inline_md_to_html(cur))
+                i += 1
+            if para:
+                out.append("<p>" + "<br/>".join(para) + "</p>")
+    return "\n".join(out)
+
+
+class MatrixClient:
+    def __init__(self, cfg: BotConfig, vault: CredentialVault, react: ReactEngine):
+        self.cfg = cfg
+        self.vault = vault
+        self.react = react
+        self._running = False
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._sent_event_ids: deque[str] = deque(maxlen=256)
+        self._seen_event_ids: deque[str] = deque(maxlen=512)
+        self._start_ms = int(time.time() * 1000)
+
+    def _base_url(self) -> str:
+        return (self.cfg.matrix_homeserver or "").rstrip("/")
+
+    def _api_sync(self, method: str, path: str, body: dict | None = None, timeout_s: float = 35.0) -> dict:
+        url = self._base_url() + path
+        headers = {"Accept": "application/json"}
+        tok = (self.vault.matrix_access_token or "").strip()
+        if tok:
+            headers["Authorization"] = f"Bearer {tok}"
+        data = None
+        if body is not None:
+            data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        req = Request(url, data=data, headers=headers, method=method)
+        with urlopen(req, timeout=timeout_s) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+    def _ensure_login_sync(self) -> str:
+        if self.vault.matrix_access_token:
+            return self.vault.matrix_access_token
+        if not self.cfg.matrix_user or not self.vault.matrix_password:
+            raise RuntimeError("missing matrix_user or matrix_password/access_token")
+        payload = {
+            "type": "m.login.password",
+            "identifier": {"type": "m.id.user", "user": self.cfg.matrix_user},
+            "password": self.vault.matrix_password,
+            "device_id": self.cfg.matrix_device_id or "FMBot-Matrix",
+        }
+        res = self._api_sync("POST", "/_matrix/client/v3/login", payload, timeout_s=15.0)
+        tok = str(res.get("access_token") or "").strip()
+        if not tok:
+            raise RuntimeError("matrix login returned empty access_token")
+        self.vault.matrix_access_token = tok
+        return tok
+
+    def _upload_image_sync(self, url: str) -> tuple[str, str, int] | None:
+        try:
+            req = Request(url, headers={"User-Agent": "FMBot/1.0"})
+            with urlopen(req, timeout=15.0) as resp:
+                raw = resp.read(15 * 1024 * 1024)
+                ctype = resp.headers.get_content_type() or mimetypes.guess_type(url)[0] or "image/jpeg"
+            if not raw:
+                return None
+            fname = url.split("/")[-1].split("?")[0] or "image.jpg"
+            up_url = self._base_url() + "/_matrix/media/v3/upload?" + urlencode({"filename": fname})
+            up_req = Request(
+                up_url,
+                data=raw,
+                headers={"Authorization": f"Bearer {self._ensure_login_sync()}", "Content-Type": ctype},
+                method="POST",
+            )
+            with urlopen(up_req, timeout=20.0) as up_resp:
+                obj = json.loads(up_resp.read().decode("utf-8", errors="ignore"))
+            mxc = str(obj.get("content_uri") or "")
+            return (mxc, ctype, len(raw)) if mxc.startswith("mxc://") else None
+        except Exception:
+            return None
+
+    def send_text_sync(self, room_id: str, text: str, reply_to: str = "", markdown: bool = True) -> dict:
+        self._ensure_login_sync()
+        raw = (text or "").strip()
+        if not raw:
+            return {"ok": True}
+
+        # Extract any [image] URL blocks and upload as native m.image when possible
+        img_urls = re.findall(r"\[image\]\s*(https?://\S+)", raw)
+        text_only = re.sub(r"\[image\]\s*https?://\S+", "", raw).strip()
+        last_res: dict = {"ok": True}
+
+        for iu in img_urls[:3]:
+            up = self._upload_image_sync(iu)
+            txn = f"fm_{uuid.uuid4().hex[:12]}"
+            if up:
+                mxc, ctype, size = up
+                payload: dict = {
+                    "msgtype": "m.image",
+                    "body": iu.split("/")[-1].split("?")[0] or "image.jpg",
+                    "url": mxc,
+                    "info": {"mimetype": ctype, "size": size},
+                }
+            else:
+                payload = {"msgtype": "m.text", "body": iu}
+            if reply_to:
+                payload["m.relates_to"] = {"m.in_reply_to": {"event_id": reply_to}}
+            last_res = self._api_sync(
+                "PUT",
+                f"/_matrix/client/v3/rooms/{quote(room_id)}/send/m.room.message/{txn}",
+                payload,
+                timeout_s=15.0,
+            )
+            if last_res.get("event_id"):
+                self._sent_event_ids.append(str(last_res["event_id"]))
+
+        if text_only:
+            txn = f"fm_{uuid.uuid4().hex[:12]}"
+            payload = {"msgtype": "m.text", "body": text_only}
+            if markdown:
+                rendered = markdown_to_matrix_html(text_only)
+                if rendered:
+                    payload["format"] = "org.matrix.custom.html"
+                    payload["formatted_body"] = rendered
+            if reply_to:
+                payload["m.relates_to"] = {"m.in_reply_to": {"event_id": reply_to}}
+            last_res = self._api_sync(
+                "PUT",
+                f"/_matrix/client/v3/rooms/{quote(room_id)}/send/m.room.message/{txn}",
+                payload,
+                timeout_s=15.0,
+            )
+            if last_res.get("event_id"):
+                self._sent_event_ids.append(str(last_res["event_id"]))
+        return last_res
+
+    def is_claimed_room(self, room_id: str) -> bool:
+        if not self.cfg.matrix_enabled:
+            return False
+        active = {str(x).strip() for x in self.cfg.matrix_active_rooms if str(x).strip()}
+        return bool(active and room_id in active)
+
+    def _gate_pass(self, text: str) -> bool:
+        if not self.cfg.matrix_gate_enabled:
+            return False
+        if len(text.strip()) < 2:
+            return False
+        gate_msgs = [
+            {
+                "role": "system",
+                "content": (
+                    "你是 Matrix 多人群聊触发路由器。仅当群友明显在向机器人 FM 提问/求助，或非常适合自然简短接一句且不打扰正常交流时输出 YES；"
+                    "群友日常互聊、鉴政、水群或未呼叫机器人时一律输出 NO。只输出 YES 或 NO。"
+                ),
+            },
+            {"role": "user", "content": text[:300]},
+        ]
+        try:
+            r = self.react.llm.chat(gate_msgs, tools=None, tier="fast")
+            return r.get("ok") and str(r.get("content") or "").strip().upper().startswith("YES")
+        except Exception:
+            return False
+
+    def _should_handle_event(self, room_id: str, evt: dict) -> tuple[bool, str, bool, str]:
+        if not self.is_claimed_room(room_id):
+            return False, "", False, ""
+        if str(evt.get("type") or "") != "m.room.message":
+            return False, "", False, ""
+        eid = str(evt.get("event_id") or "")
+        if not eid or eid in self._seen_event_ids:
+            return False, "", False, ""
+        self._seen_event_ids.append(eid)
+
+        ts = int(evt.get("origin_server_ts") or 0)
+        if ts and ts < self._start_ms - 5000:
+            return False, "", False, ""
+
+        sender = str(evt.get("sender") or "")
+        bot_id = (self.cfg.matrix_bot_id or self.cfg.matrix_user or "").strip()
+        if not sender or (bot_id and sender == bot_id):
+            return False, "", False, ""
+
+        content = evt.get("content") if isinstance(evt.get("content"), dict) else {}
+        if str(content.get("msgtype") or "") != "m.text":
+            return False, "", False, ""
+        body = str(content.get("body") or "").strip()
+        if not body:
+            return False, "", False, ""
+
+        is_owner = sender in {str(x).strip() for x in self.cfg.matrix_superusers if str(x).strip()}
+        is_direct = room_id in {str(x).strip() for x in self.cfg.matrix_direct_rooms if str(x).strip()}
+        if is_direct:
+            return True, body, is_owner, eid
+
+        mentions = ((content.get("m.mentions") or {}).get("user_ids") or []) if isinstance(content.get("m.mentions"), dict) else []
+        rel = content.get("m.relates_to") if isinstance(content.get("m.relates_to"), dict) else {}
+        reply_evt = str((rel.get("m.in_reply_to") or {}).get("event_id") or "") if isinstance(rel.get("m.in_reply_to"), dict) else ""
+
+        addressed = False
+        if bot_id and (bot_id in mentions or bot_id in body):
+            addressed = True
+        elif reply_evt and reply_evt in self._sent_event_ids:
+            addressed = True
+        elif re.match(r"^(?:@?fm(?:bot)?|FM)(?:[\s,:，：]+|$)", body):
+            addressed = True
+
+        cleaned = body
+        if bot_id:
+            cleaned = cleaned.replace(bot_id, "").strip()
+        cleaned = re.sub(r"^@(?:fm|FM|fmbot)\s*", "", cleaned).strip()
+        if not cleaned:
+            cleaned = "在呢？" if addressed else ""
+
+        if addressed:
+            return True, cleaned, is_owner, eid
+        if self._gate_pass(cleaned):
+            return True, cleaned, is_owner, eid
+        return False, "", False, ""
+
+    async def _dispatch(self, room_id: str, sender: str, text: str, is_owner: bool, reply_to: str) -> None:
+        conv_key = f"mx_room_{room_id}"
+        if is_owner and text.strip() in ("/reset", "重置对话", "清空记忆"):
+            with self.react.store._lock, self.react.store._conn() as c:
+                c.execute("DELETE FROM messages WHERE conv_key=?", (conv_key,))
+            await asyncio.to_thread(self.send_text_sync, room_id, "好嘞，当前 Matrix 房间会话上下文已清空", reply_to, True)
+            return
+
+        if is_owner and text.strip() in ("开启拟人模式", "打开拟人模式", "拟人模式开启"):
+            r = self.react.humanlike.set_enabled("group", room_id, True, scope_override=f"matrix:room:{room_id}")
+            msg = "好哒，已为当前 Matrix 房间开启拟人模式，后台也同步改好啦～" if r.get("ok") else f"切换失败：{r.get('error')}"
+            await asyncio.to_thread(self.send_text_sync, room_id, msg, reply_to, True)
+            return
+
+        if is_owner and text.strip() in ("关闭拟人模式", "退出拟人模式", "平常模式"):
+            r = self.react.humanlike.set_enabled("group", room_id, False, scope_override=f"matrix:room:{room_id}")
+            msg = "已切回标准助手模式，后台同步已关闭拟人。" if r.get("ok") else f"切换失败：{r.get('error')}"
+            await asyncio.to_thread(self.send_text_sync, room_id, msg, reply_to, True)
+            return
+
+        def _pre_ack(ack_txt: str) -> None:
+            if ack_txt:
+                self.send_text_sync(room_id, ack_txt, reply_to, True)
+
+        res = await asyncio.to_thread(
+            self.react.run,
+            text,
+            conv_key,
+            is_owner,
+            "matrix",
+            10,
+            "smart",
+            "",
+            False,
+            "group",
+            room_id,
+            sender,
+            None,
+            _pre_ack,
+        )
+        ans = str(res.get("answer") or "").strip()
+        is_hl = bool(res.get("humanlike", False))
+        chunks = format_reply(ans, is_hl=is_hl, platform="matrix")
+        for idx, chunk in enumerate(chunks):
+            await asyncio.to_thread(self.send_text_sync, room_id, chunk, reply_to if idx == 0 else "", True)
+            if idx + 1 < len(chunks):
+                await asyncio.sleep(0.35)
+
+    async def run_forever(self) -> None:
+        if not self.cfg.matrix_enabled:
+            return
+        self._running = True
+        self._loop = asyncio.get_running_loop()
+        sync_filter = json.dumps({"room": {"timeline": {"limit": 10}, "ephemeral": {"types": []}}}, separators=(",", ":"))
+        while self._running:
+            try:
+                await asyncio.to_thread(self._ensure_login_sync)
+                since = self.react.store.get_kv("matrix_next_batch", "")
+                if not since:
+                    init_qs = urlencode({"timeout": 0, "filter": sync_filter})
+                    init_res = await asyncio.to_thread(self._api_sync, "GET", f"/_matrix/client/v3/sync?{init_qs}", None, 15.0)
+                    since = str(init_res.get("next_batch") or "")
+                    if since:
+                        self.react.store.set_kv("matrix_next_batch", since)
+                    print(f"[fmbot-matrix] initialized sync cursor for {self.cfg.matrix_bot_id} rooms={len(self.cfg.matrix_active_rooms)}", flush=True)
+
+                while self._running:
+                    qs = urlencode({"since": since, "timeout": 25000, "filter": sync_filter}) if since else urlencode({"timeout": 25000, "filter": sync_filter})
+                    res = await asyncio.to_thread(self._api_sync, "GET", f"/_matrix/client/v3/sync?{qs}", None, 35.0)
+                    nxt = str(res.get("next_batch") or "")
+                    if nxt and nxt != since:
+                        since = nxt
+                        self.react.store.set_kv("matrix_next_batch", since)
+
+                    joined = ((res.get("rooms") or {}).get("join") or {}) if isinstance(res.get("rooms"), dict) else {}
+                    for room_id, rdata in joined.items():
+                        events = ((rdata.get("timeline") or {}).get("events") or []) if isinstance(rdata, dict) else []
+                        for evt in events:
+                            if not isinstance(evt, dict):
+                                continue
+                            ok, txt, is_owner, eid = await asyncio.to_thread(self._should_handle_event, room_id, evt)
+                            if ok and txt:
+                                asyncio.create_task(self._dispatch(room_id, str(evt.get("sender") or ""), txt, is_owner, eid))
+            except Exception as exc:
+                if "401" in str(exc) or "M_UNKNOWN_TOKEN" in str(exc):
+                    self.vault.matrix_access_token = ""
+                print(f"[fmbot-matrix] sync retry in 5s ({self.vault.redact(str(exc))})", flush=True)
+                await asyncio.sleep(5)

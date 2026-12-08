@@ -69,6 +69,12 @@ class StateStore:
                     duration_ms INTEGER NOT NULL DEFAULT 0,
                     created_at REAL NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS kv_state (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_at REAL NOT NULL
+                );
                 """
             )
 
@@ -186,3 +192,16 @@ class StateStore:
                 d["steps"] = []
             out.append(d)
         return out
+
+    def get_kv(self, key: str, default: str = "") -> str:
+        with self._lock, self._conn() as c:
+            row = c.execute("SELECT value FROM kv_state WHERE key=?", (key,)).fetchone()
+        return str(row["value"]) if row else default
+
+    def set_kv(self, key: str, value: str) -> None:
+        with self._lock, self._conn() as c:
+            c.execute(
+                "INSERT INTO kv_state(key, value, updated_at) VALUES(?,?,?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                (key, value, time.time()),
+            )

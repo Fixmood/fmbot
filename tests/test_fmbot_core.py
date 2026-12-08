@@ -181,3 +181,39 @@ def test_migrated_ecosystem_tools_registered(tmp_path: Path):
     owner_tools = {s["function"]["name"] for s in tools.openai_schemas(is_owner=True)}
     for expected in ("humanlike_mode", "qq_like_max", "qzone_publish", "qzone_read", "qzone_interact", "world_where", "world_go", "bili_hot", "bili_search", "douyin_hot", "douyin_inspect", "typing_domain", "memory_save", "forge_skill"):
         assert expected in owner_tools, f"missing {expected}"
+
+
+def test_matrix_markdown_html_and_room_routing(tmp_path: Path):
+    from fmbot.matrix import MatrixClient, markdown_to_matrix_html
+
+    rendered = markdown_to_matrix_html("### 结论\n\n- **速度**: `快`\n\n```python\nprint(1 < 2)\n```")
+    assert "<h3>结论</h3>" in rendered
+    assert "<strong>速度</strong>" in rendered
+    assert "<code>快</code>" in rendered
+    assert '<pre><code class="language-python">print(1 &lt; 2)</code></pre>' in rendered
+
+    cfg = BotConfig(
+        matrix_enabled=True,
+        matrix_bot_id="@fm:example.org",
+        matrix_superusers=["@owner:example.org"],
+        matrix_active_rooms=["!moran:example.org"],
+        matrix_direct_rooms=[],
+        matrix_gate_enabled=False,
+    )
+    vault = CredentialVault(matrix_access_token="syt_secret_token_value")
+    assert "syt_secret" not in vault.redact("err syt_secret_token_value")
+
+    store = StateStore(tmp_path / "mx.db")
+    forge = SkillForge(tmp_path / "skills", tmp_path / "ws")
+    tools = ToolRegistry(cfg, vault, store, forge)
+    react = ReactEngine(cfg, vault, store, None, tools)  # type: ignore[arg-type]
+    mx = MatrixClient(cfg, vault, react)
+
+    # Ignore non-claimed room and self message
+    assert mx._should_handle_event("!other:example.org", {"type": "m.room.message", "event_id": "$1", "sender": "@u:example.org", "content": {"msgtype": "m.text", "body": "@fm hi"}})[0] is False
+    assert mx._should_handle_event("!moran:example.org", {"type": "m.room.message", "event_id": "$2", "sender": "@fm:example.org", "content": {"msgtype": "m.text", "body": "self"}})[0] is False
+    # Ignore casual non-addressed chatter when gate disabled
+    assert mx._should_handle_event("!moran:example.org", {"type": "m.room.message", "event_id": "$3", "sender": "@qq_123:example.org", "content": {"msgtype": "m.text", "body": "今天天气不错"}})[0] is False
+    # Trigger on explicit fm mention
+    ok, body, is_owner, eid = mx._should_handle_event("!moran:example.org", {"type": "m.room.message", "event_id": "$4", "sender": "@owner:example.org", "content": {"msgtype": "m.text", "body": "fm 帮我查下词库"}})
+    assert (ok, body, is_owner, eid) == (True, "fm 帮我查下词库", True, "$4") or (ok and is_owner and eid == "$4")
