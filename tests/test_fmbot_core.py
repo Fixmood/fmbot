@@ -266,6 +266,7 @@ def test_matrix_to_qq_bridge_mirror_and_echo_guard(tmp_path: Path):
         bot_qq="999888777",
         matrix_enabled=True,
         matrix_bot_id="@fm:example.org",
+        matrix_superusers=["@owner:example.org"],
         matrix_active_rooms=["!moran:example.org"],
         matrix_qq_bridges={"!moran:example.org": "906230999"},
     )
@@ -289,3 +290,10 @@ def test_matrix_to_qq_bridge_mirror_and_echo_guard(tmp_path: Path):
     assert action == "send_group_msg" and params["group_id"] == 906230999
     assert params["message"].startswith("[CQ:at,qq=123456] ")
     assert "**" not in params["message"] and "`ok`" not in params["message"]
+
+    # Owner message relay + clean owner mirror (no stiff [Matrix owner] prefix)
+    sent_qq.clear()
+    asyncio.run(mx._relay_owner_to_qq("!moran:example.org", "@owner:example.org", "fm hi"))
+    asyncio.run(mx._mirror_to_qq("!moran:example.org", "@owner:example.org", "你好 **Fix哥**", is_hl=False))
+    assert sent_qq[0][1]["message"] == "😼 Fixmood：fm hi"
+    assert sent_qq[1][1]["message"] == "你好 Fix哥"

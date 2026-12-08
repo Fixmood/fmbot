@@ -373,6 +373,23 @@ class MatrixClient:
                 await asyncio.sleep(0.35)
         await self._mirror_to_qq(room_id, sender, ans, is_hl)
 
+    async def _relay_owner_to_qq(self, room_id: str, sender: str, body: str) -> None:
+        if not self.onebot or not body:
+            return
+        if sender not in {str(x).strip() for x in self.cfg.matrix_superusers if str(x).strip()}:
+            return
+        if body.strip() in ("/reset", "重置对话", "清空记忆", "开启拟人模式", "打开拟人模式", "拟人模式开启", "关闭拟人模式", "退出拟人模式", "平常模式"):
+            return
+        gid_str = str((self.cfg.matrix_qq_bridges or {}).get(room_id) or "").strip()
+        if not gid_str or not gid_str.isdigit():
+            return
+        try:
+            r = await self.onebot.send_action("send_group_msg", {"group_id": int(gid_str), "message": f"😼 Fixmood：{body.strip()}"})
+            if isinstance(r, dict) and r.get("status") != "ok":
+                print(f"[fmbot-mx-qq] owner relay failed: {r}", flush=True)
+        except Exception as exc:
+            print(f"[fmbot-mx-qq] owner relay error: {exc}", flush=True)
+
     async def _mirror_to_qq(self, room_id: str, sender: str, raw_answer: str, is_hl: bool) -> None:
         if not self.onebot or not raw_answer:
             return
@@ -384,11 +401,11 @@ class MatrixClient:
             return
         m_qq = re.match(r"^@qq_(\d+):", sender or "")
         if m_qq:
-            prefix = f"[CQ:at,qq={m_qq.group(1)}] "
-        else:
+            qq_chunks[0] = f"[CQ:at,qq={m_qq.group(1)}] " + qq_chunks[0]
+        elif (sender or "").strip() not in {str(x).strip() for x in self.cfg.matrix_superusers if str(x).strip()}:
             uname = (sender or "").lstrip("@").split(":", 1)[0].strip()
-            prefix = f"[Matrix {uname}] " if uname else "[Matrix] "
-        qq_chunks[0] = prefix + qq_chunks[0]
+            if uname:
+                qq_chunks[0] = f"@{uname} " + qq_chunks[0]
         target_gid = int(gid_str)
         for chunk in qq_chunks:
             try:
@@ -432,8 +449,19 @@ class MatrixClient:
                             if not isinstance(evt, dict):
                                 continue
                             ok, txt, is_owner, eid = await asyncio.to_thread(self._should_handle_event, room_id, evt)
+                            sender_now = str((evt or {}).get("sender") or "")
+                            body_now = str(((evt or {}).get("content") or {}).get("body") or "").strip() if isinstance((evt or {}).get("content"), dict) else ""
+                            if (
+                                self.is_claimed_room(room_id)
+                                and str((evt or {}).get("type") or "") == "m.room.message"
+                                and body_now
+                                and int((evt or {}).get("origin_server_ts") or 0) >= self._start_ms - 5000
+                                and sender_now in {str(x).strip() for x in self.cfg.matrix_superusers if str(x).strip()}
+                                and (not self.cfg.bot_qq or not sender_now.startswith(f"@qq_{self.cfg.bot_qq}:"))
+                            ):
+                                asyncio.create_task(self._relay_owner_to_qq(room_id, sender_now, body_now))
                             if ok and txt:
-                                asyncio.create_task(self._dispatch(room_id, str(evt.get("sender") or ""), txt, is_owner, eid))
+                                asyncio.create_task(self._dispatch(room_id, sender_now, txt, is_owner, eid))
             except Exception as exc:
                 if "401" in str(exc) or "M_UNKNOWN_TOKEN" in str(exc):
                     self.vault.matrix_access_token = ""
