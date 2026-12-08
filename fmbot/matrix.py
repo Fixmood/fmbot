@@ -12,6 +12,7 @@ import uuid
 from collections import deque
 from urllib.parse import quote, urlencode
 from pathlib import Path
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from .config import BotConfig, CredentialVault
@@ -139,8 +140,12 @@ class MatrixClient:
             data = json.dumps(body, ensure_ascii=False).encode("utf-8")
             headers["Content-Type"] = "application/json"
         req = Request(url, data=data, headers=headers, method=method)
-        with urlopen(req, timeout=timeout_s) as resp:
-            return json.loads(resp.read().decode("utf-8", errors="replace"))
+        try:
+            with urlopen(req, timeout=timeout_s) as resp:
+                return json.loads(resp.read().decode("utf-8", errors="replace"))
+        except HTTPError as exc:
+            body_err = exc.read().decode("utf-8", errors="replace")
+            raise RuntimeError(f"HTTP {exc.code}: {body_err[:240]}") from exc
 
     def _ensure_login_sync(self) -> str:
         if self.vault.matrix_access_token:
@@ -586,6 +591,9 @@ class MatrixClient:
                 if "401" in msg or "M_UNKNOWN_TOKEN" in msg:
                     self.vault.matrix_access_token = ""
                     self.react.store.set_kv("matrix_access_token", "")
-                wait_s = 35 if "429" in msg else 5
+                wait_s = 5
+                if "429" in msg:
+                    m_ra = re.search(r'"retry_after_ms"\s*:\s*(\d+)', msg)
+                    wait_s = max(30, min(600, (int(m_ra.group(1)) // 1000) + 3)) if m_ra else 90
                 print(f"[fmbot-matrix] sync retry in {wait_s}s ({self.vault.redact(msg)})", flush=True)
                 await asyncio.sleep(wait_s)
