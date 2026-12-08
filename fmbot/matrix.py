@@ -145,6 +145,10 @@ class MatrixClient:
     def _ensure_login_sync(self) -> str:
         if self.vault.matrix_access_token:
             return self.vault.matrix_access_token
+        cached_tok = self.react.store.get_kv("matrix_access_token", "").strip()
+        if cached_tok:
+            self.vault.matrix_access_token = cached_tok
+            return cached_tok
         if not self.cfg.matrix_user or not self.vault.matrix_password:
             raise RuntimeError("missing matrix_user or matrix_password/access_token")
         payload = {
@@ -158,6 +162,7 @@ class MatrixClient:
         if not tok:
             raise RuntimeError("matrix login returned empty access_token")
         self.vault.matrix_access_token = tok
+        self.react.store.set_kv("matrix_access_token", tok)
         return tok
 
     def _upload_image_sync(self, url: str) -> tuple[str, str, int] | None:
@@ -577,7 +582,10 @@ class MatrixClient:
                             if ok and txt:
                                 asyncio.create_task(self._dispatch(room_id, sender_now, txt, is_owner, eid))
             except Exception as exc:
-                if "401" in str(exc) or "M_UNKNOWN_TOKEN" in str(exc):
+                msg = str(exc)
+                if "401" in msg or "M_UNKNOWN_TOKEN" in msg:
                     self.vault.matrix_access_token = ""
-                print(f"[fmbot-matrix] sync retry in 5s ({self.vault.redact(str(exc))})", flush=True)
-                await asyncio.sleep(5)
+                    self.react.store.set_kv("matrix_access_token", "")
+                wait_s = 35 if "429" in msg else 5
+                print(f"[fmbot-matrix] sync retry in {wait_s}s ({self.vault.redact(msg)})", flush=True)
+                await asyncio.sleep(wait_s)
