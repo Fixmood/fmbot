@@ -812,3 +812,30 @@ def test_builtin_skills_catalog_complete(tmp_path):
     assert names["web_search"]["category"] == "联网与检索"
     assert names["forge_skill"]["owner_only"] is True
     assert names["sender_memory"]["owner_only"] is False
+
+
+def test_react_preserves_four_quoted_images(tmp_path):
+    from fmbot.config import BotConfig, CredentialVault
+    from fmbot.react import ReactEngine
+    from fmbot.skill_forge import SkillForge
+    from fmbot.store import StateStore
+    from fmbot.tools import ToolRegistry
+
+    captured = []
+
+    class DummyLLM:
+        def chat(self, messages, tools=None, tier="smart", timeout_s=75.0):
+            captured.append(messages)
+            return {"ok": True, "provider": "agy:test", "content": "看清全部4张图了", "tool_calls": []}
+
+    cfg = BotConfig()
+    vault = CredentialVault()
+    store = StateStore(tmp_path / "fmbot.db")
+    tools = ToolRegistry(cfg, vault, store, SkillForge(tmp_path / "sk", tmp_path / "ws"))
+    engine = ReactEngine(cfg, vault, store, DummyLLM(), tools)
+    imgs = [f"data:image/png;base64,AAA{i}" for i in range(5)]
+    res = engine.run("总结这4张图", conv_key="qq_group_1", image_urls=imgs)
+    assert res["answer"] == "看清全部4张图了"
+    user_parts = captured[0][-1]["content"]
+    img_parts = [p for p in user_parts if isinstance(p, dict) and p.get("type") == "image_url"]
+    assert len(img_parts) == 4

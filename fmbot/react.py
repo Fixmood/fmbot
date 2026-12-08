@@ -158,7 +158,7 @@ class ReactEngine:
         for h in history:
             r = "assistant" if h["role"] == "assistant" else "user"
             messages.append({"role": r, "content": h["content"]})
-        imgs = [u for u in (image_urls or []) if isinstance(u, str) and u.strip()][:3]
+        imgs = [u for u in (image_urls or []) if isinstance(u, str) and u.strip()][:4]
         if imgs:
             parts_u: list[dict] = [{"type": "text", "text": user_text or "请看一下图片内容"}]
             for iu in imgs:
