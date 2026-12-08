@@ -141,15 +141,26 @@ def test_onebot_split_proxy_claiming(tmp_path: Path):
 
 
 def test_persona_humanlike_formatting_and_switch(tmp_path: Path):
-    from fmbot.persona import HumanlikeManager, format_qq_reply
-    # Humanlike ON preserves Markdown, strips trailing 。, and splits short sentences
+    from fmbot.persona import HumanlikeManager, build_persona_context, format_qq_reply, format_reply
+    # QQ: strips unsupported **bold** / inline ticks, splits humanlike sentences, strips trailing 。
     chunks_hl = format_qq_reply("好的 **Fix哥**，我记住了。\n马上就去办。", is_hl=True)
-    assert chunks_hl == ["好的 **Fix哥**，我记住了", "马上就去办"]
+    assert chunks_hl == ["好的 Fix哥，我记住了", "马上就去办"]
 
-    # Humanlike OFF preserves Markdown (**bold**, `code`, lists) for Matrix/multi-end rendering
-    chunks_std = format_qq_reply("结论如下：\n\n- 第一点 **重要**\n- 第二点 `ok`", is_hl=False)
-    assert len(chunks_std) == 1
-    assert "**重要**" in chunks_std[0] and "`ok`" in chunks_std[0]
+    chunks_std_qq = format_qq_reply("结论如下：\n\n- 第一点 **重要**\n- 第二点 `ok`", is_hl=False)
+    assert len(chunks_std_qq) == 1
+    assert "**" not in chunks_std_qq[0] and "`ok`" not in chunks_std_qq[0]
+    assert "- 第一点 重要" in chunks_std_qq[0]
+
+    # Matrix (mx): preserves full Markdown formatting
+    chunks_mx = format_reply("结论如下：\n\n- 第一点 **重要**\n- 第二点 `ok`", is_hl=False, platform="matrix")
+    assert len(chunks_mx) == 1
+    assert "**重要**" in chunks_mx[0] and "`ok`" in chunks_mx[0]
+
+    cfg_p = BotConfig(memory_dir=str(tmp_path))
+    ctx_qq = build_persona_context(cfg_p, "private", "2822751355", "2822751355", "hi", False, platform="qq")
+    ctx_mx = build_persona_context(cfg_p, "group", "!room:mx", "", "hi", False, platform="matrix")
+    assert "避免输出无效的 `**` 加粗符号" in ctx_qq
+    assert "Matrix 房间" in ctx_mx and "标准 Markdown 格式" in ctx_mx
 
     # Fallback reading scopes.txt
     hl_dir = tmp_path / "humanlike"

@@ -150,6 +150,7 @@ def build_persona_context(
     sender_id: str,
     user_text: str,
     is_hl: bool,
+    platform: str = "qq",
 ) -> str:
     mem_root = Path(cfg.memory_dir)
     blocks: list[str] = []
@@ -169,29 +170,55 @@ def build_persona_context(
     if life_txt:
         blocks.append("[FM 第一人称实时生活经历]\n" + life_txt)
 
+    allow_md = (platform or "").lower() in ("matrix", "mx")
     if is_hl:
+        md_hint = (
+            "闲聊尽量精简自然，多句之间直接换行，句尾不要刻意加机械句号；遇到认真攻略或代码时可用清晰 Markdown。"
+            if allow_md
+            else "闲聊尽量精简自然，多句之间直接换行，句尾不要刻意加机械句号，绝对不要使用 `**加粗**`、AI 套话或长篇官腔；"
+        )
         blocks.append(
             "[表达模式：拟人模式已开启]\n"
-            "- 用真实人类女生的松弛口吻说话，像平时跟熟人/朋友发消息一样，闲聊尽量精简自然，多句之间直接换行，句尾不要刻意加机械句号，避免 AI 套话或长篇官腔；\n"
-            "- 遇到认真请你查资料、写代码、造工具或给攻略时，把真实结果、步骤与清晰的 Markdown 格式交代清楚，不敷衍。"
+            f"- 用真实人类女生的松弛口吻说话，像平时跟熟人/朋友发消息一样，{md_hint}\n"
+            "- 遇到认真请你查资料、写代码、造工具或给攻略时，依然把真实结果和步骤交代清楚，不敷衍。"
         )
     else:
         forbids_list = bool(ms_txt and any(k in ms_txt for k in ("不列清单", "不列长清单", "不分条")))
         fmt_rule = "" if forbids_list else "先用一句直白结论破题，空一行后用 `- ` 短横线分条清晰列出要点；"
+        md_rule = (
+            "当前为 Matrix 房间，保留并使用标准 Markdown 格式（如 **加粗**、`代码`、列表与代码块）。"
+            if allow_md
+            else "在 QQ 聊天中避免输出无效的 `**` 加粗符号。"
+        )
         blocks.append(
             "[表达模式：标准助手模式（拟人关闭）]\n"
-            f"- 保持干练客观的智能助手风格，不卖萌、不用多余颜文字；{fmt_rule}保留并合理使用标准 Markdown 格式（如 **加粗**、`代码`、列表与代码块），方便多端及 Matrix 房间渲染。"
+            f"- 保持干练客观的智能助手风格，不卖萌、不用多余颜文字；{fmt_rule}{md_rule}"
         )
 
     return "\n\n".join(blocks)
 
 
-def format_qq_reply(text: str, is_hl: bool = False) -> list[str]:
-    """Convert [image] URLs to CQ:image, preserve Markdown formatting (for Matrix/multi-end), and split humanlike turns."""
+def format_reply(text: str, is_hl: bool = False, platform: str = "qq") -> list[str]:
+    """Format outgoing reply by platform: Matrix preserves full Markdown; QQ strips unsupported inline **/__/` ticks & converts [image]."""
     raw = (text or "").strip()
     if not raw:
         return []
-    clean = re.sub(r"\[image\]\s*(https?://\S+|file://\S+)", r"[CQ:image,file=\1]", raw)
+    allow_md = (platform or "").lower() in ("matrix", "mx")
+    if allow_md:
+        clean = raw
+    else:
+        segs = re.split(r"(```[\s\S]*?```)", raw)
+        cleaned_segs: list[str] = []
+        for seg in segs:
+            if seg.startswith("```") and seg.endswith("```"):
+                cleaned_segs.append(seg)
+            else:
+                s = re.sub(r"\*\*([^\n*]+?)\*\*", r"\1", seg)
+                s = re.sub(r"__([^\n_]+?)__", r"\1", s)
+                s = re.sub(r"`([^`\n]{1,60})`", r"\1", s)
+                cleaned_segs.append(s)
+        clean = "".join(cleaned_segs).strip()
+        clean = re.sub(r"\[image\]\s*(https?://\S+|file://\S+)", r"[CQ:image,file=\1]", clean)
 
     has_structured = ("\n- " in clean) or ("```" in clean) or bool(re.search(r"(?m)^\d+\.\s", clean))
     if is_hl and not has_structured and len(clean) <= 180:
@@ -208,3 +235,7 @@ def format_qq_reply(text: str, is_hl: bool = False) -> list[str]:
         chunks = [c.strip() for c in clean.split("\n\n") if c.strip()]
         return chunks[:4] if chunks else [clean[:1600]]
     return [clean]
+
+
+def format_qq_reply(text: str, is_hl: bool = False) -> list[str]:
+    return format_reply(text, is_hl=is_hl, platform="qq")

@@ -99,7 +99,7 @@ def create_http_server(
                     txt,
                     conv_key=str(body.get("conv_key") or "api_default"),
                     is_owner=bool(body.get("is_owner", True)),
-                    source="api",
+                    source=str(body.get("platform") or body.get("source") or "qq"),
                     max_turns=int(body.get("max_turns") or 10),
                     tier=str(body.get("tier") or "smart"),
                     chat_kind=str(body.get("chat_kind") or "private"),

@@ -30,11 +30,11 @@ class ReactEngine:
         self.tools = tools
         self.humanlike = humanlike or tools.humanlike
 
-    def _build_system_prompt(self, is_owner: bool, chat_kind: str, chat_id: str, sender_id: str, user_text: str, is_hl: bool, extra_ctx: str = "") -> str:
+    def _build_system_prompt(self, is_owner: bool, chat_kind: str, chat_id: str, sender_id: str, user_text: str, is_hl: bool, extra_ctx: str = "", platform: str = "qq") -> str:
         goals = self.store.list_goals("active")
         skills = self.tools.forge.list_skills()
         parts = [SYSTEM_BASE]
-        persona_blk = build_persona_context(self.cfg, chat_kind, chat_id, sender_id, user_text, is_hl)
+        persona_blk = build_persona_context(self.cfg, chat_kind, chat_id, sender_id, user_text, is_hl, platform=platform)
         if persona_blk:
             parts.append(persona_blk)
         if skills:
@@ -66,7 +66,8 @@ class ReactEngine:
         eff_cid = chat_id or (conv_key.split("_")[-1] if "_" in conv_key else "")
         is_hl = is_humanlike_override if is_humanlike_override is not None else self.humanlike.is_enabled(chat_kind, eff_cid)
         history = self.store.recent_messages(conv_key, limit=12)
-        sys_txt = self._build_system_prompt(is_owner, chat_kind, eff_cid, sender_id, user_text, is_hl, extra_ctx=extra_ctx)
+        plat = "matrix" if (source or "").lower() in ("matrix", "mx") else "qq"
+        sys_txt = self._build_system_prompt(is_owner, chat_kind, eff_cid, sender_id, user_text, is_hl, extra_ctx=extra_ctx, platform=plat)
         messages: list[dict] = [{"role": "system", "content": sys_txt}]
         for h in history:
             r = "assistant" if h["role"] == "assistant" else "user"
@@ -108,7 +109,7 @@ class ReactEngine:
                         "world_go": "好嘞我这就动身过去",
                     }.get(tname0, "我先查一下马上回来")
                     if not is_hl:
-                        ack_msg = f"正在调用 `{tname0}` 处理，请稍候。"
+                        ack_msg = f"正在调用 {tname0} 处理，请稍候。"
                     pre_ack_cb(ack_msg)
                 except Exception:
                     pass
