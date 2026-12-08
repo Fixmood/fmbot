@@ -259,6 +259,9 @@ def create_http_server(
                         test_args=p.get("test_args") or {},
                         author="approved_agent",
                     )
+                elif approve and dec.get("kind") == "code_action":
+                    p = dec.get("payload") or {}
+                    applied = tools.coder.execute_approved_action(p)
                 self._send_json(HTTPStatus.OK, {"ok": True, "decision": dec, "applied": applied})
                 return
 

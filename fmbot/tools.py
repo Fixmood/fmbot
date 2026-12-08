@@ -8,6 +8,7 @@ from typing import Any, Callable
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
+from .code_agent import CodeProjectManager
 from .config import BotConfig, CredentialVault, WORKSPACE_DIR
 import base64
 from .media_bridge import fetch_bytes, generate_fish_tts, pick_meme_bytes, render_typst_png, to_cq_image, to_cq_record
@@ -45,6 +46,7 @@ class ToolRegistry:
         self.store = store
         self.forge = forge
         self.humanlike = humanlike or HumanlikeManager(cfg)
+        self.coder = CodeProjectManager(cfg, store)
         self.ws_action = ws_action
         self._specs: dict[str, dict] = {}
         self._handlers: dict[str, Callable[[dict, dict], Any]] = {}
@@ -108,6 +110,9 @@ class ToolRegistry:
         "typst_render": "创作与多媒体",
         "meme_pick": "创作与多媒体",
         "send_file": "创作与多媒体",
+        "project_manage": "云端工程",
+        "code_exec": "云端工程",
+        "code_git": "云端工程",
     }
 
     def builtin_skills(self) -> list[dict]:
@@ -921,5 +926,77 @@ class ToolRegistry:
             "代主人私聊转达一条消息给指定 QQ 号或当前群成员（仅主人可用）。",
             {"type": "object", "properties": {"target": {"type": "string"}, "content": {"type": "string"}}, "required": ["target", "content"]},
             _relay_message,
+            owner_only=True,
+        )
+
+
+        self.register(
+            "project_manage",
+            "管理云端编程工作区项目（list查看列表 / use切换项目 / create在/opt/fm-projects建新项目 / clone拉取GitHub仓库 / register登记安全目录 / new_session重置工程对话，仅主人可用）。",
+            {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["list", "use", "create", "clone", "register", "new_session"], "default": "list"},
+                    "name": {"type": "string"},
+                    "repo_url": {"type": "string"},
+                    "path": {"type": "string"},
+                },
+                "required": ["action"],
+            },
+            lambda a, _c: self.coder.manage(
+                str(a.get("action") or "list"),
+                name=str(a.get("name") or ""),
+                repo_url=str(a.get("repo_url") or ""),
+                path=str(a.get("path") or ""),
+            ),
+            owner_only=True,
+        )
+
+        self.register(
+            "code_exec",
+            "在云端项目目录调用真实 codex CLI 或 agy(Gemini CLI) 读写代码、修改工程、跑单测或做 code review（自动续聊当前项目上下文并返回 git status/diff 摘要，仅主人可用）。",
+            {
+                "type": "object",
+                "properties": {
+                    "prompt": {"type": "string", "description": "具体的编程、修改、排错或测试任务指令"},
+                    "project": {"type": "string", "description": "项目名，留空则使用当前活跃项目"},
+                    "engine": {"type": "string", "enum": ["codex", "agy"], "default": "codex"},
+                    "mode": {"type": "string", "enum": ["edit", "plan", "review"], "default": "edit"},
+                    "new_session": {"type": "boolean", "default": False},
+                    "timeout_s": {"type": "integer", "default": 240},
+                },
+                "required": ["prompt"],
+            },
+            lambda a, _c: self.coder.run_task(
+                str(a.get("prompt") or ""),
+                project=str(a.get("project") or ""),
+                engine=str(a.get("engine") or "codex"),
+                mode=str(a.get("mode") or "edit"),
+                new_session=bool(a.get("new_session", False)),
+                timeout_s=min(300, max(20, int(a.get("timeout_s") or 240))),
+            ),
+            owner_only=True,
+        )
+
+        self.register(
+            "code_git",
+            "查看云端项目 git status / diff / log、本地 commit，或提交 git push / 重启服务审批单（push 与 restart 需主人回复 `/approve <id>` 放行，仅主人可用）。",
+            {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["status", "diff", "log", "commit", "push", "restart"], "default": "status"},
+                    "project": {"type": "string"},
+                    "message": {"type": "string"},
+                    "branch": {"type": "string"},
+                },
+                "required": ["action"],
+            },
+            lambda a, ctx: self.coder.git_op(
+                str(a.get("action") or "status"),
+                project=str(a.get("project") or ""),
+                message=str(a.get("message") or ""),
+                branch=str(a.get("branch") or ""),
+                conv_key=str(ctx.get("conv_key") or ""),
+            ),
             owner_only=True,
         )

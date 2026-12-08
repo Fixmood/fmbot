@@ -859,3 +859,56 @@ def test_humanlike_persona_md_loaded_only_when_enabled(tmp_path):
     ctx_on = build_persona_context(cfg, "group", "1001", "2002", "hello", is_hl=True, platform="qq")
     assert "拟人偏甜语气示范_UNIQUE" in ctx_on
     assert "meme_pick" in ctx_on
+
+
+def test_code_agent_workspaces_and_approval_flow(tmp_path):
+    from pathlib import Path
+    from fmbot.code_agent import CodeProjectManager, is_safe_project_path, parse_agy_json, parse_codex_jsonl
+    from fmbot.config import BotConfig, CredentialVault
+    from fmbot.llm import LLMRouter
+    from fmbot.react import ReactEngine
+    from fmbot.skill_forge import SkillForge
+    from fmbot.store import StateStore
+    from fmbot.tools import ToolRegistry
+
+    root = tmp_path / "projects"
+    cfg = BotConfig()
+    store = StateStore(tmp_path / "fmbot.db")
+    cm = CodeProjectManager(cfg, store, projects_root=root)
+
+    # 1. 安全边界拦截非白名单系统目录
+    assert is_safe_project_path(Path("/etc"), root) is False
+    assert is_safe_project_path(root, root) is False
+    reg_bad = cm.manage("register", name="etc", path="/etc")
+    assert reg_bad["ok"] is False
+
+    # 2. 创建并自动 git init 新项目
+    cr = cm.manage("create", name="calc_app")
+    assert cr["ok"] is True and cr["active_project"] == "calc_app"
+    assert (root / "calc_app" / ".git").is_dir()
+
+    # 3. 校验 Codex JSONL 与 Agy JSON 解析
+    tid, ans, err = parse_codex_jsonl(
+        '{"type":"thread.started","thread_id":"th_abc123"}\n'
+        '{"type":"item.completed","item":{"type":"agent_message","text":"已新增 add(a, b) 并跑通单测"}}'
+    )
+    assert tid == "th_abc123" and "add(a, b)" in ans and err == ""
+    cid, a_ans, a_err = parse_agy_json('{"conversation_id":"cv_999","status":"SUCCESS","response":"Gemini 审核完毕"}')
+    assert cid == "cv_999" and "审核完毕" in a_ans and a_err == ""
+
+    # 4. 高危 push 进审批 + QQ 快捷 /approve 与 /project 指令验证
+    tools = ToolRegistry(cfg, CredentialVault(), store, SkillForge(tmp_path / "sk", tmp_path / "ws"))
+    tools.coder = cm
+    engine = ReactEngine(cfg, CredentialVault(), store, LLMRouter(cfg, CredentialVault()), tools)
+    assert "/project" in (engine.try_quick_command("/project", "qq_priv_1", True, "private", "1") or "")
+    push_res = cm.git_op("push", project="calc_app", branch="main", conv_key="qq_priv_1")
+    assert push_res["pending_approval"] is True
+    aid = push_res["approval_id"]
+    listed = engine.try_quick_command("/approval", "qq_priv_1", True, "private", "1")
+    assert aid in (listed or "")
+    rejected = engine.try_quick_command(f"/reject {aid}", "qq_priv_1", True, "private", "1")
+    assert "已拒绝" in (rejected or "")
+
+    # 5. 非主人无法调用云端工程工具
+    deny = tools.execute("code_exec", {"prompt": "hi"}, ctx={"is_owner": False})
+    assert deny["ok"] is False and "owner" in deny["error"]
