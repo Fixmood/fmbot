@@ -13,6 +13,8 @@ from urllib.request import Request, urlopen
 import websockets
 
 from .config import BotConfig, CredentialVault
+import threading
+from .media_bridge import report_domain_event
 from .persona import format_qq_reply
 from .react import ReactEngine
 
@@ -170,6 +172,7 @@ class OneBotClient:
             sname = str(s_info.get("card") or s_info.get("nickname") or uid)
             if gid and log_txt.strip():
                 self.react.store.add_room_log(f"qq_group_{gid}", uid, sname, log_txt.strip())
+                threading.Thread(target=report_domain_event, args=(self.cfg, "qq", gid, uid, sname, log_txt.strip(), str(evt.get("message_id") or "")), daemon=True).start()
 
             addressed = (
                 f"[CQ:at,qq={self.cfg.bot_qq}]" in clean_raw

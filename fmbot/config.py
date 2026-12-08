@@ -34,10 +34,11 @@ class CredentialVault:
     service_token: str = ""
     matrix_password: str = ""
     matrix_access_token: str = ""
+    fish_api_key: str = ""
 
     def redact(self, text: str) -> str:
         out = str(text or "")
-        for secret in [self.onebot_token, self.deepseek_api_key, self.codex_api_key, self.service_token, self.matrix_password, self.matrix_access_token, *self.tavily_keys]:
+        for secret in [self.onebot_token, self.deepseek_api_key, self.codex_api_key, self.service_token, self.matrix_password, self.matrix_access_token, self.fish_api_key, *self.tavily_keys]:
             s = (secret or "").strip()
             if len(s) >= 8 and s in out:
                 out = out.replace(s, s[:3] + "***" + s[-2:])
@@ -85,6 +86,12 @@ class BotConfig:
     matrix_active_rooms: list[str] = field(default_factory=list)
     matrix_gate_enabled: bool = False
     matrix_qq_bridges: dict[str, str] = field(default_factory=dict)
+    fish_url: str = "https://api.fish.audio/v1/tts"
+    fish_model: str = "s2.1-pro-free"
+    fish_voice: str = "7f92f8afb8ec43bf81429cc1c9199cb1"
+    memes_file: str = "/opt/fm-agy-bridge/memes.json"
+    legacy_db_path: str = "/opt/fm-cosmobot/runtime/cosmobot.sqlite3"
+    legacy_media_root: str = "/opt/fm-cosmobot/runtime"
 
 
 def load_runtime() -> tuple[BotConfig, CredentialVault]:
@@ -124,6 +131,15 @@ def load_runtime() -> tuple[BotConfig, CredentialVault]:
                 vault.matrix_password = str(dm["login_password"])
             if dm.get("login_access_token") or dm.get("access_token"):
                 vault.matrix_access_token = str(dm.get("login_access_token") or dm.get("access_token"))
+            fish = ((raw.get("llm") or {}).get("audio_provider") or {}).get("fish") or {}
+            if fish.get("api_key"):
+                vault.fish_api_key = str(fish["api_key"])
+            if fish.get("base_url"):
+                cfg.fish_url = str(fish["base_url"])
+            if fish.get("model"):
+                cfg.fish_model = str(fish["model"])
+            if fish.get("voice"):
+                cfg.fish_voice = str(fish["voice"])
         except Exception:
             pass
 
@@ -155,7 +171,7 @@ def load_runtime() -> tuple[BotConfig, CredentialVault]:
                     if fld in ov and ov[fld] is not None:
                         setattr(cfg, fld, ov[fld])
                 sec = ov.get("secrets") if isinstance(ov.get("secrets"), dict) else {}
-                for sf in ("onebot_token", "deepseek_api_key", "codex_api_key", "service_token", "matrix_password", "matrix_access_token"):
+                for sf in ("onebot_token", "deepseek_api_key", "codex_api_key", "service_token", "matrix_password", "matrix_access_token", "fish_api_key"):
                     if sec.get(sf):
                         setattr(vault, sf, str(sec[sf]))
                 if isinstance(sec.get("tavily_keys"), list) and sec["tavily_keys"]:

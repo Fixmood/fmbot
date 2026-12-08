@@ -194,6 +194,28 @@ class MatrixClient:
         except Exception:
             return None
 
+    def send_media_bytes_sync(self, room_id: str, kind: str, raw: bytes, filename: str = "file.bin", mime: str = "application/octet-stream") -> dict:
+        tok = self._ensure_login_sync()
+        up_url = self._base_url() + "/_matrix/media/v3/upload?" + urlencode({"filename": filename})
+        up_req = Request(up_url, data=raw, headers={"Authorization": f"Bearer {tok}", "Content-Type": mime}, method="POST")
+        with urlopen(up_req, timeout=20.0) as up_resp:
+            obj = json.loads(up_resp.read().decode("utf-8", errors="ignore"))
+        mxc = str(obj.get("content_uri") or "")
+        if not mxc.startswith("mxc://"):
+            return {"ok": False, "error": "matrix upload failed"}
+        mtype = "m.image" if kind == "image" else ("m.audio" if kind == "audio" else "m.file")
+        txn = f"fm_{uuid.uuid4().hex[:12]}"
+        payload = {"msgtype": mtype, "body": filename, "url": mxc, "info": {"mimetype": mime, "size": len(raw)}}
+        res = self._api_sync("PUT", f"/_matrix/client/v3/rooms/{quote(room_id)}/send/m.room.message/{txn}", payload, timeout_s=15.0)
+        if res.get("event_id"):
+            self._sent_event_ids.append(str(res["event_id"]))
+        # Mirror generated images to linked QQ group too!
+        gid_str = str((self.cfg.matrix_qq_bridges or {}).get(room_id) or "").strip()
+        if kind == "image" and self.onebot and gid_str.isdigit():
+            cq = "[CQ:image,file=base64://" + base64.b64encode(raw).decode("ascii") + "]"
+            asyncio.run_coroutine_threadsafe(self.onebot.send_action("send_group_msg", {"group_id": int(gid_str), "message": cq}), self._loop) if self._loop else None
+        return {"ok": True, "mxc": mxc, "res": res}
+
     def send_text_sync(self, room_id: str, text: str, reply_to: str = "", markdown: bool = True) -> dict:
         self._ensure_login_sync()
         raw = (text or "").strip()

@@ -9,6 +9,8 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 from .config import BotConfig, CredentialVault, WORKSPACE_DIR
+import base64
+from .media_bridge import fetch_bytes, generate_fish_tts, pick_meme_bytes, render_typst_png, to_cq_image, to_cq_record
 from .persona import HumanlikeManager
 from .sandbox import browse_url_sandbox, run_python_sandbox, run_shell_sandbox
 from .skill_forge import SkillForge
@@ -104,6 +106,33 @@ class ToolRegistry:
         if sk:
             return self.forge.execute_skill(name, arguments or {})
         return {"ok": False, "error": f"Unknown tool: {name}"}
+
+    def _send_media_to_ctx(self, ctx: dict, kind: str, data: bytes, filename: str = "file.bin", mime: str = "application/octet-stream") -> dict:
+        plat = str(ctx.get("source") or "qq").lower()
+        ck = str(ctx.get("chat_kind") or "private")
+        cid = str(ctx.get("chat_id") or "")
+        if not cid:
+            return {"ok": False, "error": "missing chat_id in context"}
+        if plat in ("matrix", "mx") and self.mx_client is not None:
+            return self.mx_client.send_media_bytes_sync(cid, kind, data, filename=filename, mime=mime)
+        if not self.ws_action:
+            return {"ok": False, "error": "OneBot WS not connected"}
+        if kind == "image":
+            msg = to_cq_image(data)
+            act = "send_group_msg" if ck == "group" else "send_private_msg"
+            p = {"group_id": int(cid), "message": msg} if ck == "group" else {"user_id": int(cid), "message": msg}
+            return self.ws_action(act, p)
+        if kind == "audio":
+            msg = to_cq_record(data)
+            act = "send_group_msg" if ck == "group" else "send_private_msg"
+            p = {"group_id": int(cid), "message": msg} if ck == "group" else {"user_id": int(cid), "message": msg}
+            return self.ws_action(act, p)
+        if kind == "file":
+            b64_uri = "base64://" + base64.b64encode(data).decode("ascii")
+            if ck == "group":
+                return self.ws_action("upload_group_file", {"group_id": int(cid), "file": b64_uri, "name": filename})
+            return self.ws_action("upload_private_file", {"user_id": int(cid), "file": b64_uri, "name": filename})
+        return {"ok": False, "error": f"unsupported media kind: {kind}"}
 
     def _call_onebot(self, action: str, params: dict) -> dict:
         if callable(self.ws_action):
@@ -523,23 +552,87 @@ class ToolRegistry:
         self.register("bili_search", "在 B 站搜索视频、UP 主或番剧。", {"type": "object", "properties": {"keyword": {"type": "string"}}, "required": ["keyword"]}, lambda a, _c: _http_json(self.cfg.bili_url.rstrip("/") + "/search", {"keyword": str(a.get("keyword") or "")}, timeout_s=12.0))
         self.register("douyin_hot", "拉取抖音近期热门趋势与 FM 看过的短视频记录。", {"type": "object", "properties": {"limit": {"type": "integer", "default": 5}}}, lambda a, _c: _http_json(f"{self.cfg.douyin_url.rstrip('/')}/history?limit={min(10, int(a.get('limit') or 5))}", timeout_s=10.0))
         self.register("douyin_inspect", "解析抖音分享链接或视频内容、热评。", {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}, lambda a, _c: _http_json(self.cfg.douyin_url.rstrip("/") + "/inspect", {"url": str(a.get("url") or "")}, timeout_s=18.0))
+        def _typing_domain(a: dict, ctx: dict) -> dict:
+            act = str(a.get("action") or "stats").strip()
+            q = str(a.get("query") or "").strip()
+            base = self.cfg.domain_url.rstrip("/")
+            ck = str(ctx.get("chat_kind") or "private")
+            cid = str(ctx.get("chat_id") or "")
+            uid = str(ctx.get("sender_id") or "")
+            plat = "matrix" if str(ctx.get("source") or "").lower() in ("matrix", "mx") else "qq"
+
+            get_map = {
+                "leaderboard": "/ai-contest/leaderboard",
+                "contest_text": "/contest/text",
+                "stats": "/typing/stats",
+                "library_search": "/library/search?" + urlencode({"q": q, "limit": int(a.get("limit") or 10)}),
+                "library_pick": "/library/pick?" + urlencode({"q": q}),
+                "library_stats": "/library/stats",
+                "contest_search": "/contest/search?" + urlencode({"q": q, "limit": int(a.get("limit") or 10)}),
+                "contest_pick": "/contest/pick?" + urlencode({"q": q}),
+                "contest_today": "/contests/today?" + urlencode({"group_id": cid}),
+                "scores": "/scores?" + urlencode({"q": q or uid, "limit": int(a.get("limit") or 15)}),
+            }
+            if act in get_map:
+                return _http_json(base + get_map[act], timeout_s=12.0)
+
+            post_map = {
+                "library_start": "/library/session/start",
+                "library_continue": "/library/session/continue",
+                "library_continue_same": "/library/session/continue-same",
+                "library_continue_previous": "/library/session/continue-previous",
+                "library_stop": "/library/session/stop",
+                "library_recall_recent": "/library/session/recall-recent",
+                "ai_contest_publish": "/ai-contest/text",
+            }
+            if act in post_map:
+                body = {"platform": plat, "chat_id": cid, "group_id": cid, "sender_id": uid, "query": q}
+                if a.get("length"):
+                    body["length"] = int(a["length"])
+                if a.get("difficulty"):
+                    body["difficulty"] = str(a["difficulty"])
+                if a.get("text"):
+                    body["text"] = str(a["text"])
+                return _http_json(base + post_map[act], body, timeout_s=15.0)
+
+            if act in ("contest_chart_image", "rank_table_image"):
+                ep = "/contest/chart.png" if act == "contest_chart_image" else "/contest/rank-table.png"
+                qs = urlencode({"contest": q or "HB", "days": int(a.get("days") or 30), "user": str(a.get("user") or "")})
+                raw_png, mime = fetch_bytes(f"{base}{ep}?{qs}", timeout_s=15.0)
+                if not raw_png or mime.startswith("application/json"):
+                    return {"ok": False, "error": "chart image unavailable"}
+                sent = self._send_media_to_ctx(ctx, "image", raw_png, filename=f"{act}.png", mime="image/png")
+                return {"ok": True, "sent": sent, "bytes": len(raw_png)}
+            return {"ok": False, "error": f"unknown typing_domain action: {act}"}
+
         self.register(
             "typing_domain",
-            "查询中文跟打与赛文服务（leaderboard 排行榜 / contest_text 今日赛文 / stats 成绩 / library_search 文库搜索）。",
-            {"type": "object", "properties": {"action": {"type": "string", "enum": ["leaderboard", "contest_text", "stats", "library_search"]}, "query": {"type": "string"}}, "required": ["action"]},
-            lambda a, _c: _http_json(
-                self.cfg.domain_url.rstrip("/")
-                + (
-                    "/ai-contest/leaderboard"
-                    if a.get("action") == "leaderboard"
-                    else "/contest/text"
-                    if a.get("action") == "contest_text"
-                    else "/typing/stats"
-                    if a.get("action") == "stats"
-                    else "/library/search?" + urlencode({"q": str(a.get("query") or "")})
-                ),
-                timeout_s=10.0,
-            ),
+            "全套中文跟打、文库发段会话、赛文查询/发布与成绩图表图片（覆盖 leaderboard/contest_text/stats/scores/library_*/contest_*/ai_contest_publish/contest_chart_image/rank_table_image）。",
+            {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "leaderboard", "contest_text", "stats", "scores",
+                            "library_search", "library_pick", "library_stats",
+                            "library_start", "library_continue", "library_continue_same",
+                            "library_continue_previous", "library_stop", "library_recall_recent",
+                            "contest_search", "contest_pick", "contest_today", "ai_contest_publish",
+                            "contest_chart_image", "rank_table_image",
+                        ],
+                    },
+                    "query": {"type": "string"},
+                    "text": {"type": "string"},
+                    "length": {"type": "integer"},
+                    "difficulty": {"type": "string"},
+                    "days": {"type": "integer"},
+                    "user": {"type": "string"},
+                    "limit": {"type": "integer"},
+                },
+                "required": ["action"],
+            },
+            _typing_domain,
         )
         self.register(
             "ai_draw",
@@ -551,4 +644,122 @@ class ToolRegistry:
                 headers={"Authorization": f"Bearer {self.vault.codex_api_key}"} if self.vault.codex_api_key else None,
                 timeout_s=65.0,
             ),
+        )
+
+        # 9. Audio (Fish TTS), Typst Render, Memes, File Send, Group Members & Relay
+        def _audio_gen(a: dict, ctx: dict) -> dict:
+            raw_mp3 = generate_fish_tts(self.cfg, self.vault, str(a.get("text") or a.get("prompt") or ""))
+            sent = self._send_media_to_ctx(ctx, "audio", raw_mp3, filename="voice.mp3", mime="audio/mpeg")
+            return {"ok": True, "bytes": len(raw_mp3), "sent": sent}
+
+        self.register(
+            "audio_generate",
+            "使用 Fish Audio 合成语音并直接作为原生语音条发送给当前聊天。",
+            {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]},
+            _audio_gen,
+        )
+
+        def _typst_render(a: dict, ctx: dict) -> dict:
+            raw_png = render_typst_png(str(a.get("code") or ""))
+            sent = self._send_media_to_ctx(ctx, "image", raw_png, filename="render.png", mime="image/png")
+            return {"ok": True, "bytes": len(raw_png), "sent": sent}
+
+        self.register(
+            "typst_render",
+            "将 Typst 排版代码（公式、表格、精致长图）编译成高清 PNG 图片并直接发进当前聊天。",
+            {"type": "object", "properties": {"code": {"type": "string"}}, "required": ["code"]},
+            _typst_render,
+        )
+
+        def _meme_pick(a: dict, ctx: dict) -> dict:
+            picked = pick_meme_bytes(self.cfg, str(a.get("query") or a.get("mood") or ""))
+            if not picked.get("ok"):
+                return picked
+            sent = self._send_media_to_ctx(ctx, "image", picked["bytes"], filename="meme.webp", mime=str(picked.get("mime") or "image/webp"))
+            return {"ok": True, "mood": picked.get("mood"), "desc": picked.get("desc"), "sent": sent}
+
+        self.register(
+            "meme_pick",
+            "按情绪或关键词（笑死/吃瓜/无语/撒娇/加油/震惊等）从高频群聊表情包库挑选一张动图发进当前聊天斗图。",
+            {"type": "object", "properties": {"query": {"type": "string", "description": "情绪词或画面描述"}}},
+            _meme_pick,
+        )
+
+        def _send_file(a: dict, ctx: dict) -> dict:
+            rel = str(a.get("path") or "").strip().lstrip("/")
+            fp = (WORKSPACE_DIR / rel).resolve()
+            if not rel or WORKSPACE_DIR.resolve() not in fp.parents or not fp.is_file():
+                return {"ok": False, "error": "file must exist inside agent workspace"}
+            raw_b = fp.read_bytes()
+            if len(raw_b) > 20 * 1024 * 1024:
+                return {"ok": False, "error": "file exceeds 20MB limit"}
+            sent = self._send_media_to_ctx(ctx, "file", raw_b, filename=fp.name)
+            return {"ok": True, "filename": fp.name, "bytes": len(raw_b), "sent": sent}
+
+        self.register(
+            "send_file",
+            "将 Agent 专属工作区里的文件直接发送给当前 QQ 群/私聊或 Matrix 房间。",
+            {"type": "object", "properties": {"path": {"type": "string", "description": "工作区相对路径"}}, "required": ["path"]},
+            _send_file,
+        )
+
+        def _qq_group_members(a: dict, ctx: dict) -> dict:
+            gid = re.sub(r"[^0-9]", "", str(a.get("group_id") or (ctx.get("chat_id") if ctx.get("chat_kind") == "group" else "")))
+            if not gid:
+                return {"ok": False, "error": "group_id required"}
+            res = self._call_onebot("get_group_member_list", {"group_id": int(gid)})
+            members = res.get("data") if isinstance(res.get("data"), list) else []
+            slim = [{"user_id": m.get("user_id"), "card": m.get("card"), "nickname": m.get("nickname"), "role": m.get("role")} for m in members[:120]]
+            return {"ok": True, "group_id": gid, "total": len(members), "members": slim}
+
+        self.register(
+            "qq_group_members",
+            "实时查询当前或指定 QQ 群成员名单与群名片。",
+            {"type": "object", "properties": {"group_id": {"type": "string"}}},
+            _qq_group_members,
+        )
+
+        def _qq_member_info(a: dict, ctx: dict) -> dict:
+            uid = re.sub(r"[^0-9]", "", str(a.get("user_id") or ctx.get("sender_id") or ""))
+            if not uid:
+                return {"ok": False, "error": "user_id required"}
+            gid = re.sub(r"[^0-9]", "", str(a.get("group_id") or (ctx.get("chat_id") if ctx.get("chat_kind") == "group" else "")))
+            if gid:
+                r = self._call_onebot("get_group_member_info", {"group_id": int(gid), "user_id": int(uid)})
+                if r.get("status") == "ok" and isinstance(r.get("data"), dict):
+                    return {"ok": True, "member": r["data"]}
+            return self._call_onebot("get_stranger_info", {"user_id": int(uid)})
+
+        self.register(
+            "qq_member_info",
+            "查询指定 QQ 用户或当前群成员的实时资料、群名片与等级头衔。",
+            {"type": "object", "properties": {"user_id": {"type": "string"}, "group_id": {"type": "string"}}},
+            _qq_member_info,
+        )
+
+        def _relay_message(a: dict, ctx: dict) -> dict:
+            target = str(a.get("target") or "").strip()
+            msg = str(a.get("content") or "").strip()
+            if not target or not msg:
+                return {"ok": False, "error": "target and content required"}
+            if re.fullmatch(r"\d{5,13}", target):
+                uid = int(target)
+            else:
+                gid = str(ctx.get("chat_id") or "") if ctx.get("chat_kind") == "group" else ""
+                if not gid.isdigit():
+                    return {"ok": False, "error": "nickname target requires group context or numeric QQ"}
+                res = self._call_onebot("get_group_member_list", {"group_id": int(gid)})
+                members = res.get("data") if isinstance(res.get("data"), list) else []
+                hits = [m for m in members if target.lower() in f"{m.get('card','')} {m.get('nickname','')}".lower()]
+                if len(hits) != 1:
+                    return {"ok": False, "error": f"matched {len(hits)} members for {target}; refine target"}
+                uid = int(hits[0]["user_id"])
+            return self._call_onebot("send_private_msg", {"user_id": uid, "message": msg})
+
+        self.register(
+            "relay_message",
+            "代主人私聊转达一条消息给指定 QQ 号或当前群成员（仅主人可用）。",
+            {"type": "object", "properties": {"target": {"type": "string"}, "content": {"type": "string"}}, "required": ["target", "content"]},
+            _relay_message,
+            owner_only=True,
         )

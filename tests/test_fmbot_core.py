@@ -416,3 +416,32 @@ def test_vision_model_switch_reply_and_poke(tmp_path: Path, monkeypatch):
     asyncio.run(ob._handle_poke({"post_type": "notice", "sub_type": "poke", "group_id": 2000001, "user_id": 123456, "target_id": 999000111}))
     asyncio.run(ob._handle_poke({"post_type": "notice", "sub_type": "poke", "group_id": 2000001, "user_id": 123456, "target_id": 999000111}))
     assert len(sent) == 1 and sent[0]["action"] == "send_group_msg"
+
+
+def test_remaining_tools_typst_fish_memes_sendfile_and_typing(tmp_path: Path):
+    from fmbot.config import WORKSPACE_DIR
+    from fmbot.media_bridge import pick_meme_bytes, render_typst_png
+
+    # 1. Typst renders real PNG bytes cleanly with Chinese text
+    png_bytes = render_typst_png("= 标题\nhello $x^2 + y^2 = z^2$")
+    assert png_bytes[:8] == b"\x89PNG\r\n\x1a\n"
+
+    # 2. All new tools are registered in ToolRegistry
+    cfg = BotConfig()
+    vault = CredentialVault(fish_api_key="fish_secret_key_123456")
+    assert "fish_secret" not in vault.redact("err fish_secret_key_123456")
+    store = StateStore(tmp_path / "rem.db")
+    forge = SkillForge(tmp_path / "skills", tmp_path / "ws")
+    tools = ToolRegistry(cfg, vault, store, forge)
+    names = {s["function"]["name"] for s in tools.openai_schemas(is_owner=True)}
+    for exp in ("audio_generate", "typst_render", "meme_pick", "send_file", "qq_group_members", "qq_member_info", "relay_message", "typing_domain", "chat_log"):
+        assert exp in names, f"missing {exp}"
+
+    # 3. send_file rejects reading outside WORKSPACE_DIR
+    bad = tools.execute("send_file", {"path": "../runtime/config.json"}, {"is_owner": True, "chat_kind": "private", "chat_id": "100001"})
+    assert bad["ok"] is False
+
+    # 4. pick_meme_bytes handles missing/empty safely and matches real sample
+    mf = tmp_path / "memes.json"
+    mf.write_text("[]", encoding="utf-8")
+    assert pick_meme_bytes(BotConfig(memes_file=str(mf)))["ok"] is False
