@@ -839,3 +839,23 @@ def test_react_preserves_four_quoted_images(tmp_path):
     user_parts = captured[0][-1]["content"]
     img_parts = [p for p in user_parts if isinstance(p, dict) and p.get("type") == "image_url"]
     assert len(img_parts) == 4
+
+
+def test_humanlike_persona_md_loaded_only_when_enabled(tmp_path):
+    from fmbot.config import BotConfig
+    from fmbot.persona import build_persona_context
+
+    mem = tmp_path / "memory"
+    (mem / "qq" / "group_persona").mkdir(parents=True)
+    (mem / "qq" / "humanlike_persona").mkdir(parents=True)
+    (mem / "qq" / "group_persona" / "_default.md").write_text("群聊偏甜基础人设", encoding="utf-8")
+    (mem / "qq" / "humanlike_persona" / "_default.md").write_text("拟人偏甜语气示范_UNIQUE", encoding="utf-8")
+
+    cfg = BotConfig(memory_dir=str(mem))
+    ctx_off = build_persona_context(cfg, "group", "1001", "2002", "hello", is_hl=False, platform="qq")
+    assert "群聊偏甜基础人设" in ctx_off
+    assert "拟人偏甜语气示范_UNIQUE" not in ctx_off
+
+    ctx_on = build_persona_context(cfg, "group", "1001", "2002", "hello", is_hl=True, platform="qq")
+    assert "拟人偏甜语气示范_UNIQUE" in ctx_on
+    assert "meme_pick" in ctx_on

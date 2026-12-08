@@ -53,6 +53,7 @@ class OneBotClient:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._sent_msg_ids: deque[str] = deque(maxlen=256)
         self._poke_cooldown: dict[str, float] = {}
+        self._gate_cooldown: dict[str, float] = {}
 
     async def send_action(self, action: str, params: dict, timeout_s: float = 15.0) -> dict:
         if self._ws is None:
@@ -158,19 +159,33 @@ class OneBotClient:
         clean_raw = re.sub(r"\[CQ:(?:image|reply|face|forward),[^\]]*\]", "", raw_msg).strip()
         return clean_raw, img_urls[:4], reply_id
 
-    def _group_gate_pass(self, text: str) -> bool:
-        if not self.cfg.group_gate_enabled:
+    def _group_gate_pass(self, text: str, gid: str = "") -> bool:
+        is_hl = bool(gid and self.react.humanlike.is_enabled("group", gid))
+        if not self.cfg.group_gate_enabled and not is_hl:
             return False
         clean = (text or "").strip()
         if len(clean) < 4 or re.match(r"^(?:签到|打卡|[./!！])", clean):
             return False
+        now = time.time()
+        last = float(self._gate_cooldown.get(gid or "default", 0.0))
+        if now - last < 300.0:
+            return False
+        ctx_lines = ""
+        if gid:
+            logs = self.react.store.recent_room_logs(f"qq_group_{gid}", limit=5)
+            if logs:
+                ctx_lines = "\n".join(f"{lg.get('sender_name')}: {str(lg.get('text') or '')[:80]}" for lg in logs)
         judge_prompt = (
             "你在旁听一个 QQ 群聊。有人发了一句并没有直接 @FM 的话。\n"
-            "如果这句显然是在闲聊提问、抛梗或适合 FM 自然顺口接一句（不超过 15% 情况），只回答 `SPEAK`；否则只回答 `PASS`。\n"
-            f"群友消息：{clean[:180]}"
+            "只有在你完全看懂上下文、且这句明显适合甜甜机灵地吃瓜接一句（占比不到 10%，吵架/严肃讨论/无梗自述/看不懂一律 PASS）时，才回答 `SPEAK`；否则只回答 `PASS`。\n"
+            + (f"最近群聊：\n{ctx_lines}\n" if ctx_lines else "")
+            + f"最新消息：{clean[:180]}"
         )
         r = self.react.llm.chat([{"role": "user", "content": judge_prompt}], tools=None, tier="fast", timeout_s=8.0)
-        return "SPEAK" in str(r.get("content") or "").upper()
+        ok = "SPEAK" in str(r.get("content") or "").upper()
+        if ok and gid:
+            self._gate_cooldown[gid] = now
+        return ok
 
     def _should_handle(self, evt: dict) -> tuple[bool, str, bool, list[str]]:
         if evt.get("post_type") != "message" or not self.is_claimed_event(evt):
@@ -203,7 +218,7 @@ class OneBotClient:
                 if not cleaned and img_urls:
                     cleaned = "请看一下图片内容"
                 return bool(cleaned), cleaned, is_owner, img_urls
-            if cleaned and self._group_gate_pass(cleaned):
+            if cleaned and self._group_gate_pass(cleaned, gid=gid):
                 return True, cleaned, is_owner, img_urls
             return False, "", False, []
 

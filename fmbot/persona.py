@@ -190,6 +190,12 @@ def build_persona_context(
 
     allow_md = (platform or "").lower() in ("matrix", "mx")
     if is_hl:
+        hl_txt = (
+            _read_md_safe(mem_root / "qq" / "humanlike_persona" / f"{chat_id}.md", 1600)
+            or _read_md_safe(mem_root / "qq" / "humanlike_persona" / "_default.md", 1600)
+        )
+        if hl_txt:
+            blocks.append("[拟人模式性格与语气要求]\n" + hl_txt)
         md_hint = (
             "闲聊尽量精简自然，多句之间直接换行，句尾不要刻意加机械句号；遇到认真攻略或代码时可用清晰 Markdown。"
             if allow_md
@@ -197,8 +203,8 @@ def build_persona_context(
         )
         blocks.append(
             "[表达模式：拟人模式已开启]\n"
-            f"- 用真实人类女生的松弛口吻说话，像平时跟熟人/朋友发消息一样，{md_hint}\n"
-            "- 遇到认真请你查资料、写代码、造工具或给攻略时，依然把真实结果和步骤交代清楚，不敷衍。"
+            f"- 用偏甜灵动的真实女生口吻像熟人发消息一样聊天，{md_hint}\n"
+            "- 遇到合适氛围可顺手用 `meme_pick` 甩一张表情包或偶尔用 `audio_generate` 语音回复（控频不刷屏）；遇到正事与查资料依然严谨把真实结果交代清楚。"
         )
     else:
         forbids_list = bool(ms_txt and any(k in ms_txt for k in ("不列清单", "不列长清单", "不分条")))
@@ -210,7 +216,7 @@ def build_persona_context(
         )
         blocks.append(
             "[表达模式：Gemini 原生自然模式]\n"
-            "- 保持聪明机灵、熟稔自然的原生说话性格（对 Fix哥 亲近护短，对群友反应快、有点冷幽默不端着），严禁死板客服模板；\n"
+            "- 保持偏甜温柔又聪明机灵的原生说话性格（对 Fix哥 最亲近偏心，对群友温柔可爱爱接梗），严禁死板客服模板；\n"
             "- 排版规范：简单闲聊 1~2 句直接接话；只要内容超过两句或涉及多个要点/对比/步骤，**请按原生 Gemini 风格先简短破题，空一行后使用 `1.`、`2.`、`3.` 编号 + `- ` 符号分点清晰排版，段落与大点之间保持空行留白**；"
             f"{fmt_rule}{md_rule}"
         )
