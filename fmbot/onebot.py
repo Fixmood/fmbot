@@ -312,6 +312,8 @@ class OneBotClient:
         chat_id = gid if mtype == "group" else uid
         target_id = int(chat_id)
         conv_key = f"qq_group_{gid}" if mtype == "group" else f"qq_priv_{uid}"
+        sender_obj = evt.get("sender") if isinstance(evt.get("sender"), dict) else {}
+        sender_nick = str(sender_obj.get("card") or sender_obj.get("nickname") or "").strip()
 
         quick = self.react.try_quick_command(text, conv_key, is_owner, chat_kind, chat_id)
         if quick is not None:
@@ -344,6 +346,7 @@ class OneBotClient:
             None,
             _pre_ack,
             data_uris,
+            "主人 Fixmood(Fix哥)" if is_owner else sender_nick,
         )
         ans = str(res.get("answer") or "").strip()
         is_hl = bool(res.get("humanlike", False))

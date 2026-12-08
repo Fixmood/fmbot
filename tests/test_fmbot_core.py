@@ -493,3 +493,56 @@ def test_admin_queries_and_model_switch(tmp_path):
     tools = aq.tools_stats_and_audit(days=7)
     assert tools["total_calls"] == 1
     assert tools["stats_rows"][0]["tool"] == "chat_search"
+
+
+
+def test_matrix_qq_bridged_owner_identity_at_fm_and_no_owner_at(tmp_path):
+    import asyncio, time
+    from fmbot.llm import LLMRouter
+    from fmbot.tools import ToolRegistry
+    from fmbot.react import ReactEngine
+    from fmbot.matrix import MatrixClient
+    cfg = BotConfig(
+        owner_ids=["10001"],
+        matrix_enabled=True,
+        matrix_user="@fm:example.org",
+        matrix_bot_id="@fm:example.org",
+        matrix_superusers=["@owner:example.org"],
+        matrix_active_rooms=["!room:example.org"],
+        matrix_qq_bridges={"!room:example.org": "90001"},
+        memory_dir=str(tmp_path / "mem"),
+        humanlike_dir=str(tmp_path / "hl"),
+    )
+    vault = CredentialVault()
+    store = StateStore(tmp_path / "test.db")
+    llm = LLMRouter(cfg, vault)
+    tools = ToolRegistry(cfg, vault, store, llm)
+    react = ReactEngine(cfg, vault, store, llm, tools)
+    sent_qq = []
+
+    class DummyOneBot:
+        async def send_action(self, action, params):
+            sent_qq.append((action, params))
+            return {"status": "ok"}
+
+    mx = MatrixClient(cfg, vault, react, onebot=DummyOneBot())
+    evt = {
+        "type": "m.room.message",
+        "event_id": "$evt_atfm",
+        "sender": "@qq_10001:bridge.local",
+        "origin_server_ts": int(time.time() * 1000),
+        "content": {"msgtype": "m.text", "body": "@FM GitHub上找elbot这个项目"},
+    }
+    ok, txt, is_owner, _ = mx._should_handle_event("!room:example.org", evt)
+    assert ok is True
+    assert is_owner is True
+    assert txt == "GitHub上找elbot这个项目"
+
+    # Prompt states owner identity explicitly
+    sys_prompt = react._build_system_prompt(True, "group", "!room:example.org", "@qq_10001:bridge.local", txt, False, platform="matrix", sender_name="主人 Fixmood(Fix哥)")
+    assert "主人 Fix哥" in sys_prompt
+
+    # Mirror to QQ does NOT prepend [CQ:at,...] for bridged owner
+    asyncio.run(mx._mirror_to_qq("!room:example.org", "@qq_10001:bridge.local", "好的，我帮你去 GitHub 找找", False))
+    assert len(sent_qq) == 1
+    assert "[CQ:at," not in sent_qq[0][1]["message"]

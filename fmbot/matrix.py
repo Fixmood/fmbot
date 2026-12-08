@@ -313,6 +313,18 @@ class MatrixClient:
         except Exception:
             pass
 
+    def _is_owner_sender(self, sender: str) -> bool:
+        s = (sender or "").strip()
+        if not s:
+            return False
+        if s in {str(x).strip() for x in self.cfg.matrix_superusers if str(x).strip()}:
+            return True
+        m_qq = re.match(r"^@qq_(\d+):", s)
+        if m_qq:
+            owners = {str(x).strip() for x in self.cfg.owner_ids if str(x).strip()}
+            return m_qq.group(1) in owners
+        return False
+
     def _resolve_sender_name(self, sender: str) -> str:
         s = (sender or "").strip()
         if not s:
@@ -391,14 +403,14 @@ class MatrixClient:
         msgtype = str(content.get("msgtype") or "")
         is_direct = room_id in {str(x).strip() for x in self.cfg.matrix_direct_rooms if str(x).strip()}
         if msgtype == "m.image" and is_direct:
-            return True, "请看一下这张图片内容", sender in {str(x).strip() for x in self.cfg.matrix_superusers if str(x).strip()}, eid
+            return True, "请看一下这张图片内容", self._is_owner_sender(sender), eid
         if msgtype != "m.text":
             return False, "", False, ""
         body = str(content.get("body") or "").strip()
         if not body:
             return False, "", False, ""
 
-        is_owner = sender in {str(x).strip() for x in self.cfg.matrix_superusers if str(x).strip()}
+        is_owner = self._is_owner_sender(sender)
         is_direct = room_id in {str(x).strip() for x in self.cfg.matrix_direct_rooms if str(x).strip()}
         if is_direct:
             return True, body, is_owner, eid
@@ -418,13 +430,15 @@ class MatrixClient:
             # Skip one-word/bot ack replies when replying to FM
             if body not in ("收到", "好", "好的", "ok", "OK", "嗯", "咦") and not body.startswith("* "):
                 addressed = True
-        elif re.match(r"^(?:@?fm(?:bot)?|FM)(?:[\s,:，：]+|$)", body):
+        elif re.match(r"^(?:@?(?:fm(?:bot)?|FM))(?:[\s,:，：]+|$)", body, flags=re.IGNORECASE):
             addressed = True
 
         cleaned = body
         if bot_id:
             cleaned = cleaned.replace(bot_id, "").strip()
-        cleaned = re.sub(r"^@(?:fm|FM|fmbot)\s*", "", cleaned).strip()
+        cleaned = re.sub(r"^@(?:fm(?:bot)?)\s*[,:，：]*\s*", "", cleaned, flags=re.IGNORECASE).strip()
+        if re.match(r"^fm(?:bot)?(?:[\s,:，：]+|$)", cleaned, flags=re.IGNORECASE):
+            cleaned = re.sub(r"^fm(?:bot)?[\s,:，：]*", "", cleaned, count=1, flags=re.IGNORECASE).strip()
         if not cleaned:
             cleaned = "在呢？" if addressed else ""
 
@@ -467,6 +481,7 @@ class MatrixClient:
             None,
             _pre_ack,
             data_uris,
+            "主人 Fixmood(Fix哥)" if is_owner else self._resolve_sender_name(sender),
         )
         ans = str(res.get("answer") or "").strip()
         is_hl = bool(res.get("humanlike", False))
@@ -541,13 +556,14 @@ class MatrixClient:
         qq_chunks = format_qq_reply(raw_answer, is_hl=is_hl)
         if not qq_chunks:
             return
-        m_qq = re.match(r"^@qq_(\d+):", sender or "")
-        if m_qq:
-            qq_chunks[0] = f"[CQ:at,qq={m_qq.group(1)}] " + qq_chunks[0]
-        elif (sender or "").strip() not in {str(x).strip() for x in self.cfg.matrix_superusers if str(x).strip()}:
-            uname = (sender or "").lstrip("@").split(":", 1)[0].strip()
-            if uname:
-                qq_chunks[0] = f"@{uname} " + qq_chunks[0]
+        if not self._is_owner_sender(sender):
+            m_qq = re.match(r"^@qq_(\d+):", sender or "")
+            if m_qq:
+                qq_chunks[0] = f"[CQ:at,qq={m_qq.group(1)}] " + qq_chunks[0]
+            else:
+                uname = (sender or "").lstrip("@").split(":", 1)[0].strip()
+                if uname:
+                    qq_chunks[0] = f"@{uname} " + qq_chunks[0]
         target_gid = int(gid_str)
         for chunk in qq_chunks:
             try:

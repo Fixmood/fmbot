@@ -31,7 +31,7 @@ class ReactEngine:
         self.tools = tools
         self.humanlike = humanlike or tools.humanlike
 
-    def _build_system_prompt(self, is_owner: bool, chat_kind: str, chat_id: str, sender_id: str, user_text: str, is_hl: bool, extra_ctx: str = "", platform: str = "qq", conv_key: str = "") -> str:
+    def _build_system_prompt(self, is_owner: bool, chat_kind: str, chat_id: str, sender_id: str, user_text: str, is_hl: bool, extra_ctx: str = "", platform: str = "qq", conv_key: str = "", sender_name: str = "") -> str:
         goals = self.store.list_goals("active")
         skills = self.tools.forge.list_skills()
         parts = [SYSTEM_BASE]
@@ -64,7 +64,18 @@ class ReactEngine:
             parts.append("[自我改进进化经验（已沉淀，持续遵守）]\n" + "\n".join(f"- [{r.get('category','workflow')}] {r.get('lesson')}" for r in reflections))
         if goals:
             parts.append("当前活跃盯梢目标：" + " | ".join(f"{g['id']}:{g['title']}" for g in goals[:6]))
-        parts.append(f"当前调用身份：{'主人(Owner，全权开放)' if is_owner else '普通群友(只读/安全工具)'}")
+        eff_sid = (sender_id or "").strip()
+        m_qq_id = re.match(r"^@qq_(\d+):", eff_sid)
+        if m_qq_id:
+            eff_sid = m_qq_id.group(1)
+        if is_owner:
+            parts.append(
+                f"当前正在对你说话的发言者：【主人 Fix哥 / Fixmood】（ID: {eff_sid or 'owner'}，最高权限 Owner 全权开放）。"
+                "对方就是你的主人 Fix哥本人，请直接按熟人/搭档身份自然回应，称呼 Fix哥 或直接回答问题即可，不要把主人当成陌生人，也不要在句首刻意 @ 对方。"
+            )
+        else:
+            who_lbl = (sender_name or eff_sid or "群友").strip()
+            parts.append(f"当前正在对你说话的发言者：{who_lbl}（ID: {eff_sid or 'unknown'}，普通群友，仅开放只读/安全工具）")
         if extra_ctx:
             parts.append(extra_ctx)
         return "\n\n".join(parts)
@@ -128,13 +139,14 @@ class ReactEngine:
         is_humanlike_override: bool | None = None,
         pre_ack_cb: Callable[[str], None] | None = None,
         image_urls: list[str] | None = None,
+        sender_name: str = "",
     ) -> dict:
         t0 = time.time()
         eff_cid = chat_id or (conv_key.split("_")[-1] if "_" in conv_key else "")
         is_hl = is_humanlike_override if is_humanlike_override is not None else self.humanlike.is_enabled(chat_kind, eff_cid)
         history = self.store.recent_messages(conv_key, limit=12)
         plat = "matrix" if (source or "").lower() in ("matrix", "mx") else "qq"
-        sys_txt = self._build_system_prompt(is_owner, chat_kind, eff_cid, sender_id, user_text, is_hl, extra_ctx=extra_ctx, platform=plat, conv_key=conv_key)
+        sys_txt = self._build_system_prompt(is_owner, chat_kind, eff_cid, sender_id, user_text, is_hl, extra_ctx=extra_ctx, platform=plat, conv_key=conv_key, sender_name=sender_name)
         messages: list[dict] = [{"role": "system", "content": sys_txt}]
         for h in history:
             r = "assistant" if h["role"] == "assistant" else "user"
