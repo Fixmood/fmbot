@@ -53,8 +53,16 @@ def create_http_server(
                     "matrix_active_rooms": cfg.matrix_active_rooms,
                 })
                 return
+            if self.path.startswith("/v1/reflections"):
+                self._send_json(HTTPStatus.OK, {"ok": True, "reflections": tools.forge.recent_reflections(20)})
+                return
             if self.path.startswith("/v1/skills"):
                 self._send_json(HTTPStatus.OK, {"ok": True, "skills": tools.forge.list_skills()})
+                return
+            if self.path.startswith("/v1/goals/complete"):
+                gid = str(body.get("id") or "").strip()
+                ok = store.update_goal(gid, status="completed", touched=True) if gid else False
+                self._send_json(HTTPStatus.OK if ok else HTTPStatus.NOT_FOUND, {"ok": bool(ok), "id": gid})
                 return
             if self.path.startswith("/v1/goals"):
                 self._send_json(HTTPStatus.OK, {"ok": True, "goals": store.list_goals()})

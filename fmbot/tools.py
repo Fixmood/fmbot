@@ -110,6 +110,41 @@ class ToolRegistry:
             return self.ws_action(action, params)
         return {"status": "failed", "error": "OneBot WS not attached"}
 
+    def _tool_self_improve(self, args: dict, _ctx: dict) -> dict:
+        act = str(args.get("action") or "list").strip()
+        if act == "record":
+            return self.forge.record_reflection(
+                str(args.get("lesson") or ""),
+                category=str(args.get("category") or "workflow"),
+                skill_name=str(args.get("skill_name") or ""),
+            )
+        if act == "inspect_skill":
+            sname = str(args.get("skill_name") or "").strip()
+            sk = self.forge.get_skill(sname)
+            if not sk:
+                return {"ok": False, "error": f"unknown custom skill: {sname}"}
+            return {"ok": True, "skill": sk}
+        return {
+            "ok": True,
+            "reflections": self.forge.recent_reflections(12),
+            "custom_skills": [
+                {"name": s.get("name"), "version": s.get("version", 1), "description": s.get("description", "")}
+                for s in self.forge.list_skills()
+            ],
+        }
+
+    def _tool_improve_skill(self, args: dict, _ctx: dict) -> dict:
+        name = str(args.get("name") or "").strip()
+        old = self.forge.get_skill(name)
+        desc = str(args.get("description") or (old or {}).get("description") or f"Improved {name}")
+        params = args.get("parameters") or (old or {}).get("parameters") or {"type": "object", "properties": {}}
+        code = str(args.get("code") or "")
+        reason = str(args.get("reason") or "skill improvement").strip()
+        res = self.forge.save_skill(name, desc, params, code, test_args=args.get("test_args") or {}, author="self_improve")
+        if res.get("ok"):
+            self.forge.record_reflection(f"升级技能 `{name}` v{res['skill'].get('version', 1)}：{reason}", category="tool_fix", skill_name=name)
+        return res
+
     def _register_builtins(self) -> None:
         # 1. Sandboxed Python / Shell / Browser
         self.register(
@@ -217,6 +252,40 @@ class ToolRegistry:
                 "required": ["name", "description", "code"],
             },
             _forge_skill,
+            owner_only=True,
+        )
+        self.register(
+            "self_improve",
+            "自我改进与进化记录（action=record 记录刚学到的避坑经验/用户纠偏/技巧，list 查看最近自我改进记录与自造技能，inspect_skill 查看某已有技能源码以便修复升级）。",
+            {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["record", "list", "inspect_skill"]},
+                    "lesson": {"type": "string", "description": "action=record 时填写提炼后的规则或避坑经验"},
+                    "category": {"type": "string", "enum": ["tool_fix", "preference", "workflow"], "default": "workflow"},
+                    "skill_name": {"type": "string", "description": "可选：关联的自定义技能名"},
+                },
+                "required": ["action"],
+            },
+            self._tool_self_improve,
+            owner_only=True,
+        )
+        self.register(
+            "improve_skill",
+            "修复或升级已有自定义技能（在沙箱重跑冒烟测试通过后原子升级版本并保留 .bak.py 备份，同时自动沉淀进化记录）。",
+            {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "description": {"type": "string"},
+                    "parameters": {"type": "object"},
+                    "code": {"type": "string", "description": "升级后的完整 Python 代码，须包含 def run(args: dict) -> str:"},
+                    "reason": {"type": "string", "description": "本次修复或改进的原因"},
+                    "test_args": {"type": "object"},
+                },
+                "required": ["name", "code", "reason"],
+            },
+            self._tool_improve_skill,
             owner_only=True,
         )
         self.register(

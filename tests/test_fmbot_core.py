@@ -217,3 +217,33 @@ def test_matrix_markdown_html_and_room_routing(tmp_path: Path):
     # Trigger on explicit fm mention
     ok, body, is_owner, eid = mx._should_handle_event("!moran:example.org", {"type": "m.room.message", "event_id": "$4", "sender": "@owner:example.org", "content": {"msgtype": "m.text", "body": "fm 帮我查下词库"}})
     assert (ok, body, is_owner, eid) == (True, "fm 帮我查下词库", True, "$4") or (ok and is_owner and eid == "$4")
+
+
+def test_self_improve_and_skill_upgrade(tmp_path: Path):
+    cfg = BotConfig()
+    vault = CredentialVault()
+    store = StateStore(tmp_path / "imp.db")
+    forge = SkillForge(tmp_path / "skills", tmp_path / "ws")
+    tools = ToolRegistry(cfg, vault, store, forge)
+
+    r1 = tools.execute("forge_skill", {
+        "name": "ping_tool",
+        "description": "v1",
+        "parameters": {"type": "object", "properties": {}},
+        "code": "def run(args: dict) -> str:\n    return 'v1'",
+    }, {"is_owner": True, "conv_key": "t"})
+    assert r1["ok"] is True
+
+    r_up = tools.execute("improve_skill", {
+        "name": "ping_tool",
+        "code": "def run(args: dict) -> str:\n    return 'v2_improved'",
+        "reason": "fix output value",
+    }, {"is_owner": True, "conv_key": "t"})
+    assert r_up["ok"] is True and r_up["skill"]["version"] == 2
+    assert (tmp_path / "skills" / "ping_tool.bak.py").is_file()
+
+    r_exec = tools.execute("ping_tool", {}, {"is_owner": True, "conv_key": "t"})
+    assert r_exec["ok"] is True and "v2_improved" in r_exec["stdout"]
+
+    refs = forge.recent_reflections(5)
+    assert any("ping_tool" in item["lesson"] for item in refs)
