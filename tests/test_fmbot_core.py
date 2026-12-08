@@ -142,15 +142,14 @@ def test_onebot_split_proxy_claiming(tmp_path: Path):
 
 def test_persona_humanlike_formatting_and_switch(tmp_path: Path):
     from fmbot.persona import HumanlikeManager, format_qq_reply
-    # Humanlike ON strips **bold**, strips trailing 。, and splits short sentences
+    # Humanlike ON preserves Markdown, strips trailing 。, and splits short sentences
     chunks_hl = format_qq_reply("好的 **Fix哥**，我记住了。\n马上就去办。", is_hl=True)
-    assert chunks_hl == ["好的 Fix哥，我记住了", "马上就去办"]
+    assert chunks_hl == ["好的 **Fix哥**，我记住了", "马上就去办"]
 
-    # Humanlike OFF strips **bold** / inline ticks but keeps clean single structured list
+    # Humanlike OFF preserves Markdown (**bold**, `code`, lists) for Matrix/multi-end rendering
     chunks_std = format_qq_reply("结论如下：\n\n- 第一点 **重要**\n- 第二点 `ok`", is_hl=False)
     assert len(chunks_std) == 1
-    assert "**" not in chunks_std[0] and "`ok`" not in chunks_std[0]
-    assert "- 第一点 重要" in chunks_std[0]
+    assert "**重要**" in chunks_std[0] and "`ok`" in chunks_std[0]
 
     # Fallback reading scopes.txt
     hl_dir = tmp_path / "humanlike"
