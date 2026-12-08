@@ -502,6 +502,7 @@ def test_matrix_qq_bridged_owner_identity_at_fm_and_no_owner_at(tmp_path):
     from fmbot.tools import ToolRegistry
     from fmbot.react import ReactEngine
     from fmbot.matrix import MatrixClient
+    from fmbot.skillforge import SkillForge
     cfg = BotConfig(
         owner_ids=["10001"],
         matrix_enabled=True,
@@ -516,7 +517,8 @@ def test_matrix_qq_bridged_owner_identity_at_fm_and_no_owner_at(tmp_path):
     vault = CredentialVault()
     store = StateStore(tmp_path / "test.db")
     llm = LLMRouter(cfg, vault)
-    tools = ToolRegistry(cfg, vault, store, llm)
+    forge = SkillForge(tmp_path / "skills", tmp_path / "ws")
+    tools = ToolRegistry(cfg, vault, store, forge)
     react = ReactEngine(cfg, vault, store, llm, tools)
     sent_qq = []
 
