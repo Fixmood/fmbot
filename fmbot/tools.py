@@ -1,13 +1,15 @@
-"""Unified ToolRegistry: built-in tools, external microservice bridges, & hot-loaded SkillForge skills."""
+"""Unified ToolRegistry: built-in tools, Muse SkillForge, & full FM ecosystem integrations."""
 from __future__ import annotations
 
 import json
 import re
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 from .config import BotConfig, CredentialVault, WORKSPACE_DIR
+from .persona import HumanlikeManager
 from .sandbox import browse_url_sandbox, run_python_sandbox, run_shell_sandbox
 from .skill_forge import SkillForge
 from .store import StateStore
@@ -27,11 +29,21 @@ def _http_json(url: str, payload: dict | None = None, timeout_s: float = 15.0, h
 
 
 class ToolRegistry:
-    def __init__(self, cfg: BotConfig, vault: CredentialVault, store: StateStore, forge: SkillForge):
+    def __init__(
+        self,
+        cfg: BotConfig,
+        vault: CredentialVault,
+        store: StateStore,
+        forge: SkillForge,
+        humanlike: HumanlikeManager | None = None,
+        ws_action: Callable[[str, dict], dict] | None = None,
+    ):
         self.cfg = cfg
         self.vault = vault
         self.store = store
         self.forge = forge
+        self.humanlike = humanlike or HumanlikeManager(cfg)
+        self.ws_action = ws_action
         self._specs: dict[str, dict] = {}
         self._handlers: dict[str, Callable[[dict, dict], Any]] = {}
         self._register_builtins()
@@ -61,7 +73,6 @@ class ToolRegistry:
             if spec.get("_owner_only") and not is_owner:
                 continue
             out.append({"type": "function", "function": spec["function"]})
-        # Dynamically expose all SkillForge custom skills as first-class native tools
         for sk in self.forge.list_skills():
             sname = sk.get("name", "")
             if not sname or sname in self._specs:
@@ -89,11 +100,15 @@ class ToolRegistry:
             except Exception as exc:
                 return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
-        # Try SkillForge custom skill
         sk = self.forge.get_skill(name)
         if sk:
             return self.forge.execute_skill(name, arguments or {})
         return {"ok": False, "error": f"Unknown tool: {name}"}
+
+    def _call_onebot(self, action: str, params: dict) -> dict:
+        if callable(self.ws_action):
+            return self.ws_action(action, params)
+        return {"status": "failed", "error": "OneBot WS not attached"}
 
     def _register_builtins(self) -> None:
         # 1. Sandboxed Python / Shell / Browser
@@ -167,7 +182,7 @@ class ToolRegistry:
             _tavily_search,
         )
 
-        # 3. Muse SkillForge (autonomous tool creation & hot persistence)
+        # 3. Muse SkillForge
         def _forge_skill(a: dict, ctx: dict) -> dict:
             name = str(a.get("name") or "").strip()
             desc = str(a.get("description") or "").strip()
@@ -211,7 +226,40 @@ class ToolRegistry:
             lambda _a, _c: {"ok": True, "skills": self.forge.list_skills()},
         )
 
-        # 4. Workspace Read/Write
+        # 4. Humanlike switch (synced with fm-domain & admin UI)
+        def _humanlike_mode(a: dict, ctx: dict) -> dict:
+            act = str(a.get("action") or "status").strip().lower()
+            ck = str(ctx.get("chat_kind") or "private")
+            cid = str(ctx.get("chat_id") or "")
+            sc_ov = str(a.get("scope") or "").strip()
+            if act == "status":
+                return {
+                    "ok": True,
+                    "current_scope": sc_ov or self.humanlike.scope_for(ck, cid),
+                    "current_enabled": self.humanlike.is_enabled(ck, cid) if cid else False,
+                    "all_enabled_scopes": self.humanlike.all_scopes(force=True),
+                }
+            if act in ("on", "enable", "true", "1"):
+                return self.humanlike.set_enabled(ck, cid, True, scope_override=sc_ov)
+            if act in ("off", "disable", "false", "0"):
+                return self.humanlike.set_enabled(ck, cid, False, scope_override=sc_ov)
+            return {"ok": False, "error": f"Unknown action: {act}"}
+
+        self.register(
+            "humanlike_mode",
+            "查看或切换当前聊天（或指定 scope）的拟人模式开关，与后台管理页面实时双向同步。",
+            {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["status", "on", "off"], "default": "status"},
+                    "scope": {"type": "string", "description": "Optional explicit scope like qq:group:123456"},
+                },
+            },
+            _humanlike_mode,
+            owner_only=True,
+        )
+
+        # 5. Workspace Read/Write
         def _safe_ws_path(rel: str) -> Path | None:
             p = (WORKSPACE_DIR / (rel or "").lstrip("/")).resolve()
             root = WORKSPACE_DIR.resolve()
@@ -236,7 +284,7 @@ class ToolRegistry:
         self.register("workspace_write", "写文件到 Agent 专属持久化工作区。", {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]}, _ws_write)
         self.register("workspace_read", "读取 Agent 专属工作区文件。", {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}, _ws_read)
 
-        # 5. Long-horizon Goals for Autonomy Heartbeat
+        # 6. Long-horizon Goals
         self.register(
             "goal_add",
             "添加一条需要后台自主心跳持续追踪/周期巡检的长期目标或提醒任务。",
@@ -265,7 +313,7 @@ class ToolRegistry:
             lambda a, _c: {"ok": self.store.update_goal(str(a.get("goal_id") or ""), status="done", last_result=str(a.get("note") or ""), touched=True)},
         )
 
-        # 6. Memory Search (zero-copy read over existing runtime memory + workspace notes)
+        # 7. Memory Search & Save
         def _mem_search(a: dict, _c: dict) -> dict:
             q = str(a.get("query") or "").strip().lower()
             mem_root = Path(self.cfg.memory_dir)
@@ -283,40 +331,124 @@ class ToolRegistry:
             hits.sort(key=lambda x: x["score"], reverse=True)
             return {"ok": True, "hits": hits[:5]}
 
-        self.register(
-            "memory_search",
-            "检索长期记忆库（人设、跨群黑话、群友档案与历史备忘）。",
-            {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
-            _mem_search,
-        )
+        def _mem_save(a: dict, _c: dict) -> dict:
+            slug = re.sub(r"[^a-zA-Z0-9_-]", "_", str(a.get("topic") or "note")).strip("_") or "note"
+            mem_root = Path(self.cfg.memory_dir) / "self"
+            mem_root.mkdir(parents=True, exist_ok=True)
+            fp = mem_root / f"fmbot_{slug[:40]}.md"
+            old = fp.read_text(encoding="utf-8", errors="ignore").strip() if fp.is_file() else ""
+            new_line = str(a.get("content") or "").strip()
+            if not new_line:
+                return {"ok": False, "error": "content required"}
+            merged = (old + "\n- " + new_line).strip() if old else f"# {slug}\n- {new_line}"
+            fp.write_text(merged + "\n", encoding="utf-8")
+            return {"ok": True, "file": str(fp)}
 
-        # 7. External Microservices Direct Bridges (world, bili, douyin, codex draw, qzone)
+        self.register("memory_search", "检索长期记忆库（人设、跨群黑话、群友档案与历史备忘）。", {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}, _mem_search)
+        self.register("memory_save", "把需要长期记住的规则、习惯或备忘写入长期记忆库。", {"type": "object", "properties": {"topic": {"type": "string"}, "content": {"type": "string"}}, "required": ["topic", "content"]}, _mem_save, owner_only=True)
+
+        # 8. QQ Social & Qzone Tools (Direct OneBot WS / Selfies)
+        def _qq_like_max(a: dict, ctx: dict) -> dict:
+            uid_s = re.sub(r"[^0-9]", "", str(a.get("user_id") or ctx.get("sender_id") or ""))
+            if not uid_s:
+                return {"ok": False, "error": "user_id required"}
+            uid = int(uid_s)
+            fl = self._call_onebot("get_friend_list", {})
+            is_friend = False
+            if fl.get("status") == "ok" and isinstance(fl.get("data"), list):
+                is_friend = any(str(f.get("user_id") or "") == uid_s for f in fl["data"])
+            cap = 10 if is_friend else 50
+            total = 0
+            last_err = ""
+            # Try batch of 10 up to cap
+            while total < cap:
+                step = min(10, cap - total)
+                r = self._call_onebot("send_like", {"user_id": uid, "times": step})
+                if r.get("status") == "ok" and int(r.get("retcode") or 0) == 0:
+                    total += step
+                else:
+                    last_err = str(r.get("message") or r.get("wording") or r.get("error") or "")
+                    break
+            return {"ok": total > 0, "user_id": uid_s, "is_friend": is_friend, "cap": cap, "liked": total, "note": last_err}
+
+        self.register("qq_like_max", "给指定 QQ 号点名片赞并点满上限（自动识别好友 10 赞 / 非好友 50 赞）。", {"type": "object", "properties": {"user_id": {"type": "string"}}}, _qq_like_max)
+
+        def _qzone_publish(a: dict, _c: dict) -> dict:
+            return _http_json(
+                self.cfg.agy_url.rstrip("/") + "/qzone/publish",
+                {
+                    "content": str(a.get("content") or ""),
+                    "with_selfie": bool(a.get("with_selfie", False)),
+                    "scene_prompt": str(a.get("scene_prompt") or ""),
+                    "image_url": str(a.get("image_url") or ""),
+                    "ugc_right": int(a.get("ugc_right") or 1),
+                },
+                timeout_s=90.0,
+            )
+
+        def _qzone_read(a: dict, _c: dict) -> dict:
+            uid_s = re.sub(r"[^0-9]", "", str(a.get("target_uin") or ""))
+            lim = max(1, min(15, int(a.get("limit") or 6)))
+            if not uid_s and str(a.get("mode") or "") == "feeds":
+                return self._call_onebot("get_qzone_feeds", {"page_num": 1, "count": lim})
+            params: dict = {"page_num": 1, "count": lim}
+            if uid_s:
+                params["target_uin"] = int(uid_s)
+            return self._call_onebot("get_qzone_msg_list", params)
+
+        def _qzone_interact(a: dict, _c: dict) -> dict:
+            act = str(a.get("action") or "like").strip().lower()
+            tid = str(a.get("tid") or "").strip()
+            if not tid:
+                return {"ok": False, "error": "tid required"}
+            uid_s = re.sub(r"[^0-9]", "", str(a.get("target_uin") or ""))
+            if act == "like":
+                p: dict = {"tid": tid}
+                if uid_s:
+                    p["target_uin"] = int(uid_s)
+                return self._call_onebot("like_qzone", p)
+            if act == "comment":
+                p = {"tid": tid, "content": str(a.get("content") or "")}
+                if uid_s:
+                    p["target_uin"] = int(uid_s)
+                return self._call_onebot("comment_qzone", p)
+            if act == "delete":
+                return self._call_onebot("delete_qzone", {"tid": tid})
+            return {"ok": False, "error": f"unsupported action: {act}"}
+
+        self.register("qzone_publish", "用 FM 账号发一条 QQ 空间说说（支持 with_selfie=true 自动匹配每日固定穿搭+百变姿势照，ugc_right: 1公开/4好友/64仅自己）。", {"type": "object", "properties": {"content": {"type": "string"}, "with_selfie": {"type": "boolean", "default": False}, "scene_prompt": {"type": "string"}, "ugc_right": {"type": "integer", "default": 1}}, "required": ["content"]}, _qzone_publish, owner_only=True)
+        self.register("qzone_read", "读取 FM 自己的 QQ 空间说说、好友动态(mode=feeds)或指定 QQ 的空间说说。", {"type": "object", "properties": {"target_uin": {"type": "string"}, "mode": {"type": "string", "default": "msg_list"}, "limit": {"type": "integer", "default": 6}}}, _qzone_read)
+        self.register("qzone_interact", "对 QQ 空间说说点赞(like)、评论(comment)或删自己说说(delete)。", {"type": "object", "properties": {"action": {"type": "string", "enum": ["like", "comment", "delete"]}, "tid": {"type": "string"}, "content": {"type": "string"}, "target_uin": {"type": "string"}}, "required": ["action", "tid"]}, _qzone_interact, owner_only=True)
+
+        # 9. World, Bilibili, Douyin, Typing Domain, AI Draw
+        self.register("world_where", "查询 FM 当前真实世界坐标、城市、作息阶段、当前美食及周边景观。", {"type": "object", "properties": {}}, lambda _a, _c: _http_json(self.cfg.world_url.rstrip("/") + "/state?with_map=1", timeout_s=10.0))
+        self.register("world_go", "让 FM 动身前往指定城市或地点漫步/兜风。", {"type": "object", "properties": {"destination": {"type": "string"}, "mode": {"type": "string", "default": "walk"}}, "required": ["destination"]}, lambda a, _c: _http_json(self.cfg.world_url.rstrip("/") + "/go", {"target": str(a.get("destination") or ""), "mode": str(a.get("mode") or "walk")}, timeout_s=15.0))
+        self.register("bili_hot", "拉取 B 站热门视频榜与 FM 近期看过的 B 站记录。", {"type": "object", "properties": {"limit": {"type": "integer", "default": 5}}}, lambda a, _c: _http_json(f"{self.cfg.bili_url.rstrip('/')}/hot?limit={min(10, int(a.get('limit') or 5))}", timeout_s=10.0))
+        self.register("bili_search", "在 B 站搜索视频、UP 主或番剧。", {"type": "object", "properties": {"keyword": {"type": "string"}}, "required": ["keyword"]}, lambda a, _c: _http_json(self.cfg.bili_url.rstrip("/") + "/search", {"keyword": str(a.get("keyword") or "")}, timeout_s=12.0))
+        self.register("douyin_hot", "拉取抖音近期热门趋势与 FM 看过的短视频记录。", {"type": "object", "properties": {"limit": {"type": "integer", "default": 5}}}, lambda a, _c: _http_json(f"{self.cfg.douyin_url.rstrip('/')}/history?limit={min(10, int(a.get('limit') or 5))}", timeout_s=10.0))
+        self.register("douyin_inspect", "解析抖音分享链接或视频内容、热评。", {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}, lambda a, _c: _http_json(self.cfg.douyin_url.rstrip("/") + "/inspect", {"url": str(a.get("url") or "")}, timeout_s=18.0))
         self.register(
-            "world_where",
-            "查询 FM 当前真实世界坐标、城市、作息阶段、当前美食及周边景观。",
-            {"type": "object", "properties": {}},
-            lambda _a, _c: _http_json(self.cfg.world_url.rstrip("/") + "/state", timeout_s=8.0),
-        )
-        self.register(
-            "bili_hot",
-            "拉取 B 站热门视频榜与近期 FM 看过的 B 站视频记录。",
-            {"type": "object", "properties": {"limit": {"type": "integer", "default": 5}}},
-            lambda a, _c: _http_json(f"{self.cfg.bili_url.rstrip('/')}/hot?limit={min(10, int(a.get('limit') or 5))}", timeout_s=10.0),
-        )
-        self.register(
-            "douyin_hot",
-            "拉取抖音近期热门趋势与 FM 看过的短视频记录。",
-            {"type": "object", "properties": {"limit": {"type": "integer", "default": 5}}},
-            lambda a, _c: _http_json(f"{self.cfg.douyin_url.rstrip('/')}/hot?limit={min(10, int(a.get('limit') or 5))}", timeout_s=10.0),
+            "typing_domain",
+            "查询中文跟打与赛文服务（leaderboard 排行榜 / contest_text 今日赛文 / stats 成绩 / library_search 文库搜索）。",
+            {"type": "object", "properties": {"action": {"type": "string", "enum": ["leaderboard", "contest_text", "stats", "library_search"]}, "query": {"type": "string"}}, "required": ["action"]},
+            lambda a, _c: _http_json(
+                self.cfg.domain_url.rstrip("/")
+                + (
+                    "/ai-contest/leaderboard"
+                    if a.get("action") == "leaderboard"
+                    else "/contest/text"
+                    if a.get("action") == "contest_text"
+                    else "/typing/stats"
+                    if a.get("action") == "stats"
+                    else "/library/search?" + urlencode({"q": str(a.get("query") or "")})
+                ),
+                timeout_s=10.0,
+            ),
         )
         self.register(
             "ai_draw",
-            "调用 Codex(GPT) 生图引擎绘制图片并返回本地 URL。",
-            {
-                "type": "object",
-                "properties": {"prompt": {"type": "string"}},
-                "required": ["prompt"],
-            },
+            "调用 Codex(GPT) 生图引擎绘制图片并返回图片 URL（支持在 QQ 中直接输出 `[image] URL` 展示）。",
+            {"type": "object", "properties": {"prompt": {"type": "string"}}, "required": ["prompt"]},
             lambda a, _c: _http_json(
                 self.cfg.codex_url.rstrip("/") + "/v1/images/generations",
                 {"prompt": str(a.get("prompt") or ""), "n": 1, "size": "1024x1024"},

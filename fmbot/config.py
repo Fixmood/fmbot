@@ -68,8 +68,11 @@ class BotConfig:
     world_url: str = "http://172.20.0.1:18791"
     bili_url: str = "http://172.20.0.1:18790"
     douyin_url: str = "http://172.20.0.1:18789"
-    domain_url: str = "http://172.20.0.1:18789"
+    domain_url: str = "http://172.20.0.4:8077"
     memory_dir: str = "/opt/fm-cosmobot/runtime/memory"
+    humanlike_dir: str = "/opt/fm-cosmobot/runtime/humanlike"
+    humanlike_cache_ttl: float = 15.0
+    group_gate_enabled: bool = True
 
 
 def load_runtime() -> tuple[BotConfig, CredentialVault]:

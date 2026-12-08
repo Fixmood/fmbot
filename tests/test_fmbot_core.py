@@ -138,3 +138,36 @@ def test_onebot_split_proxy_claiming(tmp_path: Path):
     assert ob.is_claimed_event({"post_type": "message", "message_type": "group", "group_id": 999999, "user_id": 123}) is True
     assert ob.is_claimed_event({"post_type": "message", "message_type": "group", "group_id": 776227233, "user_id": 2822751355}) is False
     assert _format_onebot_msg("看图 [image] http://172.20.0.1/a.jpg") == "看图 [CQ:image,file=http://172.20.0.1/a.jpg]"
+
+
+def test_persona_humanlike_formatting_and_switch(tmp_path: Path):
+    from fmbot.persona import HumanlikeManager, format_qq_reply
+    # Humanlike ON strips **bold**, strips trailing 。, and splits short sentences
+    chunks_hl = format_qq_reply("好的 **Fix哥**，我记住了。\n马上就去办。", is_hl=True)
+    assert chunks_hl == ["好的 Fix哥，我记住了", "马上就去办"]
+
+    # Humanlike OFF strips **bold** / inline ticks but keeps clean single structured list
+    chunks_std = format_qq_reply("结论如下：\n\n- 第一点 **重要**\n- 第二点 `ok`", is_hl=False)
+    assert len(chunks_std) == 1
+    assert "**" not in chunks_std[0] and "`ok`" not in chunks_std[0]
+    assert "- 第一点 重要" in chunks_std[0]
+
+    # Fallback reading scopes.txt
+    hl_dir = tmp_path / "humanlike"
+    hl_dir.mkdir(parents=True, exist_ok=True)
+    (hl_dir / "scopes.txt").write_text("qq:private:2822751355\nqq:group:819641961\n", encoding="utf-8")
+    cfg = BotConfig(domain_url="http://127.0.0.1:9", humanlike_dir=str(hl_dir))
+    mgr = HumanlikeManager(cfg)
+    assert mgr.is_enabled("private", "2822751355") is True
+    assert mgr.is_enabled("group", "111111") is False
+
+
+def test_migrated_ecosystem_tools_registered(tmp_path: Path):
+    cfg = BotConfig()
+    vault = CredentialVault()
+    store = StateStore(tmp_path / "fmbot.db")
+    forge = SkillForge(tmp_path / "skills", tmp_path / "ws")
+    tools = ToolRegistry(cfg, vault, store, forge)
+    owner_tools = {s["function"]["name"] for s in tools.openai_schemas(is_owner=True)}
+    for expected in ("humanlike_mode", "qq_like_max", "qzone_publish", "qzone_read", "qzone_interact", "world_where", "world_go", "bili_hot", "bili_search", "douyin_hot", "douyin_inspect", "typing_domain", "memory_save", "forge_skill"):
+        assert expected in owner_tools, f"missing {expected}"

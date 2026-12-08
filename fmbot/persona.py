@@ -1,0 +1,222 @@
+"""Humanlike switch (synced with fm-domain/admin), member styles, first-person life memory, & QQ reply formatting."""
+from __future__ import annotations
+
+import json
+import re
+import threading
+import time
+from pathlib import Path
+from urllib.request import Request, urlopen
+
+from .config import BotConfig
+
+
+class HumanlikeManager:
+    def __init__(self, cfg: BotConfig):
+        self.cfg = cfg
+        self._lock = threading.Lock()
+        self._cached_at = 0.0
+        self._scopes: set[str] = set()
+
+    @staticmethod
+    def scope_for(chat_kind: str, chat_id: str) -> str:
+        cid = str(chat_id or "").strip()
+        if not cid:
+            return ""
+        kind = "group" if chat_kind == "group" else "private"
+        return f"qq:{kind}:{cid}"
+
+    def _refresh_locked(self, force: bool = False) -> set[str]:
+        now = time.time()
+        if not force and (now - self._cached_at) < max(2.0, float(self.cfg.humanlike_cache_ttl or 15.0)):
+            return set(self._scopes)
+        loaded: set[str] = set()
+        ok = False
+        try:
+            url = self.cfg.domain_url.rstrip("/") + "/humanlike"
+            with urlopen(Request(url, method="GET"), timeout=2.5) as resp:
+                obj = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            if isinstance(obj, dict) and isinstance(obj.get("scopes"), list):
+                loaded = {str(x).strip() for x in obj["scopes"] if str(x).strip()}
+                ok = True
+        except Exception:
+            pass
+        if not ok:
+            sf = Path(self.cfg.humanlike_dir) / "scopes.txt"
+            if sf.is_file():
+                try:
+                    loaded = {ln.strip() for ln in sf.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip()}
+                    ok = True
+                except Exception:
+                    pass
+        if ok:
+            self._scopes = loaded
+            self._cached_at = now
+        return set(self._scopes)
+
+    def all_scopes(self, force: bool = False) -> list[str]:
+        with self._lock:
+            return sorted(self._refresh_locked(force=force))
+
+    def is_enabled(self, chat_kind: str, chat_id: str) -> bool:
+        sc = self.scope_for(chat_kind, chat_id)
+        if not sc:
+            return False
+        with self._lock:
+            return sc in self._refresh_locked(force=False)
+
+    def set_enabled(self, chat_kind: str, chat_id: str, enabled: bool, scope_override: str = "") -> dict:
+        sc = scope_override.strip() or self.scope_for(chat_kind, chat_id)
+        if not sc:
+            return {"ok": False, "error": "missing scope/chat_id"}
+        url = self.cfg.domain_url.rstrip("/") + "/humanlike"
+        payload = json.dumps({"scope": sc, "enabled": bool(enabled)}, ensure_ascii=False).encode("utf-8")
+        try:
+            req = Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+            with urlopen(req, timeout=4.0) as resp:
+                res = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        except Exception as exc:
+            return {"ok": False, "error": f"fm-domain humanlike sync failed: {exc}"}
+        with self._lock:
+            if enabled:
+                self._scopes.add(sc)
+            else:
+                self._scopes.discard(sc)
+            self._cached_at = time.time()
+        return {"ok": True, "scope": sc, "enabled": bool(enabled), "remote": res}
+
+
+def _read_md_safe(path: Path, max_chars: int = 1200) -> str:
+    try:
+        if path.is_file():
+            return path.read_text(encoding="utf-8", errors="ignore").strip()[:max_chars]
+    except Exception:
+        pass
+    return ""
+
+
+def _read_life_context(user_text: str) -> str:
+    parts: list[str] = []
+    # 1. World state & Beijing daily routine
+    try:
+        st_p = Path("/opt/fm-world-bridge/state.json")
+        if st_p.is_file():
+            st = json.loads(st_p.read_text(encoding="utf-8", errors="ignore"))
+            city = str(st.get("city") or "")
+            road = str(st.get("road") or st.get("place") or "")
+            phase = str(st.get("life_phase") or "")
+            meal = st.get("meal_info") if isinstance(st.get("meal_info"), dict) else {}
+            food = str(meal.get("food_name") or "")
+            phase_cn = {"sleep": "深夜在房间休息准备睡觉", "breakfast": "正在吃早饭", "lunch": "正在吃午饭", "afternoon_tea": "喝下午茶/吃点心", "dinner": "正在吃晚饭"}.get(phase, "在外面闲逛")
+            if city or road:
+                line = f"位置与作息：当前在{city}{road}（{phase_cn}"
+                if food:
+                    line += f"，附近/刚点了「{food}」"
+                line += "）"
+                parts.append(line)
+    except Exception:
+        pass
+
+    # 2. Recent Bilibili / Douyin / Qzone first-person memory when relevant or casual
+    low = (user_text or "").lower()
+    if any(k in low for k in ("b站", "bilibili", "视频", "刚看", "刷到", "抖音", "空间", "说说", "动态", "在干嘛", "吃啥", "在哪")):
+        try:
+            bp = Path("/opt/fm-bili-bridge/history/records.json")
+            if bp.is_file():
+                recs = json.loads(bp.read_text(encoding="utf-8", errors="ignore"))
+                if isinstance(recs, list) and recs:
+                    titles = [f"《{str(x.get('title') or '')[:26]}》" for x in recs[:3] if x.get("title")]
+                    if titles:
+                        parts.append("你最近自己在 B 站刷过的视频：" + "、".join(titles))
+        except Exception:
+            pass
+        try:
+            qp = Path("/opt/fm-agy-bridge/qzone/history.json")
+            if qp.is_file():
+                qhs = json.loads(qp.read_text(encoding="utf-8", errors="ignore"))
+                if isinstance(qhs, list) and qhs:
+                    qs = [str(x.get("content") or "")[:40] for x in qhs[:2] if x.get("content")]
+                    if qs:
+                        parts.append("你最近在 QQ 空间发过的说说：" + " / ".join(qs))
+        except Exception:
+            pass
+    return "\n".join(parts)
+
+
+def build_persona_context(
+    cfg: BotConfig,
+    chat_kind: str,
+    chat_id: str,
+    sender_id: str,
+    user_text: str,
+    is_hl: bool,
+) -> str:
+    mem_root = Path(cfg.memory_dir)
+    blocks: list[str] = []
+
+    if chat_kind == "private":
+        p_txt = _read_md_safe(mem_root / "qq" / "private_persona" / f"{chat_id}.md") or _read_md_safe(mem_root / "qq" / "private_persona" / "_default.md")
+    else:
+        p_txt = _read_md_safe(mem_root / "qq" / "group_persona" / f"{chat_id}.md") or _read_md_safe(mem_root / "qq" / "group_persona" / "_default.md")
+    if p_txt:
+        blocks.append("[当前对话人设]\n" + p_txt)
+
+    ms_txt = _read_md_safe(mem_root / "qq" / "member_style" / f"{sender_id}.md", 600) if sender_id else ""
+    if ms_txt:
+        blocks.append("[针对该成员的专属风格要求（优先遵守）]\n" + ms_txt)
+
+    life_txt = _read_life_context(user_text)
+    if life_txt:
+        blocks.append("[FM 第一人称实时生活经历]\n" + life_txt)
+
+    if is_hl:
+        blocks.append(
+            "[表达模式：拟人模式已开启]\n"
+            "- 用真实人类女生的松弛口吻说话，像平时在 QQ 上跟熟人/朋友发消息一样，闲聊尽量精简自然，多句之间直接换行，句尾不要刻意加机械句号，绝对不要使用 `**加粗**`、AI 套话或长篇官腔；\n"
+            "- 遇到认真请你查资料、写代码、造工具或给攻略时，依然把真实结果和步骤交代清楚，不敷衍。"
+        )
+    else:
+        forbids_list = bool(ms_txt and any(k in ms_txt for k in ("不列清单", "不列长清单", "不分条")))
+        fmt_rule = "" if forbids_list else "先用一句直白结论破题，空一行后用 `- ` 短横线分条清晰列出要点；"
+        blocks.append(
+            "[表达模式：标准助手模式（拟人关闭）]\n"
+            f"- 保持干练客观的智能助手风格，不卖萌、不用多余颜文字；{fmt_rule}在 QQ 聊天中避免输出无效的 `**` 加粗符号。"
+        )
+
+    return "\n\n".join(blocks)
+
+
+def format_qq_reply(text: str, is_hl: bool = False) -> list[str]:
+    """Convert [image] URLs to CQ:image, strip unsupported QQ markdown bold/inline ticks, and split humanlike turns."""
+    raw = (text or "").strip()
+    if not raw:
+        return []
+    # Preserve fenced code blocks while cleaning unsupported inline ** and `
+    segs = re.split(r"(```[\s\S]*?```)", raw)
+    cleaned_segs: list[str] = []
+    for seg in segs:
+        if seg.startswith("```") and seg.endswith("```"):
+            cleaned_segs.append(seg)
+        else:
+            s = re.sub(r"\*\*([^\n*]+?)\*\*", r"\1", seg)
+            s = re.sub(r"__([^\n_]+?)__", r"\1", s)
+            s = re.sub(r"`([^`\n]{1,60})`", r"\1", s)
+            cleaned_segs.append(s)
+    clean = "".join(cleaned_segs).strip()
+    clean = re.sub(r"\[image\]\s*(https?://\S+|file://\S+)", r"[CQ:image,file=\1]", clean)
+
+    has_structured = ("\n- " in clean) or ("```" in clean) or bool(re.search(r"(?m)^\d+\.\s", clean))
+    if is_hl and not has_structured and len(clean) <= 180:
+        parts: list[str] = []
+        for ln in re.split(r"\n+", clean):
+            ln = ln.strip()
+            if not ln:
+                continue
+            if ln.endswith("。") and not ln.endswith("。。"):
+                ln = ln[:-1]
+            parts.append(ln)
+        return parts[:4] if parts else [clean]
+    if len(clean) > 1600:
+        chunks = [c.strip() for c in clean.split("\n\n") if c.strip()]
+        return chunks[:4] if chunks else [clean[:1600]]
+    return [clean]

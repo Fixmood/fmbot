@@ -1,4 +1,4 @@
-"""Direct OneBot v11 WebSocket driver + transparent split-proxy for zero-downtime cosmobot handoff."""
+"""Direct OneBot v11 WebSocket driver + split-proxy + humanlike toggle/GroupGate."""
 from __future__ import annotations
 
 import asyncio
@@ -9,21 +9,12 @@ import uuid
 import websockets
 
 from .config import BotConfig, CredentialVault
+from .persona import format_qq_reply
 from .react import ReactEngine
 
 
 def _format_onebot_msg(text: str) -> str:
     return re.sub(r"\[image\]\s*(https?://\S+|file://\S+)", r"[CQ:image,file=\1]", text or "").strip()
-
-
-def _split_humanlike_chunks(text: str) -> list[str]:
-    clean = _format_onebot_msg(text)
-    if not clean:
-        return []
-    if "\n- " in clean or "```" in clean or len(clean) > 220:
-        return [clean]
-    parts = [p.strip() for p in re.split(r"\n{1,2}", clean) if p.strip()]
-    return parts[:4] if parts else [clean]
 
 
 class OneBotClient:
@@ -51,16 +42,25 @@ class OneBotClient:
         finally:
             self._pending.pop(echo_id, None)
 
+    def send_action_sync(self, action: str, params: dict, timeout_s: float = 15.0) -> dict:
+        if self._loop is None or self._ws is None:
+            return {"status": "failed", "error": "OneBot WS loop not running"}
+        fut = asyncio.run_coroutine_threadsafe(self.send_action(action, params, timeout_s=timeout_s), self._loop)
+        try:
+            return fut.result(timeout=timeout_s + 2.0)
+        except Exception as exc:
+            return {"status": "failed", "error": str(exc)}
+
     def notify_owner(self, text: str) -> None:
         if not self.cfg.owner_ids or not text or self._loop is None:
             return
+        msg = "\n".join(format_qq_reply(text, is_hl=False))[:1500]
         asyncio.run_coroutine_threadsafe(
-            self.send_action("send_private_msg", {"user_id": int(self.cfg.owner_ids[0]), "message": _format_onebot_msg(text)[:1500]}),
+            self.send_action("send_private_msg", {"user_id": int(self.cfg.owner_ids[0]), "message": msg}),
             self._loop,
         )
 
     def is_claimed_event(self, evt: dict) -> bool:
-        """Return True if this OneBot event is handled by FMBot (so legacy proxy hides it from cosmobot)."""
         if evt.get("post_type") != "message":
             return False
         uid = str(evt.get("user_id") or "")
@@ -73,6 +73,20 @@ class OneBotClient:
             gid = str(evt.get("group_id") or "")
             return gid in set(self.cfg.active_groups)
         return False
+
+    def _group_gate_pass(self, text: str) -> bool:
+        if not self.cfg.group_gate_enabled:
+            return False
+        clean = (text or "").strip()
+        if len(clean) < 4 or re.match(r"^(?:签到|打卡|[./!！])", clean):
+            return False
+        judge_prompt = (
+            "你在旁听一个 QQ 群聊。有人发了一句并没有直接 @FM 的话。\n"
+            "如果这句显然是在闲聊提问、抛梗或适合 FM 自然顺口接一句（不超过 15% 情况），只回答 `SPEAK`；否则只回答 `PASS`。\n"
+            f"群友消息：{clean[:180]}"
+        )
+        r = self.react.llm.chat([{"role": "user", "content": judge_prompt}], tools=None, tier="fast", timeout_s=8.0)
+        return "SPEAK" in str(r.get("content") or "").upper()
 
     def _should_handle(self, evt: dict) -> tuple[bool, str, bool]:
         if not self.is_claimed_event(evt):
@@ -89,15 +103,16 @@ class OneBotClient:
             )
         if mtype == "group":
             addressed = f"[CQ:at,qq={self.cfg.bot_qq}]" in raw_msg or raw_msg.lower().startswith(("fm ", "fm,", "@fm"))
-            if not addressed:
-                return False, "", False
             cleaned = re.sub(r"\[CQ:at,qq=\d+\]", "", raw_msg).strip()
             cleaned = re.sub(r"^(?:fm[,，:：\s]+)", "", cleaned, flags=re.IGNORECASE).strip()
-            return True, cleaned, is_owner
+            if addressed:
+                return True, cleaned, is_owner
+            if self._group_gate_pass(cleaned):
+                return True, cleaned, is_owner
+            return False, "", False
         return True, raw_msg.strip(), is_owner
 
     async def _run_split_proxy(self) -> None:
-        """Transparent WS proxy on proxy_port that filters out FMBot-claimed events before reaching legacy cosmobot."""
         if not self.cfg.proxy_enabled:
             return
         headers = {"Authorization": f"Bearer {self.vault.onebot_token}"} if self.vault.onebot_token else {}
@@ -165,7 +180,7 @@ class OneBotClient:
                             if not fut.done():
                                 fut.set_result(evt)
                             continue
-                        ok, text, is_owner = self._should_handle(evt)
+                        ok, text, is_owner = await asyncio.to_thread(self._should_handle, evt)
                         if not ok or not text:
                             continue
                         asyncio.create_task(self._dispatch(evt, text, is_owner))
@@ -174,24 +189,65 @@ class OneBotClient:
                 print(f"[fmbot-onebot] reconnect in 5s ({exc})", flush=True)
                 await asyncio.sleep(5)
 
+    async def _send_reply_chunks(self, mtype: str, target_id: int, chunks: list[str]) -> None:
+        for chunk in chunks:
+            if mtype == "group":
+                r = await self.send_action("send_group_msg", {"group_id": target_id, "message": chunk})
+            else:
+                r = await self.send_action("send_private_msg", {"user_id": target_id, "message": chunk})
+            if r.get("status") != "ok":
+                print(f"[fmbot-onebot] send error: {r}", flush=True)
+            await asyncio.sleep(0.35)
+
     async def _dispatch(self, evt: dict, text: str, is_owner: bool) -> None:
-        mtype = evt.get("message_type")
+        mtype = str(evt.get("message_type") or "private")
         uid = str(evt.get("user_id") or "")
         gid = str(evt.get("group_id") or "")
+        chat_kind = "group" if mtype == "group" else "private"
+        chat_id = gid if mtype == "group" else uid
+        target_id = int(chat_id)
         conv_key = f"qq_group_{gid}" if mtype == "group" else f"qq_priv_{uid}"
+
+        # Fast built-in commands for instant testing & humanlike toggle
+        if is_owner and text.strip() in ("/reset", "重置对话", "清空记忆"):
+            with self.react.store._lock, self.react.store._conn() as c:
+                c.execute("DELETE FROM messages WHERE conv_key=?", (conv_key,))
+            await self._send_reply_chunks(mtype, target_id, ["好嘞，当前会话上下文已清空"])
+            return
+
+        if is_owner and text.strip() in ("开启拟人模式", "打开拟人模式", "拟人模式开启"):
+            r = self.react.humanlike.set_enabled(chat_kind, chat_id, True)
+            msg = "好哒，已为你开启拟人模式，后台也同步改好啦～" if r.get("ok") else f"切换失败：{r.get('error')}"
+            await self._send_reply_chunks(mtype, target_id, [msg])
+            return
+
+        if is_owner and text.strip() in ("关闭拟人模式", "退出拟人模式", "平常模式"):
+            r = self.react.humanlike.set_enabled(chat_kind, chat_id, False)
+            msg = "已切回标准助手模式，后台同步已关闭拟人。" if r.get("ok") else f"切换失败：{r.get('error')}"
+            await self._send_reply_chunks(mtype, target_id, [msg])
+            return
+
+        def _pre_ack(ack_txt: str) -> None:
+            if self._loop and ack_txt:
+                asyncio.run_coroutine_threadsafe(self._send_reply_chunks(mtype, target_id, [ack_txt]), self._loop)
+
         res = await asyncio.to_thread(
             self.react.run,
             text,
             conv_key,
             is_owner,
             "qq",
+            10,
+            "smart",
+            "",
+            False,
+            chat_kind,
+            chat_id,
+            uid,
+            None,
+            _pre_ack,
         )
         ans = str(res.get("answer") or "").strip()
-        for chunk in _split_humanlike_chunks(ans):
-            if mtype == "group":
-                r = await self.send_action("send_group_msg", {"group_id": int(gid), "message": chunk})
-            else:
-                r = await self.send_action("send_private_msg", {"user_id": int(uid), "message": chunk})
-            if r.get("status") != "ok":
-                print(f"[fmbot-onebot] send error: {r}", flush=True)
-            await asyncio.sleep(0.35)
+        is_hl = bool(res.get("humanlike", False))
+        chunks = format_qq_reply(ans, is_hl=is_hl)
+        await self._send_reply_chunks(mtype, target_id, chunks)

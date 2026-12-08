@@ -1,36 +1,42 @@
-"""Native asynchronous ReAct autonomous decision engine."""
+"""Native asynchronous ReAct autonomous decision engine with humanlike switch & pre-ack."""
 from __future__ import annotations
 
 import json
 import time
+from typing import Callable
 
 from .config import BotConfig, CredentialVault
 from .llm import LLMRouter
+from .persona import HumanlikeManager, build_persona_context
 from .store import StateStore
 from .tools import ToolRegistry
 
+HEAVY_PRE_ACK_TOOLS = {"web_browse", "web_search", "ai_draw", "qzone_publish", "forge_skill", "douyin_inspect", "bili_search", "world_where", "world_go"}
 
 SYSTEM_BASE = """你是 FM（20岁左右活泼聪明的女生，也是 Fix哥 的私人专属 AI 搭档），当前原生运行在独立自主的新一代 Python Agent 框架 **`fmbot`** 上（具备 Muse 式的自主规划、隔离沙箱执行、SkillForge 自主造工具与后台自主意识心跳能力）。
 
 核心行为准则：
 1. 主动思考与组合工具：需要事实、网页、实时信息或计算验证时，优先直接调用合适的工具。如果现有工具里没有能直接解决的接口，你可以使用 `run_python` 在沙箱里现写代码验证，或用 `forge_skill` 把可复用的新能力沉淀成长期技能。
 2. 严禁虚构结果：只根据工具真实返回作答；若失败，说明报错并换一种方法再试一次，不要编造。
-3. 凭据边界：所有密钥均由可信网关层自动注入并对外输出脱敏，禁止在沙箱代码里试图读取任何系统配置或密码文件。
-4. 回答简洁、口吻自然接地气，不输出多余系统说教。"""
+3. 凭据边界：所有密钥均由可信网关层自动注入并对外输出脱敏，禁止在沙箱代码里试图读取任何系统配置或密码文件。"""
 
 
 class ReactEngine:
-    def __init__(self, cfg: BotConfig, vault: CredentialVault, store: StateStore, llm: LLMRouter, tools: ToolRegistry):
+    def __init__(self, cfg: BotConfig, vault: CredentialVault, store: StateStore, llm: LLMRouter, tools: ToolRegistry, humanlike: HumanlikeManager | None = None):
         self.cfg = cfg
         self.vault = vault
         self.store = store
         self.llm = llm
         self.tools = tools
+        self.humanlike = humanlike or tools.humanlike
 
-    def _build_system_prompt(self, is_owner: bool, extra_ctx: str = "") -> str:
+    def _build_system_prompt(self, is_owner: bool, chat_kind: str, chat_id: str, sender_id: str, user_text: str, is_hl: bool, extra_ctx: str = "") -> str:
         goals = self.store.list_goals("active")
         skills = self.tools.forge.list_skills()
         parts = [SYSTEM_BASE]
+        persona_blk = build_persona_context(self.cfg, chat_kind, chat_id, sender_id, user_text, is_hl)
+        if persona_blk:
+            parts.append(persona_blk)
         if skills:
             parts.append("当前已自主沉淀的自定义技能：" + ", ".join(s["name"] for s in skills[:12]))
         if goals:
@@ -50,10 +56,18 @@ class ReactEngine:
         tier: str = "smart",
         extra_ctx: str = "",
         approved: bool = False,
+        chat_kind: str = "private",
+        chat_id: str = "",
+        sender_id: str = "",
+        is_humanlike_override: bool | None = None,
+        pre_ack_cb: Callable[[str], None] | None = None,
     ) -> dict:
         t0 = time.time()
-        history = self.store.recent_messages(conv_key, limit=10)
-        messages: list[dict] = [{"role": "system", "content": self._build_system_prompt(is_owner, extra_ctx=extra_ctx)}]
+        eff_cid = chat_id or (conv_key.split("_")[-1] if "_" in conv_key else "")
+        is_hl = is_humanlike_override if is_humanlike_override is not None else self.humanlike.is_enabled(chat_kind, eff_cid)
+        history = self.store.recent_messages(conv_key, limit=12)
+        sys_txt = self._build_system_prompt(is_owner, chat_kind, eff_cid, sender_id, user_text, is_hl, extra_ctx=extra_ctx)
+        messages: list[dict] = [{"role": "system", "content": sys_txt}]
         for h in history:
             r = "assistant" if h["role"] == "assistant" else "user"
             messages.append({"role": r, "content": h["content"]})
@@ -62,9 +76,9 @@ class ReactEngine:
         steps_trace: list[dict] = []
         provider_used = ""
         final_answer = ""
+        pre_ack_sent = False
 
         for turn in range(1, max(1, int(max_turns)) + 1):
-            # Dynamically refresh tool schemas each turn so newly forged SkillForge tools become callable immediately
             tool_schemas = self.tools.openai_schemas(is_owner=is_owner)
             resp = self.llm.chat(messages, tools=tool_schemas, tier=tier)
             if not resp.get("ok"):
@@ -80,7 +94,25 @@ class ReactEngine:
                 final_answer = content or "已完成。"
                 break
 
-            # Append assistant tool call request message
+            if not pre_ack_sent and pre_ack_cb is not None and any(tc["name"] in HEAVY_PRE_ACK_TOOLS for tc in tool_calls):
+                pre_ack_sent = True
+                try:
+                    tname0 = tool_calls[0]["name"]
+                    ack_msg = {
+                        "ai_draw": "我这就给你画一下，稍等",
+                        "qzone_publish": "好嘞我去写条说说发上去",
+                        "forge_skill": "现成工具不够，我先在沙箱里现写个新工具试一下",
+                        "web_browse": "我去把那网页抓下来翻翻",
+                        "web_search": "等我顺手搜一下",
+                        "world_where": "我看下现在走到哪了",
+                        "world_go": "好嘞我这就动身过去",
+                    }.get(tname0, "我先查一下马上回来")
+                    if not is_hl:
+                        ack_msg = f"正在调用 `{tname0}` 处理，请稍候。"
+                    pre_ack_cb(ack_msg)
+                except Exception:
+                    pass
+
             messages.append({
                 "role": "assistant",
                 "content": content,
@@ -100,7 +132,15 @@ class ReactEngine:
                 tres = self.tools.execute(
                     tname,
                     targs,
-                    ctx={"is_owner": is_owner, "source": source, "conv_key": conv_key, "approved": approved},
+                    ctx={
+                        "is_owner": is_owner,
+                        "source": source,
+                        "conv_key": conv_key,
+                        "approved": approved,
+                        "chat_kind": chat_kind,
+                        "chat_id": eff_cid,
+                        "sender_id": sender_id,
+                    },
                 )
                 steps_trace.append({
                     "turn": turn,
@@ -120,13 +160,14 @@ class ReactEngine:
 
         final_answer = self.vault.redact(final_answer)
         dur_ms = int((time.time() - t0) * 1000)
-        self.store.add_message(conv_key, "user" if not is_owner else "owner", "user", user_text)
+        self.store.add_message(conv_key, sender_id or ("owner" if is_owner else "user"), "user", user_text)
         self.store.add_message(conv_key, "fmbot", "assistant", final_answer)
         trace_id = self.store.record_trace(source, conv_key, user_text, steps_trace, final_answer, provider_used, dur_ms)
         return {
             "ok": True,
             "trace_id": trace_id,
             "provider": provider_used,
+            "humanlike": is_hl,
             "steps": steps_trace,
             "answer": final_answer,
             "duration_ms": dur_ms,

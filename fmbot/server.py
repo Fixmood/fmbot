@@ -48,6 +48,7 @@ def create_http_server(
                     "custom_skills": len(tools.forge.list_skills()),
                     "active_goals": len(store.list_goals("active")),
                     "pending_approvals": len(store.list_approvals("pending")),
+                    "humanlike_scopes": tools.humanlike.all_scopes(),
                 })
                 return
             if self.path.startswith("/v1/skills"):
@@ -61,6 +62,9 @@ def create_http_server(
                 return
             if self.path.startswith("/v1/traces"):
                 self._send_json(HTTPStatus.OK, {"ok": True, "traces": store.list_traces(25)})
+                return
+            if self.path.startswith("/v1/humanlike"):
+                self._send_json(HTTPStatus.OK, {"ok": True, "scopes": tools.humanlike.all_scopes(force=True)})
                 return
             if self.path.startswith("/v1/config"):
                 self._send_json(HTTPStatus.OK, {
@@ -98,6 +102,10 @@ def create_http_server(
                     source="api",
                     max_turns=int(body.get("max_turns") or 10),
                     tier=str(body.get("tier") or "smart"),
+                    chat_kind=str(body.get("chat_kind") or "private"),
+                    chat_id=str(body.get("chat_id") or ""),
+                    sender_id=str(body.get("sender_id") or ""),
+                    is_humanlike_override=body.get("humanlike") if "humanlike" in body else None,
                 )
                 self._send_json(HTTPStatus.OK, res)
                 return
@@ -107,6 +115,15 @@ def create_http_server(
                 self._send_json(HTTPStatus.OK, res)
                 return
 
+            if self.path.startswith("/v1/humanlike"):
+                res = tools.humanlike.set_enabled(
+                    str(body.get("chat_kind") or "private"),
+                    str(body.get("chat_id") or ""),
+                    bool(body.get("enabled", True)),
+                    scope_override=str(body.get("scope") or ""),
+                )
+                self._send_json(HTTPStatus.OK, res)
+                return
             if self.path.startswith("/v1/goals"):
                 g = store.add_goal(
                     str(body.get("title") or ""),

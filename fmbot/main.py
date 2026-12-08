@@ -1,4 +1,4 @@
-"""Entrypoint starting FMBot HTTP API, Autonomy Loop, and optional OneBot WS client."""
+"""Entrypoint starting FMBot HTTP API, Autonomy Loop, and OneBot WS client + split proxy."""
 from __future__ import annotations
 
 import asyncio
@@ -9,9 +9,10 @@ from .autonomy import AutonomyEngine
 from .config import CUSTOM_SKILLS_DIR, DATA_DIR, WORKSPACE_DIR, load_runtime
 from .llm import LLMRouter
 from .onebot import OneBotClient
+from .persona import HumanlikeManager
 from .react import ReactEngine
-from .skill_forge import SkillForge
 from .server import create_http_server
+from .skill_forge import SkillForge
 from .store import StateStore
 from .tools import ToolRegistry
 
@@ -30,10 +31,12 @@ def main() -> None:
     cfg, vault = load_runtime()
     store = StateStore(DATA_DIR / "fmbot.db")
     forge = SkillForge(CUSTOM_SKILLS_DIR, WORKSPACE_DIR)
+    hl = HumanlikeManager(cfg)
     llm = LLMRouter(cfg, vault)
-    tools = ToolRegistry(cfg, vault, store, forge)
-    react = ReactEngine(cfg, vault, store, llm, tools)
+    tools = ToolRegistry(cfg, vault, store, forge, humanlike=hl)
+    react = ReactEngine(cfg, vault, store, llm, tools, humanlike=hl)
     ob = OneBotClient(cfg, vault, react)
+    tools.ws_action = ob.send_action_sync
     autonomy = AutonomyEngine(cfg, store, react, notify_cb=ob.notify_owner if cfg.onebot_enabled else None)
 
     httpd = create_http_server(cfg, vault, store, tools, react, autonomy)
