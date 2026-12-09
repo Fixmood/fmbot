@@ -46,6 +46,7 @@ _LIKE_PHRASE_RE = re.compile(
     re.IGNORECASE,
 )
 _CQ_AT_RE = re.compile(r"\[CQ:at,qq=([^,\]]*)(?:,[^\]]*)?\]")
+_QQ_ID_RE = re.compile(r"[1-9][0-9]*")
 
 
 def _is_pure_like_request(text: str) -> bool:
@@ -68,8 +69,18 @@ def _mentioned_qqs(evt: dict, raw_text: str) -> list[str]:
             if isinstance(segment, dict) and segment.get("type") == "at":
                 data = segment.get("data")
                 mentions.append(str(data.get("qq", "")) if isinstance(data, dict) else "")
-        return mentions
+        if any(qq == "all" or _QQ_ID_RE.fullmatch(qq) for qq in mentions):
+            return mentions
+        return _CQ_AT_RE.findall(raw_text) or mentions
     return _CQ_AT_RE.findall(raw_text)
+
+
+def _log_like_skip(gid: str, uid: str, target: str, reason: str) -> None:
+    print(
+        f"[fmbot-onebot] card_like group={gid or '-'} sender={uid or '-'} "
+        f"target={target or '-'} reason={reason}",
+        flush=True,
+    )
 
 
 class OneBotClient:
@@ -251,12 +262,17 @@ class OneBotClient:
             targets = [qq for qq in mentions if qq != str(self.cfg.bot_qq)]
             bare_like = cleaned == "赞"
             if bare_like or _is_pure_like_request(clean_raw):
-                if len(targets) > 1 or (targets and not re.fullmatch(r"[1-9][0-9]*", targets[0])):
+                if len(targets) > 1:
+                    _log_like_skip(gid, uid, ",".join(qq for qq in targets if _QQ_ID_RE.fullmatch(qq)), "multiple_targets")
+                    return False, "", False, []
+                if targets and not _QQ_ID_RE.fullmatch(targets[0]):
+                    _log_like_skip(gid, uid, "", "invalid_target")
                     return False, "", False, []
                 if targets or addressed or not bare_like:
                     evt["_fm_like_target"] = targets[0] if targets else uid
                     evt["_fm_addressed"] = addressed
                     return True, cleaned or clean_raw, is_owner, []
+                _log_like_skip(gid, uid, "", "missing_target")
             if addressed:
                 if not cleaned and img_urls:
                     cleaned = "请看一下图片内容"
@@ -528,10 +544,12 @@ class OneBotClient:
             explicit = bool(evt.get("_fm_addressed"))
             who_label = ("Fix哥" if is_owner else (sender_nick or uid)) if like_target == uid else f"QQ {like_target}"
             if like_target in seen:
+                _log_like_skip(gid, uid, like_target, "already_liked_today")
                 if explicit:
                     await self._send_reply_chunks(mtype, target_id, [f"今天已经帮 {who_label} 点满名片赞上限啦，明天再来找我～"])
                 return
             if like_target in self._liking:
+                _log_like_skip(gid, uid, like_target, "request_in_progress")
                 return
             self._liking.add(like_target)
             try:
@@ -545,6 +563,8 @@ class OneBotClient:
                 self._liking.discard(like_target)
             liked_n = int(res_like.get("liked") or 0)
             note = str(res_like.get("note") or "")
+            if liked_n == 0:
+                _log_like_skip(gid, uid, like_target, "qq_like_max_returned_zero")
             if liked_n > 0:
                 seen.add(like_target)
                 msg_ok = (

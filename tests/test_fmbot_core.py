@@ -1061,7 +1061,7 @@ def test_unaddressed_group_like_and_qzone_retry(tmp_path):
     assert [p for act, p in sent_actions if act == "send_like"] == like_calls
 
 
-def test_group_card_like_targets(tmp_path, monkeypatch):
+def test_group_card_like_targets(tmp_path, monkeypatch, capsys):
     import asyncio
     from fmbot import onebot
 
@@ -1080,6 +1080,8 @@ def test_group_card_like_targets(tmp_path, monkeypatch):
             return {"status": "ok", "data": [{"user_id": 30001}]}
         assert action == "send_like"
         likes.append((params["user_id"], params["times"]))
+        if params["user_id"] == 30004:
+            return {"status": "failed", "retcode": 100, "message": "点赞失败"}
         return {"status": "ok", "retcode": 0}
 
     execute = tools.execute
@@ -1112,7 +1114,8 @@ def test_group_card_like_targets(tmp_path, monkeypatch):
         await client._dispatch(event, text, is_owner, images)
 
     async def exercise():
-        await send("赞 [CQ:at,qq=30001]")
+        text_segments = [{"type": "text", "data": {"text": "赞"}}]
+        await send("赞[CQ:at,qq=30001]", text_segments)
         assert likes == [(30001, 10)]
         assert "QQ 30001" in replies[-1]
 
@@ -1126,7 +1129,7 @@ def test_group_card_like_targets(tmp_path, monkeypatch):
         assert likes[1:] == [(30002, 10)] * 5
         assert "QQ 30002" in replies[-1]
 
-        await send("[CQ:at,qq=10000] 赞", user_id=20001)
+        await send("[CQ:at,qq=10000] 赞", text_segments, user_id=20001)
         assert likes[6:] == [(20001, 10)] * 5
         assert "发起者" in replies[-1]
         await send("点赞", user_id=20002)
@@ -1140,6 +1143,13 @@ def test_group_card_like_targets(tmp_path, monkeypatch):
         assert likes == previous and "QQ 30001" in replies[-1]
         assert callers == ["20001", "20001", "20001", "20002"]
 
+        reply_count = len(replies)
+        client._liking.add("30003")
+        await send("赞[CQ:at,qq=30003]", text_segments)
+        assert likes == previous and len(replies) == reply_count
+        await send("赞[CQ:at,qq=30004]", text_segments)
+        assert likes == previous + [(30004, 10)] and len(replies) == reply_count
+
     for text in (
         "赞", "这首歌真赞 [CQ:at,qq=30001]", "赞 [CQ:at,qq=all]",
         "赞 [CQ:at,qq=0]", "点赞 [CQ:at,qq=30001] [CQ:at,qq=30002]",
@@ -1150,4 +1160,21 @@ def test_group_card_like_targets(tmp_path, monkeypatch):
     event, accepted, *_ = route("赞 [CQ:at,qq=30001]", group_id=90002)
     assert not accepted and "_fm_like_target" not in event
 
+    for qq in ("", "30002"):
+        segments = [{"type": "at", "data": {"qq": qq}}]
+        event, accepted, *_ = route("赞[CQ:at,qq=30001]", segments)
+        assert accepted and event["_fm_like_target"] == (qq or "30001")
+    event, accepted, *_ = route("赞[CQ:at,qq=30001]", [{"type": "at", "data": {"qq": "all"}}])
+    assert not accepted and "_fm_like_target" not in event
+
     asyncio.run(exercise())
+    logged = capsys.readouterr().out.splitlines()
+    for sender, target, reason in (
+        ("20001", "-", "missing_target"),
+        ("20001", "-", "invalid_target"),
+        ("20001", "30001,30002", "multiple_targets"),
+        ("20003", "30001", "already_liked_today"),
+        ("20001", "30003", "request_in_progress"),
+        ("20001", "30004", "qq_like_max_returned_zero"),
+    ):
+        assert f"[fmbot-onebot] card_like group=90001 sender={sender} target={target} reason={reason}" in logged
