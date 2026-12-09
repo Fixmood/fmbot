@@ -685,11 +685,7 @@ class ToolRegistry:
                     return last
                 msg = f"{last.get('message') or ''} {last.get('wording') or ''} {last.get('error') or ''}"
                 if attempt == 0 and ("-3000" in msg or "请先登录" in msg or last.get("status") == "failed"):
-                    try:
-                        self._call_onebot("get_cookies", {"domain": "qzone.qq.com"})
-                    except Exception:
-                        pass
-                    _time.sleep(2.0)
+                    _time.sleep(3.5)
                     continue
                 break
             return last
