@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import json
+import os
+import pwd
 import sys
 from pathlib import Path
+
+import pytest
 
 from fmbot.autonomy import AutonomyEngine
 from fmbot.config import BotConfig, CredentialVault
@@ -912,6 +916,40 @@ def test_code_agent_workspaces_and_approval_flow(tmp_path):
     # 5. 非主人无法调用云端工程工具
     deny = tools.execute("code_exec", {"prompt": "hi"}, ctx={"is_owner": False})
     assert deny["ok"] is False and "owner" in deny["error"]
+
+
+@pytest.mark.parametrize("configured_home", [None, "", "/custom/agy-home"])
+def test_code_exec_passes_home_to_agy(tmp_path, monkeypatch, configured_home):
+    from fmbot import code_agent
+
+    cfg = BotConfig()
+    store = StateStore(tmp_path / "fmbot.db")
+    tools = ToolRegistry(cfg, CredentialVault(), store, SkillForge(tmp_path / "skills", tmp_path / "workspace"))
+    tools.coder = code_agent.CodeProjectManager(cfg, store, projects_root=tmp_path / "projects")
+    assert tools.coder.manage("create", name="test-project")["ok"]
+
+    fake_agy = tmp_path / "agy"
+    fake_agy.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os\n"
+        "home = os.environ.get('HOME')\n"
+        "if not home:\n"
+        "    raise SystemExit('Failed to start: $HOME is not defined')\n"
+        "print(json.dumps({'status': 'SUCCESS', 'response': home}))\n",
+        encoding="utf-8",
+    )
+    fake_agy.chmod(0o755)
+    monkeypatch.setattr(code_agent, "AGY_BIN", str(fake_agy))
+    if configured_home is None:
+        monkeypatch.delenv("HOME", raising=False)
+    else:
+        monkeypatch.setenv("HOME", configured_home)
+
+    result = tools.execute("code_exec", {"prompt": "check HOME", "engine": "agy"}, ctx={"is_owner": True})
+
+    assert result["ok"], result
+    assert result["reply"] == (configured_home or pwd.getpwuid(os.geteuid()).pw_dir)
+    assert os.environ.get("HOME") == configured_home
 
 
 def test_unaddressed_group_like_and_qzone_retry(tmp_path):

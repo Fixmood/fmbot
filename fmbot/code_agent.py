@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import pwd
 import re
 import subprocess
 import threading
@@ -451,6 +452,8 @@ class CodeProjectManager:
 
         # eng == "agy"
         env = os.environ.copy()
+        if not env.get("HOME"):
+            env["HOME"] = pwd.getpwuid(os.geteuid()).pw_dir
         env["HTTPS_PROXY"] = AGY_PROXY
         env["HTTP_PROXY"] = AGY_PROXY
         env["NO_PROXY"] = "localhost,127.0.0.1,172.20.0.1"
