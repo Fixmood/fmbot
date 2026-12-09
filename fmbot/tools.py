@@ -5,6 +5,7 @@ import json
 import re
 from pathlib import Path
 from typing import Any, Callable
+from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
@@ -51,6 +52,12 @@ class ToolRegistry:
         self._specs: dict[str, dict] = {}
         self._handlers: dict[str, Callable[[dict, dict], Any]] = {}
         self._register_builtins()
+
+    def acknowledge_library_message(self, session_id: str, message_id: str) -> dict:
+        return _http_json(
+            self.cfg.domain_url.rstrip("/") + "/library/session/sent",
+            {"session_id": session_id, "message_id": message_id},
+        )
 
     def register(
         self,
@@ -745,6 +752,10 @@ class ToolRegistry:
             uid = str(ctx.get("sender_id") or "")
             plat = "matrix" if str(ctx.get("source") or "").lower() in ("matrix", "mx") else "qq"
 
+            if act == "ai_contest_text":
+                contest = _http_json(base + "/ai-contest/text", timeout_s=12.0)
+                return {"ok": True, "text": contest}
+
             get_map = {
                 "leaderboard": "/ai-contest/leaderboard",
                 "contest_text": "/contest/text",
@@ -770,14 +781,37 @@ class ToolRegistry:
                 "ai_contest_publish": "/ai-contest/text",
             }
             if act in post_map:
-                body = {"platform": plat, "chat_id": cid, "group_id": cid, "sender_id": uid, "query": q}
-                if a.get("length"):
-                    body["length"] = int(a["length"])
-                if a.get("difficulty"):
-                    body["difficulty"] = str(a["difficulty"])
-                if a.get("text"):
-                    body["text"] = str(a["text"])
-                return _http_json(base + post_map[act], body, timeout_s=15.0)
+                if act == "ai_contest_publish":
+                    body = {"body": str(a.get("text") or "")}
+                    for field in ("title", "difficulty"):
+                        if a.get(field):
+                            body[field] = str(a[field])
+                else:
+                    if not cid or not uid:
+                        return {"ok": False, "error": "chat_id and sender_id are required for library sessions"}
+                    body = {
+                        "platform": plat, "chat_id": cid, "requester_id": uid,
+                        "requester_name": str(ctx.get("sender_name") or uid), "query": q,
+                    }
+                    if a.get("length"):
+                        body["length"] = int(a["length"])
+                    if a.get("difficulty"):
+                        body["difficulty"] = str(a["difficulty"])
+                try:
+                    if ctx.get("typing_quick") and act.startswith("library_"):
+                        capability = urlencode({"group_id": cid, "capability": "library"})
+                        enabled = _http_json(base + "/group-capability?" + capability, timeout_s=5.0)
+                        if not enabled.get("enabled", True):
+                            return {"status": "disabled", "message": "本群未开启文库发文。"}
+                    return _http_json(base + post_map[act], body, timeout_s=15.0)
+                except HTTPError as exc:
+                    try:
+                        error = json.loads(exc.read(8192))
+                    except ValueError:
+                        error = None
+                    if isinstance(error, dict):
+                        return {"ok": False, "error": error.get("message") or error.get("error") or str(exc), "http_status": exc.code}
+                    return {"ok": False, "error": str(exc), "http_status": exc.code}
 
             if act in ("contest_chart_image", "rank_table_image"):
                 ep = "/contest/chart.png" if act == "contest_chart_image" else "/contest/rank-table.png"
@@ -802,12 +836,13 @@ class ToolRegistry:
                             "library_search", "library_pick", "library_stats",
                             "library_start", "library_continue", "library_continue_same",
                             "library_continue_previous", "library_stop", "library_recall_recent",
-                            "contest_search", "contest_pick", "contest_today", "ai_contest_publish",
+                            "contest_search", "contest_pick", "contest_today", "ai_contest_text", "ai_contest_publish",
                             "contest_chart_image", "rank_table_image",
                         ],
                     },
                     "query": {"type": "string"},
                     "text": {"type": "string"},
+                    "title": {"type": "string"},
                     "length": {"type": "integer"},
                     "difficulty": {"type": "string"},
                     "days": {"type": "integer"},

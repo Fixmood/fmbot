@@ -8,6 +8,8 @@ import re
 import time
 import uuid
 from collections import deque
+from contextlib import nullcontext
+from typing import TYPE_CHECKING
 from urllib.request import Request, urlopen
 
 import websockets
@@ -16,7 +18,8 @@ from .config import BotConfig, CredentialVault
 import threading
 from .media_bridge import report_domain_event
 from .persona import format_qq_reply
-from .react import ReactEngine
+if TYPE_CHECKING:
+    from .react import ReactEngine
 
 
 def _format_onebot_msg(text: str) -> str:
@@ -47,6 +50,26 @@ _LIKE_PHRASE_RE = re.compile(
 )
 _CQ_AT_RE = re.compile(r"\[CQ:at,qq=([^,\]]*)(?:,[^\]]*)?\]")
 _QQ_ID_RE = re.compile(r"[1-9][0-9]*")
+_LIBRARY_START_RE = re.compile(r"(文来|发文|爆表|爆虐|淼|水|易|普|难|虐)([0-9]*)")
+
+
+def _typing_quick_command(text: str) -> dict | None:
+    if text == "555":
+        return {"action": "ai_contest_text"}
+    if text in ("续", "续发", "续段"):
+        return {"action": "library_continue_same"}
+    if text == "停止发文":
+        return {"action": "library_stop"}
+    match = _LIBRARY_START_RE.fullmatch(text)
+    if not match:
+        return None
+    prefix, digits = match.groups()
+    significant_digits = digits.lstrip("0")
+    length = int(significant_digits or "0") if len(significant_digits) <= 4 else 1401
+    if length > 1400:
+        return {"error": "单次发文最多 1400 字。"}
+    difficulty = {"文来": "", "发文": "", "爆表": "虐", "爆虐": "虐"}.get(prefix, prefix)
+    return {"action": "library_start", "difficulty": difficulty, "length": max(1, length) if digits else 0}
 
 
 def _is_pure_like_request(text: str) -> bool:
@@ -98,6 +121,8 @@ class OneBotClient:
         self._gate_cooldown: dict[str, float] = {}
         self._daily_liked: dict[str, set[str]] = {}
         self._liking: set[str] = set()
+        self._event_handlers = self
+        self._event_scope = nullcontext
 
     async def send_action(self, action: str, params: dict, timeout_s: float = 15.0) -> dict:
         if self._ws is None:
@@ -273,6 +298,11 @@ class OneBotClient:
                     evt["_fm_addressed"] = addressed
                     return True, cleaned or clean_raw, is_owner, []
                 _log_like_skip(gid, uid, "", "missing_target")
+            if addressed or not mentions:
+                typing_command = _typing_quick_command(cleaned)
+                if typing_command is not None:
+                    evt["_fm_typing_command"] = typing_command
+                    return True, cleaned, is_owner, []
             if addressed:
                 if not cleaned and img_urls:
                     cleaned = "请看一下图片内容"
@@ -324,7 +354,7 @@ class OneBotClient:
                             if isinstance(msg, str):
                                 try:
                                     evt = json.loads(msg)
-                                    if isinstance(evt, dict) and self.is_claimed_event(evt):
+                                    if isinstance(evt, dict) and self._event_handlers.is_claimed_event(evt):
                                         continue
                                 except Exception:
                                     pass
@@ -373,13 +403,15 @@ class OneBotClient:
                             if not fut.done():
                                 fut.set_result(evt)
                             continue
-                        if isinstance(evt, dict) and evt.get("post_type") == "notice" and evt.get("sub_type") == "poke":
-                            asyncio.create_task(self._handle_poke(evt))
-                            continue
-                        ok, text, is_owner, img_urls = await asyncio.to_thread(self._should_handle, evt)
-                        if not ok or not text:
-                            continue
-                        asyncio.create_task(self._dispatch(evt, text, is_owner, img_urls))
+                        with self._event_scope():
+                            handlers = self._event_handlers
+                            if isinstance(evt, dict) and evt.get("post_type") == "notice" and evt.get("sub_type") == "poke":
+                                asyncio.create_task(handlers._handle_poke(evt))
+                                continue
+                            ok, text, is_owner, img_urls = await asyncio.to_thread(handlers._should_handle, evt)
+                            if not ok or not text:
+                                continue
+                            asyncio.create_task(handlers._dispatch(evt, text, is_owner, img_urls))
             except Exception as exc:
                 self._ws = None
                 print(f"[fmbot-onebot] reconnect in 5s ({exc})", flush=True)
@@ -522,6 +554,56 @@ class OneBotClient:
             ctx_line = ""
         return ctx_line, q_imgs
 
+    async def _dispatch_typing_quick(self, command: dict, gid: int, ctx: dict) -> None:
+        session_id = ""
+        if "error" in command:
+            message = command["error"]
+        else:
+            result = await asyncio.to_thread(self.react.tools.execute, "typing_domain", command, ctx)
+            if result.get("ok") is False:
+                message = f"发文失败：{result.get('error') or '文库服务异常'}"
+            elif command["action"] == "ai_contest_text":
+                contest = result.get("text")
+                if isinstance(contest, dict) and contest.get("body"):
+                    body = contest["body"]
+                    message = (
+                        f"[FM/AI赛文·{contest.get('difficulty') or '普'}] 《{contest.get('title') or 'AI赛文'}》 "
+                        f"[字数{len(body)}]\n{body}\n-----第555段 {contest.get('competition_date') or ''}-FM赛文"
+                    )
+                else:
+                    message = "今天的 AI 赛文还没生成，直接告诉 FM 想要什么风格，我现在写。"
+            else:
+                message = str(result.get("message") or "发文失败。")
+                if result.get("status") == "segment":
+                    session_id = str(result.get("session_id") or "")
+
+        sent = await self.send_action("send_group_msg", {"group_id": gid, "message": message})
+        if sent.get("status") != "ok":
+            print(f"[fmbot-onebot] typing quick send failed group={gid}", flush=True)
+            return
+        data = sent.get("data")
+        message_id = str(data.get("message_id") or "") if isinstance(data, dict) else ""
+        if message_id:
+            self._sent_msg_ids.append(message_id)
+            if session_id:
+                try:
+                    await asyncio.to_thread(self.react.tools.acknowledge_library_message, session_id, message_id)
+                except (OSError, ValueError) as exc:
+                    print(f"[fmbot-onebot] library delivery acknowledgement failed group={gid}: {exc}", flush=True)
+
+    async def _like_target_label(self, gid: str, uid: str, known_name: str) -> str:
+        name = known_name
+        if not name and gid:
+            result = await self.send_action(
+                "get_group_member_info", {"group_id": int(gid), "user_id": int(uid)}, timeout_s=3.0,
+            )
+            member = result.get("data") if result.get("status") == "ok" else None
+            if isinstance(member, dict):
+                name = str(member.get("card") or "").strip() or str(member.get("nickname") or "").strip()
+        if not name:
+            return f"QQ {uid}"
+        return name.replace("&", "&amp;").replace("[", "&#91;").replace("]", "&#93;")
+
     async def _dispatch(self, evt: dict, text: str, is_owner: bool, img_urls: list[str] | None = None) -> None:
         mtype = str(evt.get("message_type") or "private")
         uid = str(evt.get("user_id") or "")
@@ -531,7 +613,7 @@ class OneBotClient:
         target_id = int(chat_id)
         conv_key = f"qq_group_{gid}" if mtype == "group" else f"qq_priv_{uid}"
         sender_obj = evt.get("sender") if isinstance(evt.get("sender"), dict) else {}
-        sender_nick = str(sender_obj.get("card") or sender_obj.get("nickname") or "").strip()
+        sender_nick = str(sender_obj.get("card") or "").strip() or str(sender_obj.get("nickname") or "").strip()
 
         like_target = evt.get("_fm_like_target")
         if like_target and uid:
@@ -542,10 +624,12 @@ class OneBotClient:
             for old_k in [k for k in list(self._daily_liked) if k != today_k]:
                 self._daily_liked.pop(old_k, None)
             explicit = bool(evt.get("_fm_addressed"))
-            who_label = ("Fix哥" if is_owner else (sender_nick or uid)) if like_target == uid else f"QQ {like_target}"
+            owner_self_like = is_owner and like_target == uid
+            known_name = ("Fix哥" if owner_self_like else sender_nick) if like_target == uid else ""
             if like_target in seen:
                 _log_like_skip(gid, uid, like_target, "already_liked_today")
                 if explicit:
+                    who_label = await self._like_target_label(gid, like_target, known_name)
                     await self._send_reply_chunks(mtype, target_id, [f"今天已经帮 {who_label} 点满名片赞上限啦，明天再来找我～"])
                 return
             if like_target in self._liking:
@@ -565,20 +649,32 @@ class OneBotClient:
             note = str(res_like.get("note") or "")
             if liked_n == 0:
                 _log_like_skip(gid, uid, like_target, "qq_like_max_returned_zero")
-            if liked_n > 0:
+                if not explicit or not note:
+                    return
+            at_limit = "上限" in note or "过" in note
+            if liked_n > 0 or at_limit:
                 seen.add(like_target)
+            who_label = await self._like_target_label(gid, like_target, known_name)
+            if liked_n > 0:
                 msg_ok = (
-                    f"已经帮 Fix哥 把今天的 {liked_n} 个名片赞全点满啦～"
-                    if is_owner and like_target == uid
+                    f"已经帮 {who_label} 把今天的 {liked_n} 个名片赞全点满啦～"
+                    if owner_self_like
                     else f"好哒，已帮 {who_label} 把今天的 {liked_n} 个名片赞点满啦～"
                 )
                 await self._send_reply_chunks(mtype, target_id, [msg_ok])
-            elif explicit:
-                if "上限" in note or "过" in note:
-                    seen.add(like_target)
-                    await self._send_reply_chunks(mtype, target_id, [f"今天已经帮 {who_label} 点满名片赞上限啦，明天再来找我～"])
-                elif note:
-                    await self._send_reply_chunks(mtype, target_id, [f"给 {who_label} 点名片赞失败了：{note}"])
+            elif at_limit:
+                await self._send_reply_chunks(mtype, target_id, [f"今天已经帮 {who_label} 点满名片赞上限啦，明天再来找我～"])
+            else:
+                await self._send_reply_chunks(mtype, target_id, [f"给 {who_label} 点名片赞失败了：{note}"])
+            return
+
+        typing_command = evt.get("_fm_typing_command")
+        if typing_command is not None:
+            await self._dispatch_typing_quick(typing_command, target_id, {
+                "is_owner": is_owner, "conv_key": conv_key, "chat_kind": chat_kind,
+                "chat_id": chat_id, "sender_id": uid, "sender_name": sender_nick, "source": "qq",
+                "typing_quick": True,
+            })
             return
 
         quick = self.react.try_quick_command(text, conv_key, is_owner, chat_kind, chat_id)

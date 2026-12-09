@@ -3,14 +3,15 @@ from __future__ import annotations
 
 import json
 import time
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 
 import re
 from .config import BotConfig, CredentialVault, save_runtime_overrides
 from .llm import LLMRouter
 from .persona import HumanlikeManager, build_persona_context
 from .store import StateStore
-from .tools import ToolRegistry
+if TYPE_CHECKING:
+    from .tools import ToolRegistry
 
 HEAVY_PRE_ACK_TOOLS = {"web_browse", "web_search", "ai_draw", "qzone_publish", "forge_skill", "douyin_inspect", "bili_search", "world_where", "world_go", "code_exec"}
 
@@ -285,6 +286,7 @@ class ReactEngine:
                         "chat_kind": chat_kind,
                         "chat_id": eff_cid,
                         "sender_id": sender_id,
+                        "sender_name": sender_name,
                     },
                 )
                 steps_trace.append({

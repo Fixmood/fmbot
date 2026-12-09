@@ -1074,6 +1074,7 @@ def test_group_card_like_targets(tmp_path, monkeypatch, capsys):
     likes = []
     callers = []
     replies = []
+    name_queries = []
 
     def fake_onebot(action, params):
         if action == "get_friend_list":
@@ -1095,9 +1096,24 @@ def test_group_card_like_targets(tmp_path, monkeypatch, capsys):
         assert (kind, chat_id) == ("group", 90001)
         replies.extend(chunks)
 
+    async def fake_group_member_info(action, params, timeout_s):
+        assert action == "get_group_member_info"
+        assert params["group_id"] == 90001
+        uid = params["user_id"]
+        name_queries.append(uid)
+        if uid == 30001:
+            return {"status": "ok", "data": {"card": " 群名片 ", "nickname": "备用昵称"}}
+        if uid == 30002:
+            return {"status": "ok", "data": {"card": " ", "nickname": " 群友昵称 "}}
+        if uid == 30005:
+            return {"status": "ok", "data": {"card": "", "nickname": " "}}
+        assert uid == 30004
+        return {"status": "failed"}
+
     tools.ws_action = fake_onebot
     monkeypatch.setattr(tools, "execute", capture_execute)
     monkeypatch.setattr(client, "_send_reply_chunks", capture_reply)
+    monkeypatch.setattr(client, "send_action", fake_group_member_info)
 
     def route(raw_message, message=None, *, group_id=90001, user_id=20001):
         event = {
@@ -1117,7 +1133,7 @@ def test_group_card_like_targets(tmp_path, monkeypatch, capsys):
         text_segments = [{"type": "text", "data": {"text": "赞"}}]
         await send("赞[CQ:at,qq=30001]", text_segments)
         assert likes == [(30001, 10)]
-        assert "QQ 30001" in replies[-1]
+        assert replies[-1] == "好哒，已帮 群名片 把今天的 10 个名片赞点满啦～"
 
         segments = [
             {"type": "at", "data": {"qq": 10000}},
@@ -1127,7 +1143,7 @@ def test_group_card_like_targets(tmp_path, monkeypatch, capsys):
         # The gateway's raw text may omit the structured @ segments.
         await send("点赞", segments)
         assert likes[1:] == [(30002, 10)] * 5
-        assert "QQ 30002" in replies[-1]
+        assert replies[-1] == "好哒，已帮 群友昵称 把今天的 50 个名片赞点满啦～"
 
         await send("[CQ:at,qq=10000] 赞", text_segments, user_id=20001)
         assert likes[6:] == [(20001, 10)] * 5
@@ -1140,7 +1156,7 @@ def test_group_card_like_targets(tmp_path, monkeypatch, capsys):
         await send("赞 [CQ:at,qq=30001]", user_id=20003)
         assert likes == previous and len(replies) == reply_count
         await send("[CQ:at,qq=10000] 赞 [CQ:at,qq=30001]", user_id=20003)
-        assert likes == previous and "QQ 30001" in replies[-1]
+        assert likes == previous and "群名片" in replies[-1]
         assert callers == ["20001", "20001", "20001", "20002"]
 
         reply_count = len(replies)
@@ -1149,6 +1165,11 @@ def test_group_card_like_targets(tmp_path, monkeypatch, capsys):
         assert likes == previous and len(replies) == reply_count
         await send("赞[CQ:at,qq=30004]", text_segments)
         assert likes == previous + [(30004, 10)] and len(replies) == reply_count
+        await send("[CQ:at,qq=10000] 赞[CQ:at,qq=30004]")
+        assert replies[-1] == "给 QQ 30004 点名片赞失败了：点赞失败"
+        await send("赞[CQ:at,qq=30005]")
+        assert replies[-1] == "好哒，已帮 QQ 30005 把今天的 50 个名片赞点满啦～"
+        assert name_queries == [30001, 30002, 30001, 30004, 30005]
 
     for text in (
         "赞", "这首歌真赞 [CQ:at,qq=30001]", "赞 [CQ:at,qq=all]",
@@ -1178,3 +1199,99 @@ def test_group_card_like_targets(tmp_path, monkeypatch, capsys):
         ("20001", "30004", "qq_like_max_returned_zero"),
     ):
         assert f"[fmbot-onebot] card_like group=90001 sender={sender} target={target} reason={reason}" in logged
+
+
+def test_typing_domain_session_contract(tmp_path, monkeypatch):
+    from io import BytesIO
+    from urllib.error import HTTPError
+    from fmbot import tools as tools_module
+
+    cfg = BotConfig(domain_url="http://domain.test")
+    registry = ToolRegistry(cfg, CredentialVault(), StateStore(tmp_path / "state.db"), SkillForge(tmp_path / "skills", tmp_path / "ws"))
+    context = {"source": "matrix", "chat_id": "!room:test", "sender_id": "@user:test", "sender_name": "读者"}
+    seen = []
+
+    def backend(url, body=None, **_):
+        seen.append((url, body))
+        if url.endswith("/continue"):
+            raise HTTPError(url, 400, "Bad Request", None, BytesIO(b'{"message":"invalid length"}'))
+        return {"status": "segment"}
+
+    monkeypatch.setattr(tools_module, "_http_json", backend)
+    start = {"action": "library_start", "length": 200, "difficulty": "普", "query": "风景"}
+    assert registry.execute("typing_domain", start, context)["status"] == "segment"
+    result = registry.execute("typing_domain", {"action": "library_continue"}, context)
+    assert result == {"ok": False, "http_status": 400, "error": "invalid length"}
+    identity = {"platform": "matrix", "chat_id": "!room:test", "requester_id": "@user:test", "requester_name": "读者"}
+    assert seen == [
+        ("http://domain.test/library/session/start", {**identity, "query": "风景", "length": 200, "difficulty": "普"}),
+        ("http://domain.test/library/session/continue", {**identity, "query": ""}),
+    ]
+    assert not registry.execute("typing_domain", start, {})["ok"]
+    assert len(seen) == 2
+    registry.execute("typing_domain", {"action": "ai_contest_publish", "text": "赛文正文", "title": "新赛文"}, context)
+    assert seen[-1] == ("http://domain.test/ai-contest/text", {"body": "赛文正文", "title": "新赛文"})
+
+
+def test_group_typing_quick_commands(tmp_path, monkeypatch):
+    import asyncio
+    from fmbot import onebot, tools as tools_module
+
+    cfg = BotConfig(active_groups=["90001"], bot_qq="10000", group_gate_enabled=False)
+    vault = CredentialVault()
+    store = StateStore(tmp_path / "state.db")
+    registry = ToolRegistry(cfg, vault, store, SkillForge(tmp_path / "skills", tmp_path / "ws"))
+    client = onebot.OneBotClient(cfg, vault, ReactEngine(cfg, vault, store, None, registry))
+    monkeypatch.setattr(onebot, "report_domain_event", lambda *args: None)
+    requests = []
+    replies = []
+
+    def backend(url, body=None, **_):
+        path = url.removeprefix(cfg.domain_url)
+        requests.append((path, body))
+        if path == "/ai-contest/text":
+            return {"body": "赛文正文", "title": "题目", "competition_date": "2026-12-10", "difficulty": "普"}
+        if path.startswith("/group-capability?"):
+            return {"enabled": len(replies) < 4}
+        if path == "/library/session/sent":
+            return {"status": "ok"}
+        return {"status": "segment", "session_id": "test-session", "message": "库文正文"}
+
+    async def send_action(action, params):
+        assert action == "send_group_msg" and params["group_id"] == 90001
+        replies.append(params["message"])
+        return {"status": "ok", "data": {"message_id": len(replies)}}
+
+    monkeypatch.setattr(tools_module, "_http_json", backend)
+    monkeypatch.setattr(client, "send_action", send_action)
+
+    def event(text, group_id=90001):
+        return {"post_type": "message", "message_type": "group", "user_id": 20001,
+                "group_id": group_id, "raw_message": text, "sender": {"card": "群名片"}}
+
+    async def exercise():
+        for text in ("555", "文来200", "[CQ:at,qq=10000] 续段", "难1401", "发文"):
+            evt = event(text)
+            accepted, cleaned, owner, images = client._should_handle(evt)
+            assert accepted
+            await client._dispatch(evt, cleaned, owner, images)
+
+    assert not client._should_handle(event("555", group_id=90002))[0]
+    assert not client._should_handle(event("今天打了 555"))[0]
+    asyncio.run(exercise())
+    assert replies == [
+        "[FM/AI赛文·普] 《题目》 [字数4]\n赛文正文\n-----第555段 2026-12-10-FM赛文",
+        "库文正文", "库文正文", "单次发文最多 1400 字。", "本群未开启文库发文。",
+    ]
+    identity = {"platform": "qq", "chat_id": "90001", "requester_id": "20001", "requester_name": "群名片", "query": ""}
+    capability = "/group-capability?group_id=90001&capability=library"
+    assert requests == [
+        ("/ai-contest/text", None),
+        (capability, None),
+        ("/library/session/start", {**identity, "length": 200}),
+        ("/library/session/sent", {"session_id": "test-session", "message_id": "2"}),
+        (capability, None),
+        ("/library/session/continue-same", identity),
+        ("/library/session/sent", {"session_id": "test-session", "message_id": "3"}),
+        (capability, None),
+    ]
