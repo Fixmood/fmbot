@@ -45,6 +45,7 @@ _LIKE_PHRASE_RE = re.compile(
     r"^(?:请|麻烦|帮忙|帮我|给我|给我也|能|可以)?(?:点个?|回个?|互|刷)?(?:名片)?赞(?:我|一下|一个|一哈|好吗)?(?:啊|呀|吧|呢|啦|嘛|哦|谢谢|感谢|plz|[!！~～?？。])*$",
     re.IGNORECASE,
 )
+_CQ_AT_RE = re.compile(r"\[CQ:at,qq=([^,\]]*)(?:,[^\]]*)?\]")
 
 
 def _is_pure_like_request(text: str) -> bool:
@@ -57,6 +58,18 @@ def _is_pure_like_request(text: str) -> bool:
     if s in ("赞我", "赞赞我", "求赞", "互赞", "回赞", "名片赞", "点赞", "点个赞", "给我点赞", "帮我点赞", "帮我赞", "赞一下"):
         return True
     return len(s) >= 2 and s != "赞啊" and s != "赞哦" and bool(_LIKE_PHRASE_RE.fullmatch(s))
+
+
+def _mentioned_qqs(evt: dict, raw_text: str) -> list[str]:
+    segments = evt.get("message")
+    if isinstance(segments, list):
+        mentions = []
+        for segment in segments:
+            if isinstance(segment, dict) and segment.get("type") == "at":
+                data = segment.get("data")
+                mentions.append(str(data.get("qq", "")) if isinstance(data, dict) else "")
+        return mentions
+    return _CQ_AT_RE.findall(raw_text)
 
 
 class OneBotClient:
@@ -73,6 +86,7 @@ class OneBotClient:
         self._poke_cooldown: dict[str, float] = {}
         self._gate_cooldown: dict[str, float] = {}
         self._daily_liked: dict[str, set[str]] = {}
+        self._liking: set[str] = set()
 
     async def send_action(self, action: str, params: dict, timeout_s: float = 15.0) -> dict:
         if self._ws is None:
@@ -225,32 +239,34 @@ class OneBotClient:
                 self.react.store.add_room_log(f"qq_group_{gid}", uid, sname, log_txt.strip())
                 threading.Thread(target=report_domain_event, args=(self.cfg, "qq", gid, uid, sname, log_txt.strip(), str(evt.get("message_id") or "")), daemon=True).start()
 
+            mentions = _mentioned_qqs(evt, clean_raw)
             addressed = (
-                f"[CQ:at,qq={self.cfg.bot_qq}]" in clean_raw
+                str(self.cfg.bot_qq) in mentions
                 or bool(re.match(r"^(?:@?(?:fm(?:bot)?))(?:$|[\s,:，：?!？！~～]|[^\x00-\x7f])", clean_raw, flags=re.IGNORECASE))
                 or (bool(reply_id) and reply_id in self._sent_msg_ids)
             )
-            cleaned = re.sub(r"\[CQ:at,qq=\d+\]", "", clean_raw).strip()
+            cleaned = _CQ_AT_RE.sub("", clean_raw).strip()
             if re.match(r"^(?:@?(?:fm(?:bot)?))(?:$|[\s,:，：?!？！~～]|[^\x00-\x7f])", cleaned, flags=re.IGNORECASE):
                 cleaned = re.sub(r"^(?:@?(?:fm(?:bot)?))[,，:：\s]*", "", cleaned, count=1, flags=re.IGNORECASE).strip()
+            targets = [qq for qq in mentions if qq != str(self.cfg.bot_qq)]
+            bare_like = cleaned == "赞"
+            if bare_like or _is_pure_like_request(clean_raw):
+                if len(targets) > 1 or (targets and not re.fullmatch(r"[1-9][0-9]*", targets[0])):
+                    return False, "", False, []
+                if targets or addressed or not bare_like:
+                    evt["_fm_like_target"] = targets[0] if targets else uid
+                    evt["_fm_addressed"] = addressed
+                    return True, cleaned or clean_raw, is_owner, []
             if addressed:
-                if _is_pure_like_request(clean_raw):
-                    evt["_fm_fast_like"] = True
-                    evt["_fm_addressed"] = True
-                    return True, (cleaned or clean_raw), is_owner, []
                 if not cleaned and img_urls:
                     cleaned = "请看一下图片内容"
                 return bool(cleaned), cleaned, is_owner, img_urls
-            if _is_pure_like_request(clean_raw):
-                evt["_fm_fast_like"] = True
-                evt["_fm_addressed"] = addressed
-                return True, (cleaned or clean_raw), is_owner, []
             if cleaned and self._group_gate_pass(cleaned, gid=gid):
                 return True, cleaned, is_owner, img_urls
             return False, "", False, []
 
         if _is_pure_like_request(clean_raw):
-            evt["_fm_fast_like"] = True
+            evt["_fm_like_target"] = uid
             evt["_fm_addressed"] = True
         text_out = clean_raw.strip() or ("请看一下图片内容" if img_urls else "")
         return bool(text_out), text_out, is_owner, img_urls
@@ -501,7 +517,8 @@ class OneBotClient:
         sender_obj = evt.get("sender") if isinstance(evt.get("sender"), dict) else {}
         sender_nick = str(sender_obj.get("card") or sender_obj.get("nickname") or "").strip()
 
-        if evt.get("_fm_fast_like") and uid:
+        like_target = evt.get("_fm_like_target")
+        if like_target and uid:
             import time as _t
             tm = _t.gmtime(_t.time() + 8 * 3600)
             today_k = f"{tm.tm_year:04d}-{tm.tm_mon:02d}-{tm.tm_mday:02d}"
@@ -509,31 +526,39 @@ class OneBotClient:
             for old_k in [k for k in list(self._daily_liked) if k != today_k]:
                 self._daily_liked.pop(old_k, None)
             explicit = bool(evt.get("_fm_addressed"))
-            if uid in seen and not explicit:
+            who_label = ("Fix哥" if is_owner else (sender_nick or uid)) if like_target == uid else f"QQ {like_target}"
+            if like_target in seen:
+                if explicit:
+                    await self._send_reply_chunks(mtype, target_id, [f"今天已经帮 {who_label} 点满名片赞上限啦，明天再来找我～"])
                 return
-            res_like = await asyncio.to_thread(
-                self.react.tools.execute,
-                "qq_like_max",
-                {"user_id": uid},
-                {"is_owner": is_owner, "conv_key": conv_key, "chat_kind": chat_kind, "chat_id": chat_id, "sender_id": uid, "source": "qq"},
-            )
+            if like_target in self._liking:
+                return
+            self._liking.add(like_target)
+            try:
+                res_like = await asyncio.to_thread(
+                    self.react.tools.execute,
+                    "qq_like_max",
+                    {"user_id": like_target},
+                    {"is_owner": is_owner, "conv_key": conv_key, "chat_kind": chat_kind, "chat_id": chat_id, "sender_id": uid, "source": "qq"},
+                )
+            finally:
+                self._liking.discard(like_target)
             liked_n = int(res_like.get("liked") or 0)
             note = str(res_like.get("note") or "")
-            who_label = "Fix哥" if is_owner else (sender_nick or uid)
             if liked_n > 0:
-                seen.add(uid)
+                seen.add(like_target)
                 msg_ok = (
                     f"已经帮 Fix哥 把今天的 {liked_n} 个名片赞全点满啦～"
-                    if is_owner
+                    if is_owner and like_target == uid
                     else f"好哒，已帮 {who_label} 把今天的 {liked_n} 个名片赞点满啦～"
                 )
                 await self._send_reply_chunks(mtype, target_id, [msg_ok])
             elif explicit:
-                if "上限" in note or "过" in note or uid in seen:
-                    seen.add(uid)
+                if "上限" in note or "过" in note:
+                    seen.add(like_target)
                     await self._send_reply_chunks(mtype, target_id, [f"今天已经帮 {who_label} 点满名片赞上限啦，明天再来找我～"])
                 elif note:
-                    await self._send_reply_chunks(mtype, target_id, [f"点名片赞失败了：{note}"])
+                    await self._send_reply_chunks(mtype, target_id, [f"给 {who_label} 点名片赞失败了：{note}"])
             return
 
         quick = self.react.try_quick_command(text, conv_key, is_owner, chat_kind, chat_id)

@@ -1044,9 +1044,10 @@ def test_unaddressed_group_like_and_qzone_retry(tmp_path):
     ob._send_reply_chunks = fake_send_chunks  # type: ignore[method-assign]
     evt = {"post_type": "message", "message_type": "group", "group_id": 906230260, "user_id": 1234567, "sender": {"nickname": "路人"}, "raw_message": "赞我", "message": "赞我"}
     ok, txt, _, _ = ob._should_handle(evt)
-    assert ok is True and evt.get("_fm_fast_like") is True
+    assert ok is True and evt["_fm_like_target"] == "1234567"
     asyncio.run(ob._dispatch(evt, txt, False, []))
     like_calls = [p for act, p in sent_actions if act == "send_like"]
+    assert {p["user_id"] for p in like_calls} == {1234567}
     assert sum(int(p["times"]) for p in like_calls) == 50
     assert any("50 个名片赞" in c for _, _, ch in replied for c in ch)
 
@@ -1057,3 +1058,96 @@ def test_unaddressed_group_like_and_qzone_retry(tmp_path):
     assert ok2 is True
     asyncio.run(ob._dispatch(evt2, txt2, False, []))
     assert replied == []
+    assert [p for act, p in sent_actions if act == "send_like"] == like_calls
+
+
+def test_group_card_like_targets(tmp_path, monkeypatch):
+    import asyncio
+    from fmbot import onebot
+
+    cfg = BotConfig(active_groups=["90001"], bot_qq="10000", group_gate_enabled=False)
+    vault = CredentialVault()
+    store = StateStore(tmp_path / "fmbot.db")
+    tools = ToolRegistry(cfg, vault, store, SkillForge(tmp_path / "skills", tmp_path / "ws"))
+    client = onebot.OneBotClient(cfg, vault, ReactEngine(cfg, vault, store, None, tools))
+    monkeypatch.setattr(onebot, "report_domain_event", lambda *args: None)
+    likes = []
+    callers = []
+    replies = []
+
+    def fake_onebot(action, params):
+        if action == "get_friend_list":
+            return {"status": "ok", "data": [{"user_id": 30001}]}
+        assert action == "send_like"
+        likes.append((params["user_id"], params["times"]))
+        return {"status": "ok", "retcode": 0}
+
+    execute = tools.execute
+
+    def capture_execute(name, args, ctx):
+        assert name == "qq_like_max"
+        callers.append(ctx["sender_id"])
+        return execute(name, args, ctx)
+
+    async def capture_reply(kind, chat_id, chunks):
+        assert (kind, chat_id) == ("group", 90001)
+        replies.extend(chunks)
+
+    tools.ws_action = fake_onebot
+    monkeypatch.setattr(tools, "execute", capture_execute)
+    monkeypatch.setattr(client, "_send_reply_chunks", capture_reply)
+
+    def route(raw_message, message=None, *, group_id=90001, user_id=20001):
+        event = {
+            "post_type": "message", "message_type": "group", "group_id": group_id,
+            "user_id": user_id, "raw_message": raw_message, "message": message,
+            "sender": {"nickname": "发起者"},
+        }
+        accepted, text, is_owner, images = client._should_handle(event)
+        return event, accepted, text, is_owner, images
+
+    async def send(raw_message, message=None, **context):
+        event, accepted, text, is_owner, images = route(raw_message, message, **context)
+        assert accepted and event.get("_fm_like_target"), event
+        await client._dispatch(event, text, is_owner, images)
+
+    async def exercise():
+        await send("赞 [CQ:at,qq=30001]")
+        assert likes == [(30001, 10)]
+        assert "QQ 30001" in replies[-1]
+
+        segments = [
+            {"type": "at", "data": {"qq": 10000}},
+            {"type": "text", "data": {"text": " 点赞 "}},
+            {"type": "at", "data": {"qq": "30002"}},
+        ]
+        # The gateway's raw text may omit the structured @ segments.
+        await send("点赞", segments)
+        assert likes[1:] == [(30002, 10)] * 5
+        assert "QQ 30002" in replies[-1]
+
+        await send("[CQ:at,qq=10000] 赞", user_id=20001)
+        assert likes[6:] == [(20001, 10)] * 5
+        assert "发起者" in replies[-1]
+        await send("点赞", user_id=20002)
+        assert likes[11:] == [(20002, 10)] * 5
+
+        previous = likes.copy()
+        reply_count = len(replies)
+        await send("赞 [CQ:at,qq=30001]", user_id=20003)
+        assert likes == previous and len(replies) == reply_count
+        await send("[CQ:at,qq=10000] 赞 [CQ:at,qq=30001]", user_id=20003)
+        assert likes == previous and "QQ 30001" in replies[-1]
+        assert callers == ["20001", "20001", "20001", "20002"]
+
+    for text in (
+        "赞", "这首歌真赞 [CQ:at,qq=30001]", "赞 [CQ:at,qq=all]",
+        "赞 [CQ:at,qq=0]", "点赞 [CQ:at,qq=30001] [CQ:at,qq=30002]",
+        "[CQ:at,qq=10000] 赞 [CQ:at,qq=all] [CQ:at,qq=30001]",
+    ):
+        event, accepted, *_ = route(text)
+        assert not accepted and "_fm_like_target" not in event, text
+    event, accepted, *_ = route("赞 [CQ:at,qq=30001]", group_id=90002)
+    assert not accepted and "_fm_like_target" not in event
+
+    asyncio.run(exercise())
