@@ -560,6 +560,9 @@ class CodeProjectManager:
             svc = str(payload.get("branch") or "fmbot.service").strip()
             if svc not in _RESTART_ALLOWLIST:
                 return {"ok": False, "error": f"服务 `{svc}` 不在安全重启白名单内"}
-            r = subprocess.run(["systemctl", "restart", svc], capture_output=True, text=True, timeout=20)
+            try:
+                r = subprocess.run(["systemctl", "restart", svc], capture_output=True, text=True, timeout=20)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                return {"ok": False, "error": str(exc)}
             return {"ok": r.returncode == 0, "service": svc, "output": (r.stdout + r.stderr).strip()[:500]}
         return {"ok": False, "error": f"未知 code_action: {act}"}

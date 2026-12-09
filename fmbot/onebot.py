@@ -7,17 +7,19 @@ import json
 import re
 import time
 import uuid
-from collections import deque
 from contextlib import nullcontext
 from typing import TYPE_CHECKING
 from urllib.request import Request, urlopen
 
 import websockets
 
+from .chat_commands import chat_command, dispatch_chat_command, is_bang_command, repeat_text, room_online
 from .config import BotConfig, CredentialVault
 import threading
 from .media_bridge import report_domain_event
 from .persona import format_qq_reply
+from .typing_quick import dispatch_typing_quick, is_typing_score, typing_quick_command
+
 if TYPE_CHECKING:
     from .react import ReactEngine
 
@@ -50,26 +52,6 @@ _LIKE_PHRASE_RE = re.compile(
 )
 _CQ_AT_RE = re.compile(r"\[CQ:at,qq=([^,\]]*)(?:,[^\]]*)?\]")
 _QQ_ID_RE = re.compile(r"[1-9][0-9]*")
-_LIBRARY_START_RE = re.compile(r"(文来|发文|爆表|爆虐|淼|水|易|普|难|虐)([0-9]*)")
-
-
-def _typing_quick_command(text: str) -> dict | None:
-    if text == "555":
-        return {"action": "ai_contest_text"}
-    if text in ("续", "续发", "续段"):
-        return {"action": "library_continue_same"}
-    if text == "停止发文":
-        return {"action": "library_stop"}
-    match = _LIBRARY_START_RE.fullmatch(text)
-    if not match:
-        return None
-    prefix, digits = match.groups()
-    significant_digits = digits.lstrip("0")
-    length = int(significant_digits or "0") if len(significant_digits) <= 4 else 1401
-    if length > 1400:
-        return {"error": "单次发文最多 1400 字。"}
-    difficulty = {"文来": "", "发文": "", "爆表": "虐", "爆虐": "虐"}.get(prefix, prefix)
-    return {"action": "library_start", "difficulty": difficulty, "length": max(1, length) if digits else 0}
 
 
 def _is_pure_like_request(text: str) -> bool:
@@ -116,7 +98,6 @@ class OneBotClient:
         self.matrix = None
         self._pending: dict[str, asyncio.Future] = {}
         self._loop: asyncio.AbstractEventLoop | None = None
-        self._sent_msg_ids: deque[str] = deque(maxlen=256)
         self._poke_cooldown: dict[str, float] = {}
         self._gate_cooldown: dict[str, float] = {}
         self._daily_liked: dict[str, set[str]] = {}
@@ -144,9 +125,18 @@ class OneBotClient:
             return {"status": "failed", "error": "OneBot WS loop not running"}
         fut = asyncio.run_coroutine_threadsafe(self.send_action(action, params, timeout_s=timeout_s), self._loop)
         try:
-            return fut.result(timeout=timeout_s + 2.0)
+            result = fut.result(timeout=timeout_s + 2.0)
         except Exception as exc:
             return {"status": "failed", "error": str(exc)}
+        if result.get("status") == "ok" and action in (
+            "send_group_msg", "send_group_forward_msg", "send_private_msg", "send_private_forward_msg",
+        ):
+            group = action in ("send_group_msg", "send_group_forward_msg")
+            chat = params.get("group_id" if group else "user_id")
+            data = result.get("data")
+            if chat and isinstance(data, dict) and data.get("message_id"):
+                self.react.store.record_sent(f"qq_{'group' if group else 'priv'}_{chat}", str(data["message_id"]))
+        return result
 
     def notify_owner(self, text: str) -> None:
         if not self.cfg.owner_ids or not text or self._loop is None:
@@ -168,7 +158,7 @@ class OneBotClient:
         if ptype != "message":
             return False
         uid = str(evt.get("user_id") or "")
-        if uid and uid == str(self.cfg.bot_qq):
+        if not uid or uid == str(self.cfg.bot_qq):
             return False
         mtype = evt.get("message_type")
         if mtype == "private":
@@ -265,21 +255,37 @@ class OneBotClient:
         clean_raw, img_urls, reply_id = self._extract_text_and_images(evt)
         if reply_id:
             evt["_fm_reply_id"] = reply_id
-        log_txt = clean_raw + (" [图片]" if img_urls and "[图片]" not in clean_raw else "")
-
+        gid = str(evt.get("group_id") or "")
+        online = mtype != "group" or room_online(self.react.store, f"qq_group_{gid}")
+        if mtype == "group" and gid:
+            log_txt = (clean_raw + (" [图片]" if img_urls and "[图片]" not in clean_raw else "")).strip()
+            if log_txt:
+                sender = evt.get("sender") if isinstance(evt.get("sender"), dict) else {}
+                sender_name = str(sender.get("card") or sender.get("nickname") or uid)
+                self.react.store.add_room_log(f"qq_group_{gid}", uid, sender_name, log_txt)
+                if not online or not is_typing_score(clean_raw):
+                    threading.Thread(
+                        target=report_domain_event,
+                        args=(self.cfg, "qq", gid, uid, sender_name, log_txt, str(evt.get("message_id") or "")),
+                        daemon=True,
+                    ).start()
+        command_text = _CQ_AT_RE.sub("", clean_raw).strip()
+        if is_bang_command(command_text):
+            return False, "", False, []
+        command = chat_command(command_text)
+        if command is not None:
+            evt["_fm_admin_command"] = command
+            return True, command_text, is_owner, []
+        if is_owner and command_text.startswith("/"):
+            return True, command_text, is_owner, []
+        if not online:
+            return False, "", False, []
         if mtype == "group":
-            gid = str(evt.get("group_id") or "")
-            s_info = evt.get("sender") if isinstance(evt.get("sender"), dict) else {}
-            sname = str(s_info.get("card") or s_info.get("nickname") or uid)
-            if gid and log_txt.strip():
-                self.react.store.add_room_log(f"qq_group_{gid}", uid, sname, log_txt.strip())
-                threading.Thread(target=report_domain_event, args=(self.cfg, "qq", gid, uid, sname, log_txt.strip(), str(evt.get("message_id") or "")), daemon=True).start()
-
             mentions = _mentioned_qqs(evt, clean_raw)
             addressed = (
                 str(self.cfg.bot_qq) in mentions
                 or bool(re.match(r"^(?:@?(?:fm(?:bot)?))(?:$|[\s,:，：?!？！~～]|[^\x00-\x7f])", clean_raw, flags=re.IGNORECASE))
-                or (bool(reply_id) and reply_id in self._sent_msg_ids)
+                or self.react.store.is_bot_reply(f"qq_group_{gid}", reply_id)
             )
             cleaned = _CQ_AT_RE.sub("", clean_raw).strip()
             if re.match(r"^(?:@?(?:fm(?:bot)?))(?:$|[\s,:，：?!？！~～]|[^\x00-\x7f])", cleaned, flags=re.IGNORECASE):
@@ -298,8 +304,8 @@ class OneBotClient:
                     evt["_fm_addressed"] = addressed
                     return True, cleaned or clean_raw, is_owner, []
                 _log_like_skip(gid, uid, "", "missing_target")
-            if addressed or not mentions:
-                typing_command = _typing_quick_command(cleaned)
+            if addressed or not mentions or is_typing_score(clean_raw):
+                typing_command = typing_quick_command(_CQ_AT_RE.sub("", clean_raw).strip(), addressed=addressed)
                 if typing_command is not None:
                     evt["_fm_typing_command"] = typing_command
                     return True, cleaned, is_owner, []
@@ -307,6 +313,10 @@ class OneBotClient:
                 if not cleaned and img_urls:
                     cleaned = "请看一下图片内容"
                 return bool(cleaned), cleaned, is_owner, img_urls
+            if cleaned and not mentions and not img_urls and not reply_id and clean_raw == cleaned:
+                if self.react.store.get_kv(f"repeat:qq_group_{gid}") == "1":
+                    evt["_fm_repeat_candidate"] = True
+                    return True, cleaned, is_owner, []
             if cleaned and self._group_gate_pass(cleaned, gid=gid):
                 return True, cleaned, is_owner, img_urls
             return False, "", False, []
@@ -323,6 +333,8 @@ class OneBotClient:
         uid = str(evt.get("user_id") or "")
         gid = str(evt.get("group_id") or "")
         if not uid or uid == str(self.cfg.bot_qq):
+            return
+        if gid and not room_online(self.react.store, f"qq_group_{gid}"):
             return
         key = f"g:{gid}" if gid else f"u:{uid}"
         now = time.time()
@@ -465,6 +477,7 @@ class OneBotClient:
         }]
 
     async def _send_reply_chunks(self, mtype: str, target_id: int, chunks: list[str], allow_forward: bool = True) -> None:
+        room = f"qq_{'group' if mtype == 'group' else 'priv'}_{target_id}"
         if allow_forward and self._should_collapse_forward(chunks):
             nodes = self._build_forward_nodes(chunks)
             if nodes:
@@ -474,7 +487,7 @@ class OneBotClient:
                 if isinstance(r, dict) and r.get("status") == "ok":
                     mid = str(((r.get("data") or {}).get("message_id")) or "")
                     if mid:
-                        self._sent_msg_ids.append(mid)
+                        self.react.store.record_sent(room, mid)
                     return
                 print(f"[fmbot-onebot] forward fallback ({action}): {r}", flush=True)
 
@@ -485,8 +498,8 @@ class OneBotClient:
                 r = await self.send_action("send_private_msg", {"user_id": target_id, "message": chunk})
             if isinstance(r, dict):
                 mid = str(((r.get("data") or {}).get("message_id")) or "")
-                if mid:
-                    self._sent_msg_ids.append(mid)
+                if mid and r.get("status") == "ok":
+                    self.react.store.record_sent(room, mid)
                 if r.get("status") != "ok":
                     print(f"[fmbot-onebot] send error: {r}", flush=True)
             await asyncio.sleep(0.35)
@@ -555,41 +568,22 @@ class OneBotClient:
         return ctx_line, q_imgs
 
     async def _dispatch_typing_quick(self, command: dict, gid: int, ctx: dict) -> None:
-        session_id = ""
-        if "error" in command:
-            message = command["error"]
-        else:
-            result = await asyncio.to_thread(self.react.tools.execute, "typing_domain", command, ctx)
-            if result.get("ok") is False:
-                message = f"发文失败：{result.get('error') or '文库服务异常'}"
-            elif command["action"] == "ai_contest_text":
-                contest = result.get("text")
-                if isinstance(contest, dict) and contest.get("body"):
-                    body = contest["body"]
-                    message = (
-                        f"[FM/AI赛文·{contest.get('difficulty') or '普'}] 《{contest.get('title') or 'AI赛文'}》 "
-                        f"[字数{len(body)}]\n{body}\n-----第555段 {contest.get('competition_date') or ''}-FM赛文"
-                    )
-                else:
-                    message = "今天的 AI 赛文还没生成，直接告诉 FM 想要什么风格，我现在写。"
-            else:
-                message = str(result.get("message") or "发文失败。")
-                if result.get("status") == "segment":
-                    session_id = str(result.get("session_id") or "")
+        async def send(message):
+            sent = await self.send_action("send_group_msg", {"group_id": gid, "message": message})
+            data = sent.get("data")
+            if sent.get("status") != "ok":
+                print(f"[fmbot-onebot] typing quick send failed group={gid}", flush=True)
+                return ""
+            message_id = str(data.get("message_id") or "") if isinstance(data, dict) else ""
+            if message_id:
+                self.react.store.record_sent(f"qq_group_{gid}", message_id)
+            return message_id
 
-        sent = await self.send_action("send_group_msg", {"group_id": gid, "message": message})
-        if sent.get("status") != "ok":
-            print(f"[fmbot-onebot] typing quick send failed group={gid}", flush=True)
-            return
-        data = sent.get("data")
-        message_id = str(data.get("message_id") or "") if isinstance(data, dict) else ""
-        if message_id:
-            self._sent_msg_ids.append(message_id)
-            if session_id:
-                try:
-                    await asyncio.to_thread(self.react.tools.acknowledge_library_message, session_id, message_id)
-                except (OSError, ValueError) as exc:
-                    print(f"[fmbot-onebot] library delivery acknowledgement failed group={gid}: {exc}", flush=True)
+        async def recall(message_id):
+            result = await self.send_action("delete_msg", {"message_id": int(message_id)})
+            return result.get("status") == "ok"
+
+        await dispatch_typing_quick(self.react.tools, command, ctx, send, recall)
 
     async def _like_target_label(self, gid: str, uid: str, known_name: str) -> str:
         name = known_name
@@ -614,6 +608,28 @@ class OneBotClient:
         conv_key = f"qq_group_{gid}" if mtype == "group" else f"qq_priv_{uid}"
         sender_obj = evt.get("sender") if isinstance(evt.get("sender"), dict) else {}
         sender_nick = str(sender_obj.get("card") or "").strip() or str(sender_obj.get("nickname") or "").strip()
+
+        if evt.get("_fm_admin_command"):
+            async def send(message):
+                await self._send_reply_chunks(mtype, target_id, [message])
+
+            async def recall(message_id):
+                if not re.fullmatch(r"-?[0-9]+", message_id):
+                    return False
+                result = await self.send_action("delete_msg", {"message_id": int(message_id)})
+                return result.get("status") == "ok"
+
+            await dispatch_chat_command(evt["_fm_admin_command"], store=self.react.store, cfg=self.cfg, room=conv_key,
+                                        chat=chat_id, is_owner=is_owner, group=mtype == "group", send=send, recall=recall)
+            return
+
+        if evt.get("_fm_repeat_candidate"):
+            repeated = await asyncio.to_thread(repeat_text, self.cfg, self.react.store, conv_key, gid, uid, text)
+            if repeated:
+                await self._send_reply_chunks(mtype, target_id, [repeated])
+                return
+            if not await asyncio.to_thread(self._group_gate_pass, text, gid):
+                return
 
         like_target = evt.get("_fm_like_target")
         if like_target and uid:
@@ -673,13 +689,13 @@ class OneBotClient:
             await self._dispatch_typing_quick(typing_command, target_id, {
                 "is_owner": is_owner, "conv_key": conv_key, "chat_kind": chat_kind,
                 "chat_id": chat_id, "sender_id": uid, "sender_name": sender_nick, "source": "qq",
-                "typing_quick": True,
+                "typing_quick": True, "message_id": str(evt.get("message_id") or ""),
             })
             return
 
-        quick = self.react.try_quick_command(text, conv_key, is_owner, chat_kind, chat_id)
-        if quick is not None:
-            await self._send_reply_chunks(mtype, target_id, [quick])
+        quick = await asyncio.to_thread(self.react.try_quick_command, text, conv_key, is_owner, chat_kind, chat_id)
+        if quick is not None or (is_owner and text.startswith("/")):
+            await self._send_reply_chunks(mtype, target_id, [quick or "未知快捷指令。"])
             return
 
         all_imgs = list(img_urls or [])
@@ -710,30 +726,34 @@ class OneBotClient:
             if self._loop and ack_txt:
                 asyncio.run_coroutine_threadsafe(self._send_reply_chunks(mtype, target_id, [ack_txt]), self._loop)
 
-        res = await asyncio.to_thread(
-            self.react.run,
-            text,
-            conv_key,
-            is_owner,
-            "qq",
-            10,
-            "smart",
-            "",
-            False,
-            chat_kind,
-            chat_id,
-            uid,
-            None,
-            _pre_ack,
-            data_uris,
-            "主人 Fixmood(Fix哥)" if is_owner else sender_nick,
-        )
-        ans = str(res.get("answer") or "").strip()
-        is_hl = bool(res.get("humanlike", False))
-        if ans and mtype == "group":
-            self.react.store.add_room_log(conv_key, str(self.cfg.bot_qq or "fm"), "FM", ans)
-        chunks = format_qq_reply(ans, is_hl=is_hl)
-        await self._send_reply_chunks(mtype, target_id, chunks)
+        async with self.react.store.group_run(conv_key):
+            with self.react.store.conversation_thread(conv_key, uid, reply_id):
+                res = await asyncio.to_thread(
+                    self.react.run,
+                    text,
+                    conv_key,
+                    is_owner,
+                    "qq",
+                    10,
+                    "smart",
+                    "",
+                    False,
+                    chat_kind,
+                    chat_id,
+                    uid,
+                    None,
+                    _pre_ack,
+                    data_uris,
+                    "主人 Fixmood(Fix哥)" if is_owner else sender_nick,
+                )
+                if res.get("cancelled"):
+                    return
+                ans = str(res.get("answer") or "").strip()
+                is_hl = bool(res.get("humanlike", False))
+                if ans and mtype == "group":
+                    self.react.store.add_room_log(conv_key, str(self.cfg.bot_qq or "fm"), "FM", ans)
+                chunks = format_qq_reply(ans, is_hl=is_hl)
+                await self._send_reply_chunks(mtype, target_id, chunks)
         if ans and mtype == "group" and self.matrix is not None:
             for room_id, b_gid in (self.cfg.matrix_qq_bridges or {}).items():
                 if str(b_gid).strip() == gid:

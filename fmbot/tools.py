@@ -95,6 +95,7 @@ class ToolRegistry:
         "sender_memory": "记忆与聊记",
         "memory_save": "记忆与聊记",
         "humanlike_mode": "记忆与聊记",
+        "schedule": "记忆与聊记",
         "goal_add": "盯梢与调度",
         "goal_list": "盯梢与调度",
         "goal_complete": "盯梢与调度",
@@ -180,7 +181,8 @@ class ToolRegistry:
         if not cid:
             return {"ok": False, "error": "missing chat_id in context"}
         if plat in ("matrix", "mx") and self.mx_client is not None:
-            return self.mx_client.send_media_bytes_sync(cid, kind, data, filename=filename, mime=mime)
+            options = {"mirror_to_qq": False} if ctx.get("typing_quick") else {}
+            return self.mx_client.send_media_bytes_sync(cid, kind, data, filename=filename, mime=mime, **options)
         if not self.ws_action:
             return {"ok": False, "error": "OneBot WS not connected"}
         if kind == "image":
@@ -482,6 +484,31 @@ class ToolRegistry:
             lambda a, _c: {"ok": self.store.update_goal(str(a.get("goal_id") or ""), status="done", last_result=str(a.get("note") or ""), touched=True)},
         )
 
+        def _schedule(a: dict, ctx: dict) -> dict:
+            source = str(ctx.get("source") or "").lower()
+            chat = str(ctx.get("chat_id") or "")
+            sender = str(ctx.get("sender_id") or "")
+            if source in ("matrix", "mx") and chat.startswith("!") and chat in self.cfg.matrix_active_rooms:
+                return self.store.schedule(f"mx_room_{chat}", sender, a)
+            if source == "qq" and chat.isascii() and chat.isdigit():
+                if ctx.get("chat_kind") == "group" and chat in self.cfg.active_groups:
+                    return self.store.schedule(f"qq_group_{chat}", sender, a)
+                if ctx.get("chat_kind") == "private" and chat == sender and chat in self.cfg.active_users:
+                    return self.store.schedule(f"qq_priv_{chat}", sender, a)
+            return {"ok": False, "error": "提醒需要已准入的 QQ 或 Matrix 会话。"}
+
+        self.register(
+            "schedule",
+            "在当前会话创建、列出或取消发送者自己的定时提醒。提醒到期时原样发送 prompt 文本到原会话。",
+            {"type": "object", "properties": {
+                "op": {"type": "string", "enum": ["create", "list", "delete"]},
+                "delay_seconds": {"type": "integer"},
+                "prompt": {"type": "string"},
+                "schedule_id": {"type": "integer"},
+            }, "required": ["op"]},
+            _schedule,
+        )
+
         # 7. Memory Search & Save
         def _mem_search(a: dict, _c: dict) -> dict:
             q = str(a.get("query") or "").strip().lower()
@@ -756,6 +783,23 @@ class ToolRegistry:
                 contest = _http_json(base + "/ai-contest/text", timeout_s=12.0)
                 return {"ok": True, "text": contest}
 
+            if act in {"typing_score_archive", "library_score", "library_mark_recalled", "library_single_start"} and not ctx.get("typing_quick"):
+                return {"ok": False, "error": "Action only available to the typing shortcut router"}
+            if act == "typing_score_archive":
+                return _http_json(base + "/events/message", {
+                    "platform": plat, "group_id": cid, "message_id": ctx.get("message_id") or "",
+                    "sender_id": uid, "sender_name": ctx.get("sender_name") or uid,
+                    "text": str(a.get("text") or ""),
+                })
+
+            group_id = str(ctx.get("typing_group_id") or cid) if ck == "group" else ""
+
+            def typing_enabled(capability):
+                if not ctx.get("typing_quick") or not group_id:
+                    return True
+                params = urlencode({"group_id": group_id, "capability": capability})
+                return _http_json(base + "/group-capability?" + params, timeout_s=5.0).get("enabled", True)
+
             get_map = {
                 "leaderboard": "/ai-contest/leaderboard",
                 "contest_text": "/contest/text",
@@ -778,6 +822,9 @@ class ToolRegistry:
                 "library_continue_previous": "/library/session/continue-previous",
                 "library_stop": "/library/session/stop",
                 "library_recall_recent": "/library/session/recall-recent",
+                "library_single_start": "/library/single/start",
+                "library_score": "/library/session/score",
+                "library_mark_recalled": "/library/session/recalled",
                 "ai_contest_publish": "/ai-contest/text",
             }
             if act in post_map:
@@ -797,13 +844,23 @@ class ToolRegistry:
                         body["length"] = int(a["length"])
                     if a.get("difficulty"):
                         body["difficulty"] = str(a["difficulty"])
+                    if act == "library_single_start":
+                        body.update({key: a[key] for key in ("name", "order", "key_req", "acc_req")})
+                    elif act == "library_score":
+                        body["text"] = str(a.get("text") or "")
+                    elif act == "library_mark_recalled":
+                        body["message_ids"] = [str(a.get("message_id") or "")]
                 try:
-                    if ctx.get("typing_quick") and act.startswith("library_"):
-                        capability = urlencode({"group_id": cid, "capability": "library"})
-                        enabled = _http_json(base + "/group-capability?" + capability, timeout_s=5.0)
-                        if not enabled.get("enabled", True):
-                            return {"status": "disabled", "message": "本群未开启文库发文。"}
-                    return _http_json(base + post_map[act], body, timeout_s=15.0)
+                    if act in ("library_start", "library_continue_same", "library_single_start", "library_score") and not typing_enabled("library"):
+                        return {"status": "disabled", "message": "本群未开启文库发文。"}
+                    result = _http_json(base + post_map[act], body, timeout_s=15.0)
+                    if ctx.get("typing_quick") and act == "library_score" and result.get("status") != "segment":
+                        return _http_json(base + "/novel/score", body, timeout_s=15.0)
+                    if ctx.get("typing_quick") and act == "library_stop" and result.get("status") == "idle":
+                        novel = _http_json(base + "/novel/stop", body, timeout_s=15.0)
+                        if novel.get("status") == "stopped":
+                            return novel
+                    return result
                 except HTTPError as exc:
                     try:
                         error = json.loads(exc.read(8192))
@@ -813,14 +870,35 @@ class ToolRegistry:
                         return {"ok": False, "error": error.get("message") or error.get("error") or str(exc), "http_status": exc.code}
                     return {"ok": False, "error": str(exc), "http_status": exc.code}
 
-            if act in ("contest_chart_image", "rank_table_image"):
-                ep = "/contest/chart.png" if act == "contest_chart_image" else "/contest/rank-table.png"
-                qs = urlencode({"contest": q or "HB", "days": int(a.get("days") or 30), "user": str(a.get("user") or "")})
-                raw_png, mime = fetch_bytes(f"{base}{ep}?{qs}", timeout_s=15.0)
+            if act in ("contest_chart_image", "rank_table_image", "contest_top"):
+                if not (ctx.get("typing_quick") and a.get("score_feedback")) and not typing_enabled("contest"):
+                    return {"ok": False, "disabled": True, "error": "当前群没有开启赛文排行榜功能。"}
+                ep = {"contest_chart_image": "/contest/chart.png", "rank_table_image": "/contest/rank-table.png",
+                      "contest_top": "/contest/top"}[act]
+                qs = urlencode({
+                    "contest": q or "HB", "group_id": a.get("rank_group_id", group_id),
+                    "days": int(a.get("days", 30)), "user": str(a.get("user") or ""),
+                    "mode": str(a.get("mode") or "rank"), "limit": int(a.get("limit") or 12),
+                })
+                if act == "contest_chart_image" and a.get("mode") == "trend":
+                    ep = "/reports/score-chart.png"
+                url = f"{base}{ep}?{qs}"
+                if act == "contest_top":
+                    return _http_json(url, timeout_s=12.0)
+                live_source = {"HB": "tiger", "100000": "champ", "99999": "comp"}.get(q)
+                if ctx.get("typing_quick") and a.get("live") and live_source:
+                    params = urlencode({"source": live_source, "group_id": group_id, "soft": "true"})
+                    live = _http_json(f"{base}/competition/live?{params}", timeout_s=12.0)
+                    if live.get("status") != "ok" or not live.get("date"):
+                        return {"ok": False, "error": live.get("message") or "公开赛事网站没有可用数据。"}
+                    params = urlencode({"source": live_source, "date": live["date"], "combined": 1})
+                    url = f"{base}/reports/live-competition.png?{params}"
+                raw_png, mime = fetch_bytes(url, timeout_s=15.0)
                 if not raw_png or mime.startswith("application/json"):
                     return {"ok": False, "error": "chart image unavailable"}
                 sent = self._send_media_to_ctx(ctx, "image", raw_png, filename=f"{act}.png", mime="image/png")
-                return {"ok": True, "sent": sent, "bytes": len(raw_png)}
+                return {"ok": sent.get("ok", sent.get("status") == "ok"),
+                        "sent": sent, "bytes": len(raw_png), "error": sent.get("error")}
             return {"ok": False, "error": f"unknown typing_domain action: {act}"}
 
         self.register(

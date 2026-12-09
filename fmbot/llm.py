@@ -90,7 +90,7 @@ class LLMRouter:
         ds_model = (getattr(self.cfg, "deepseek_model", "") or "").strip() or "deepseek-chat"
         agy_override = (getattr(self.cfg, "agy_model", "") or "").strip()
         agy_model = agy_override or ("gemini-4-hydrogen-low" if tier == "fast" else "gemini-4-hydrogen-medium")
-        codex_model = (getattr(self.cfg, "codex_model", "") or "").strip() or codex_model
+        codex_model = (getattr(self.cfg, "codex_model", "") or "").strip() or BotConfig.codex_model
         chain_map = {
             "agy": [
                 ("agy", self.cfg.agy_url.rstrip("/") + "/v1/chat/completions", "", agy_model),

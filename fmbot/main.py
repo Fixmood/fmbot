@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 
 from .autonomy import AutonomyEngine
+from .chat_background import ChatBackground
 from .config import CUSTOM_SKILLS_DIR, DATA_DIR, WORKSPACE_DIR, load_runtime
 from .hot_reload import HandlerReloader
 from .llm import LLMRouter
@@ -38,6 +39,11 @@ async def _run_drivers(ob: OneBotClient, mx: MatrixClient, cfg) -> None:
     if cfg.matrix_enabled:
         tasks.append(asyncio.create_task(mx.run_forever()))
     if tasks:
+        background = ChatBackground(ob, mx, cfg)
+        tasks.extend((
+            asyncio.create_task(background.run(background.deliver_due, 5)),
+            asyncio.create_task(background.run(background.proactive_tick, 300)),
+        ))
         await asyncio.gather(*tasks)
     else:
         while True:
@@ -46,7 +52,7 @@ async def _run_drivers(ob: OneBotClient, mx: MatrixClient, cfg) -> None:
 
 def main() -> None:
     cfg, vault = load_runtime()
-    store = StateStore(DATA_DIR / "fmbot.db")
+    store = StateStore(DATA_DIR / "fmbot.db", Path(cfg.legacy_db_path) if cfg.legacy_db_path else None)
     forge = SkillForge(CUSTOM_SKILLS_DIR, WORKSPACE_DIR)
     hl = HumanlikeManager(cfg)
     llm = LLMRouter(cfg, vault)

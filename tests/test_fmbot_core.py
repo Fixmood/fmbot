@@ -443,7 +443,7 @@ def test_vision_model_switch_reply_and_poke(tmp_path: Path, monkeypatch):
 
     # OneBot reply-to-bot trigger + image extraction + poke cooldown
     ob = OneBotClient(cfg, vault, react)
-    ob._sent_msg_ids.append("998877")
+    store.record_sent("qq_group_2000001", "998877")
     ok, body, is_own, imgs = ob._should_handle({
         "post_type": "message", "message_type": "group", "group_id": 2000001, "user_id": 123456,
         "message": [
@@ -1295,3 +1295,247 @@ def test_group_typing_quick_commands(tmp_path, monkeypatch):
         ("/library/session/sent", {"session_id": "test-session", "message_id": "3"}),
         (capability, None),
     ]
+
+
+@pytest.mark.parametrize(("text", "action", "query"), [
+    ("fm jb", "rank_table_image", "100000"),
+    ("fm jsb", "rank_table_image", "99999"),
+    ("FM HB", "rank_table_image", "HB"),
+    ("虎杯前三", "rank_table_image", "HB"),
+    ("谁最快", "rank_table_image", "999"),
+    ("全部排行榜", "all_ranks", None),
+    ("成绩曲线", "contest_chart_image", "all"),
+    ("FM 我的近2周虎杯成绩走势", "contest_chart_image", "HB"),
+    ("FM停", "library_stop", None),
+    ("文库", "library_stats", None),
+])
+def test_typing_shortcut_aliases(text, action, query):
+    from fmbot.typing_quick import typing_quick_command
+
+    command = typing_quick_command(text)
+    assert command and command["action"] == action and command.get("query") == query
+
+
+def test_typing_shortcut_parameters_and_false_matches():
+    from fmbot.typing_quick import typing_quick_command
+
+    assert typing_quick_command("FM 前500 100顺击5.5准98") == {
+        "action": "library_single_start", "name": "前500", "length": 100,
+        "order": "顺", "key_req": 5.5, "acc_req": 98,
+    }
+    assert typing_quick_command("中500")["order"] == "乱"
+    assert "error" in typing_quick_command("前50099999")
+    assert typing_quick_command("FM 我的近2周虎杯成绩走势")["days"] == 14
+    for text in ("停", "jb", "今天打了555", "FM 为什么我的成绩曲线不对", "FM 明天的成绩曲线"):
+        assert typing_quick_command(text) is None
+
+
+def test_typing_score_quick_continues_and_sends_555_feedback(tmp_path, monkeypatch):
+    import asyncio
+    from fmbot import onebot, tools as tools_module
+
+    cfg = BotConfig(active_groups=["90001"], bot_qq="10000")
+    vault = CredentialVault()
+    store = StateStore(tmp_path / "state.db")
+    registry = ToolRegistry(cfg, vault, store, SkillForge(tmp_path / "skills", tmp_path / "ws"))
+    client = onebot.OneBotClient(cfg, vault, ReactEngine(cfg, vault, store, None, registry))
+    calls = []
+
+    def backend(url, body=None, **_):
+        path = url.removeprefix(cfg.domain_url)
+        calls.append((path, body))
+        if path == "/events/message":
+            assert body["message_id"] == "42" and body["platform"] == "qq"
+            return {"score_archived": True, "ai_contest_archived": True}
+        if path == "/library/session/score":
+            assert body["requester_id"] == "20001"
+            return {"status": "segment", "message": "下一段", "session_id": "session"}
+        if path == "/library/session/sent":
+            assert body == {"session_id": "session", "message_id": "43"}
+            return {"status": "ok"}
+        assert path.startswith("/group-capability?")
+        return {"enabled": True}
+
+    def fetch(url, **_):
+        assert "/contest/rank-table.png?contest=555" in url
+        return b"rank", "image/png"
+
+    media = []
+    registry.ws_action = lambda action, params: media.append((action, params)) or {"status": "ok"}
+
+    async def send_action(action, params):
+        assert action == "send_group_msg" and params["message"] == "下一段"
+        return {"status": "ok", "data": {"message_id": 43}}
+
+    monkeypatch.setattr(onebot, "report_domain_event", lambda *args: pytest.fail("score archived twice"))
+    monkeypatch.setattr(tools_module, "_http_json", backend)
+    monkeypatch.setattr(tools_module, "fetch_bytes", fetch)
+    monkeypatch.setattr(client, "send_action", send_action)
+    event = {"post_type": "message", "message_type": "group", "message_id": 42, "group_id": 90001,
+             "user_id": 20001, "raw_message": "第555段\n速度 120 字数 250"}
+    accepted, text, owner, imgs = client._should_handle(event)
+    assert accepted
+    asyncio.run(client._dispatch(event, text, owner, imgs))
+    assert [path for path, _ in calls if not path.startswith("/group-capability")] == [
+        "/events/message", "/library/session/score", "/library/session/sent",
+    ]
+    assert len(media) == 1 and media[0][0] == "send_group_msg"
+
+
+def test_matrix_typing_shortcuts_delivery_and_recall(tmp_path, monkeypatch):
+    import asyncio
+    from fmbot import matrix, tools as tools_module
+
+    room = "!practice:test"
+    cfg = BotConfig(matrix_enabled=True, matrix_active_rooms=[room], matrix_bot_id="@fm:test", matrix_qq_bridges={room: "90001"})
+    vault = CredentialVault()
+    store = StateStore(tmp_path / "state.db")
+    registry = ToolRegistry(cfg, vault, store, SkillForge(tmp_path / "skills", tmp_path / "ws"))
+    client = matrix.MatrixClient(cfg, vault, ReactEngine(cfg, vault, store, None, registry))
+    registry.mx_client = client
+    calls, sent, redactions, media = [], [], [], []
+
+    def backend(url, body=None, **_):
+        path = url.removeprefix(cfg.domain_url)
+        calls.append((path, body))
+        if path == "/library/stats":
+            return {"texts": 30, "categories": {"fm_single_chars": 4}}
+        if path.startswith("/group-capability?"):
+            assert "group_id=90001" in path
+            return {"enabled": True}
+        if path == "/library/single/start":
+            assert body["platform"] == "matrix" and body["chat_id"] == room
+            assert body["requester_id"] == "@reader:test"
+            assert (body["order"], body["key_req"], body["acc_req"]) == ("顺", 5.5, 98)
+            return {"status": "segment", "message": "单字段", "session_id": "s"}
+        if path == "/library/session/stop":
+            return {"status": "stopped", "last_message_id": "$2"}
+        if path == "/events/message":
+            assert body["platform"] == "matrix" and body["message_id"] == "$in5"
+            return {"ok": True, "score_archived": False}
+        if path == "/library/session/score":
+            return {"status": "segment", "message": "Matrix 续段", "session_id": "s"}
+        if path.startswith("/competition/live?"):
+            assert "source=champ" in path
+            return {"status": "ok", "date": "2026-12-10"}
+        return {"status": "ok"}
+
+    def send_text(chat, message, *args):
+        assert chat == room
+        sent.append(message)
+        return {"event_id": f"${len(sent)}"}
+
+    def redact(method, path, body):
+        redactions.append((method, path))
+        return {"event_id": "$redacted"}
+
+    def fetch(url, **_):
+        if "/reports/score-chart.png?contest=all" in url:
+            return b"curve", "image/png"
+        assert "/reports/live-competition.png?source=champ&date=2026-12-10&combined=1" in url
+        return b"leaderboard", "image/png"
+
+    def send_media(chat, kind, body, **options):
+        assert chat == room and kind == "image" and not options["mirror_to_qq"]
+        media.append(body)
+        return {"ok": True}
+
+    monkeypatch.setattr(tools_module, "_http_json", backend)
+    monkeypatch.setattr(tools_module, "fetch_bytes", fetch)
+    monkeypatch.setattr(client, "send_text_sync", send_text)
+    monkeypatch.setattr(client, "send_media_bytes_sync", send_media)
+    monkeypatch.setattr(client, "_api_sync", redact)
+
+    async def exercise():
+        commands = ("文库", "前500100顺击5.5准98", "FM停", "成绩曲线", "fm jb", "第1段 速度 120 字数100")
+        for index, text in enumerate(commands):
+            event = {"type": "m.room.message", "event_id": f"$in{index}", "sender": "@reader:test",
+                     "content": {"msgtype": "m.text", "body": text}}
+            ok, cleaned, owner, eid = client._should_handle_event(room, event)
+            assert ok
+            await client._dispatch(room, event["sender"], cleaned, owner, eid,
+                                   typing_command=event["_fm_typing_command"])
+
+    asyncio.run(exercise())
+    assert "30 份" in sent[0] and sent[1:] == ["单字段", "发文已停止，最近一段也已撤回。", "Matrix 续段"]
+    assert ("/library/session/sent", {"session_id": "s", "message_id": "$2"}) in calls
+    assert any(path == "/library/session/recalled" and body["message_ids"] == ["$2"] for path, body in calls)
+    assert redactions[0][0] == "PUT" and "/redact/%242/" in redactions[0][1]
+    assert media == [b"curve", b"leaderboard"]
+
+
+def test_intent_tool_selection_and_blank_codex_model(tmp_path):
+    from fmbot.llm import LLMRouter
+    from fmbot.react import select_tool_schemas
+
+    cfg, vault = BotConfig(codex_model="  ", primary_provider="agy"), CredentialVault(codex_api_key="test")
+    router = LLMRouter(cfg, vault)
+    assert router._provider_chain()[0][0] == "agy"
+    assert next(row[3] for row in router._provider_chain() if row[0] == "codex") == BotConfig().codex_model
+    store = StateStore(tmp_path / "state.db")
+    tools = ToolRegistry(cfg, vault, store, SkillForge(tmp_path / "skills", tmp_path / "ws"))
+    schemas = tools.openai_schemas(is_owner=False)
+    assert select_tool_schemas("你好呀！", schemas) == []
+    assert select_tool_schemas("你好", schemas, has_images=True) == schemas
+    selected = select_tool_schemas("帮我查虎杯赛文和抖音", schemas)
+    names = {schema["function"]["name"] for schema in selected}
+    assert {"typing_domain", "douyin_inspect"} <= names
+    assert "ai_draw" not in names and "code_exec" not in names
+
+
+def test_group_run_serialization_releases_cancelled_waiters(tmp_path):
+    import asyncio
+
+    store = StateStore(tmp_path / "state.db")
+
+    async def exercise():
+        entered = []
+        async def wait(key):
+            async with store.group_run(key):
+                entered.append(key)
+        async with store.group_run("first"):
+            pending = asyncio.create_task(wait("first"))
+            cancelled = asyncio.create_task(wait("first"))
+            await wait("second")
+            await asyncio.sleep(0)
+            assert entered == ["second"]
+            cancelled.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await cancelled
+        await pending
+        assert entered == ["second", "first"]
+        assert not store._group_runs
+
+    asyncio.run(exercise())
+
+
+def test_all_typing_ranks_and_text_fallback():
+    import asyncio
+    from types import SimpleNamespace
+    from fmbot.typing_quick import dispatch_typing_quick
+
+    requests, replies = [], []
+
+    def execute(tool, args, ctx):
+        assert tool == "typing_domain"
+        requests.append(args)
+        if args["action"] == "contest_top":
+            return {"message": "虎杯前三"}
+        return {"ok": args.get("limit") == 50}
+
+    async def send(text):
+        replies.append(text)
+
+    registry = SimpleNamespace(execute=execute)
+
+    async def exercise():
+        await dispatch_typing_quick(registry, {"action": "all_ranks"}, {"chat_id": "90"}, send)
+        assert len(requests) == 11 and replies == []
+        assert [args["query"] for args in requests[:5]] == ["HB", "100000", "99999", "100004", "555"]
+        assert all(args["query"] == "999" and args["rank_group_id"] for args in requests[5:])
+        await dispatch_typing_quick(registry, {"action": "rank_table_image", "query": "HB", "limit": 3},
+                                    {"chat_id": "90"}, send)
+        assert requests[-1] == {"action": "contest_top", "query": "HB", "limit": 3}
+        assert replies == ["虎杯前三"]
+
+    asyncio.run(exercise())

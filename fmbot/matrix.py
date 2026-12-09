@@ -15,9 +15,11 @@ from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+from .chat_commands import chat_command, dispatch_chat_command, is_bang_command, repeat_text, room_online
 from .config import BotConfig, CredentialVault
 from .persona import format_qq_reply, format_reply
 from .react import ReactEngine
+from .typing_quick import dispatch_typing_quick, typing_quick_command
 
 
 def _inline_md_to_html(text: str) -> str:
@@ -118,7 +120,6 @@ class MatrixClient:
         self.onebot = onebot
         self._running = False
         self._loop: asyncio.AbstractEventLoop | None = None
-        self._sent_event_ids: deque[str] = deque(maxlen=256)
         self._seen_event_ids: deque[str] = deque(maxlen=512)
         self._logged_event_ids: deque[str] = deque(maxlen=1024)
         self._member_names: dict[str, str] = {}
@@ -195,7 +196,7 @@ class MatrixClient:
         except Exception:
             return None
 
-    def send_media_bytes_sync(self, room_id: str, kind: str, raw: bytes, filename: str = "file.bin", mime: str = "application/octet-stream") -> dict:
+    def send_media_bytes_sync(self, room_id: str, kind: str, raw: bytes, filename: str = "file.bin", mime: str = "application/octet-stream", *, mirror_to_qq: bool = True) -> dict:
         tok = self._ensure_login_sync()
         up_url = self._base_url() + "/_matrix/media/v3/upload?" + urlencode({"filename": filename})
         up_req = Request(up_url, data=raw, headers={"Authorization": f"Bearer {tok}", "Content-Type": mime}, method="POST")
@@ -209,13 +210,13 @@ class MatrixClient:
         payload = {"msgtype": mtype, "body": filename, "url": mxc, "info": {"mimetype": mime, "size": len(raw)}}
         res = self._api_sync("PUT", f"/_matrix/client/v3/rooms/{quote(room_id)}/send/m.room.message/{txn}", payload, timeout_s=15.0)
         if res.get("event_id"):
-            self._sent_event_ids.append(str(res["event_id"]))
+            self.react.store.record_sent(f"mx_room_{room_id}", str(res["event_id"]))
         # Mirror generated images to linked QQ group too!
         gid_str = str((self.cfg.matrix_qq_bridges or {}).get(room_id) or "").strip()
-        if kind == "image" and self.onebot and gid_str.isdigit():
+        if mirror_to_qq and kind == "image" and self.onebot and gid_str.isdigit():
             cq = "[CQ:image,file=base64://" + base64.b64encode(raw).decode("ascii") + "]"
             asyncio.run_coroutine_threadsafe(self.onebot.send_action("send_group_msg", {"group_id": int(gid_str), "message": cq}), self._loop) if self._loop else None
-        return {"ok": True, "mxc": mxc, "res": res}
+        return {"ok": bool(res.get("event_id")), "mxc": mxc, "res": res}
 
     def send_text_sync(self, room_id: str, text: str, reply_to: str = "", markdown: bool = True) -> dict:
         self._ensure_login_sync()
@@ -250,7 +251,7 @@ class MatrixClient:
                 timeout_s=15.0,
             )
             if last_res.get("event_id"):
-                self._sent_event_ids.append(str(last_res["event_id"]))
+                self.react.store.record_sent(f"mx_room_{room_id}", str(last_res["event_id"]))
 
         if text_only:
             txn = f"fm_{uuid.uuid4().hex[:12]}"
@@ -269,8 +270,17 @@ class MatrixClient:
                 timeout_s=15.0,
             )
             if last_res.get("event_id"):
-                self._sent_event_ids.append(str(last_res["event_id"]))
+                self.react.store.record_sent(f"mx_room_{room_id}", str(last_res["event_id"]))
         return last_res
+
+    def send_literal_sync(self, room_id: str, text: str, txn: str) -> bool:
+        self._ensure_login_sync()
+        path = f"/_matrix/client/v3/rooms/{quote(room_id, safe='')}/send/m.room.message/{quote(txn, safe='')}"
+        result = self._api_sync("PUT", path, {"msgtype": "m.text", "body": text}, timeout_s=15.0)
+        message_id = str(result.get("event_id") or "")
+        if message_id:
+            self.react.store.record_sent(f"mx_room_{room_id}", message_id)
+        return bool(message_id)
 
     def is_claimed_room(self, room_id: str) -> bool:
         if not self.cfg.matrix_enabled:
@@ -416,7 +426,7 @@ class MatrixClient:
         content = evt.get("content") if isinstance(evt.get("content"), dict) else {}
         msgtype = str(content.get("msgtype") or "")
         is_direct = room_id in {str(x).strip() for x in self.cfg.matrix_direct_rooms if str(x).strip()}
-        if msgtype == "m.image" and is_direct:
+        if msgtype == "m.image" and is_direct and room_online(self.react.store, f"mx_room_{room_id}"):
             return True, "请看一下这张图片内容", self._is_owner_sender(sender), eid
         if msgtype != "m.text":
             return False, "", False, ""
@@ -425,10 +435,19 @@ class MatrixClient:
             return False, "", False, ""
 
         is_owner = self._is_owner_sender(sender)
-        is_direct = room_id in {str(x).strip() for x in self.cfg.matrix_direct_rooms if str(x).strip()}
-        if is_direct:
-            return True, body, is_owner, eid
-
+        management_owner = sender in self.cfg.matrix_superusers
+        command_text = body.replace(bot_id, "").strip() if bot_id else body
+        if is_bang_command(command_text):
+            evt["_fm_ignored_bang"] = True
+            return False, "", False, ""
+        command = chat_command(command_text)
+        if command is not None:
+            evt["_fm_admin_command"] = command
+            return True, command_text, management_owner, eid
+        if command_text.startswith("/"):
+            return (True, command_text, True, eid) if management_owner else (False, "", False, "")
+        if not room_online(self.react.store, f"mx_room_{room_id}"):
+            return False, "", False, ""
         # Ignore typical bot/relay prefix replies like "* FM，..." to prevent bot-to-bot loops
         if body.startswith("* ") and any(k in body for k in ("不用", "收到", "没问题", "已忽略")):
             return False, "", False, ""
@@ -440,7 +459,7 @@ class MatrixClient:
         addressed = False
         if bot_id and (bot_id in mentions or bot_id in body):
             addressed = True
-        elif reply_evt and reply_evt in self._sent_event_ids:
+        elif self.react.store.is_bot_reply(f"mx_room_{room_id}", reply_evt):
             # Skip one-word/bot ack replies when replying to FM
             if body not in ("收到", "好", "好的", "ok", "OK", "嗯", "咦") and not body.startswith("* "):
                 addressed = True
@@ -455,17 +474,64 @@ class MatrixClient:
         if not cleaned:
             cleaned = "在呢？" if addressed else ""
 
+        command = typing_quick_command(body, addressed=addressed or is_direct)
+        if command is None and addressed and cleaned != body:
+            command = typing_quick_command(cleaned, addressed=True)
+        if command is not None:
+            evt["_fm_typing_command"] = command
+            return True, cleaned, is_owner, eid
+        if is_direct:
+            return True, body, is_owner, eid
         if addressed:
+            return True, cleaned, is_owner, eid
+        if not mentions and not reply_evt and cleaned == body and self.react.store.get_kv(f"repeat:mx_room_{room_id}") == "1":
+            evt["_fm_repeat_candidate"] = True
             return True, cleaned, is_owner, eid
         if self._gate_pass(cleaned):
             return True, cleaned, is_owner, eid
         return False, "", False, ""
 
-    async def _dispatch(self, room_id: str, sender: str, text: str, is_owner: bool, reply_to: str, img_mxc: str = "") -> None:
+    async def _dispatch(self, room_id: str, sender: str, text: str, is_owner: bool, reply_to: str, img_mxc: str = "", typing_command: dict | None = None, *, admin_command: tuple[str, str] | None = None, repeat_candidate: bool = False, thread_reply: str = "") -> None:
         conv_key = f"mx_room_{room_id}"
-        quick = self.react.try_quick_command(text, conv_key, is_owner, "group", room_id, scope_override=f"matrix:room:{room_id}")
-        if quick is not None:
-            await asyncio.to_thread(self.send_text_sync, room_id, quick, reply_to, True)
+        management_owner = is_owner and sender in self.cfg.matrix_superusers
+        if admin_command is not None or typing_command is not None:
+            async def send(message):
+                result = await asyncio.to_thread(self.send_text_sync, room_id, message, "", False)
+                return str(result.get("event_id") or "")
+
+            async def recall(message_id):
+                path = f"/_matrix/client/v3/rooms/{quote(room_id, safe='')}/redact/{quote(message_id, safe='')}/fm_{uuid.uuid4().hex}"
+                try:
+                    result = await asyncio.to_thread(self._api_sync, "PUT", path, {})
+                except (OSError, RuntimeError):
+                    return False
+                return bool(result.get("event_id"))
+
+            if admin_command is not None:
+                await dispatch_chat_command(admin_command, store=self.react.store, cfg=self.cfg, room=conv_key,
+                                            chat=room_id, is_owner=management_owner,
+                                            group=True, send=send, recall=recall)
+                return
+
+            await dispatch_typing_quick(self.react.tools, typing_command, {
+                "source": "matrix", "chat_kind": "group", "chat_id": room_id,
+                "typing_group_id": self.cfg.matrix_qq_bridges.get(room_id, room_id),
+                "sender_id": sender, "sender_name": self._resolve_sender_name(sender),
+                "is_owner": is_owner, "conv_key": conv_key, "typing_quick": True, "message_id": reply_to,
+            }, send, recall)
+            return
+        if repeat_candidate:
+            repeated = await asyncio.to_thread(repeat_text, self.cfg, self.react.store, conv_key, room_id, sender, text)
+            if repeated:
+                await asyncio.to_thread(self.send_text_sync, room_id, repeated, "", False)
+                return
+            if not await asyncio.to_thread(self._gate_pass, text):
+                return
+
+        quick = await asyncio.to_thread(self.react.try_quick_command, text, conv_key, management_owner, "group", room_id,
+                                        scope_override=f"matrix:room:{room_id}")
+        if quick is not None or (management_owner and text.startswith("/")):
+            await asyncio.to_thread(self.send_text_sync, room_id, quick or "未知快捷指令。", reply_to, True)
             return
 
         data_uris: list[str] = []
@@ -478,33 +544,37 @@ class MatrixClient:
             if ack_txt:
                 self.send_text_sync(room_id, ack_txt, reply_to, True)
 
-        res = await asyncio.to_thread(
-            self.react.run,
-            text,
-            conv_key,
-            is_owner,
-            "matrix",
-            10,
-            "smart",
-            "",
-            False,
-            "group",
-            room_id,
-            sender,
-            None,
-            _pre_ack,
-            data_uris,
-            "主人 Fixmood(Fix哥)" if is_owner else self._resolve_sender_name(sender),
-        )
-        ans = str(res.get("answer") or "").strip()
-        is_hl = bool(res.get("humanlike", False))
-        chunks = format_reply(ans, is_hl=is_hl, platform="matrix")
-        for idx, chunk in enumerate(chunks):
-            await asyncio.to_thread(self.send_text_sync, room_id, chunk, reply_to if idx == 0 else "", True)
-            if idx + 1 < len(chunks):
-                await asyncio.sleep(0.35)
-        if ans:
-            self.react.store.add_room_log(conv_key, self.cfg.matrix_bot_id or '@fm', 'FM', ans)
+        async with self.react.store.group_run(conv_key):
+            with self.react.store.conversation_thread(conv_key, sender, thread_reply):
+                res = await asyncio.to_thread(
+                    self.react.run,
+                    text,
+                    conv_key,
+                    is_owner,
+                    "matrix",
+                    10,
+                    "smart",
+                    "",
+                    False,
+                    "group",
+                    room_id,
+                    sender,
+                    None,
+                    _pre_ack,
+                    data_uris,
+                    "主人 Fixmood(Fix哥)" if is_owner else self._resolve_sender_name(sender),
+                )
+                if res.get("cancelled"):
+                    return
+                ans = str(res.get("answer") or "").strip()
+                is_hl = bool(res.get("humanlike", False))
+                chunks = format_reply(ans, is_hl=is_hl, platform="matrix")
+                for idx, chunk in enumerate(chunks):
+                    await asyncio.to_thread(self.send_text_sync, room_id, chunk, reply_to if idx == 0 else "", True)
+                    if idx + 1 < len(chunks):
+                        await asyncio.sleep(0.35)
+                if ans:
+                    self.react.store.add_room_log(conv_key, self.cfg.matrix_bot_id or '@fm', 'FM', ans)
         await self._mirror_to_qq(room_id, sender, ans, is_hl)
 
     def _download_mxc_sync(self, mxc_url: str) -> bytes | None:
@@ -628,8 +698,14 @@ class MatrixClient:
                             sender_now = str((evt or {}).get("sender") or "")
                             content_now = (evt or {}).get("content") if isinstance((evt or {}).get("content"), dict) else {}
                             mtype_now = str(content_now.get("msgtype") or "")
+                            command = evt.get("_fm_typing_command")
+                            admin = evt.get("_fm_admin_command")
+                            repeat = bool(evt.get("_fm_repeat_candidate"))
                             if (
-                                self.is_claimed_room(room_id)
+                                command is None and admin is None and not repeat and not (is_owner and txt.startswith("/"))
+                                and not evt.get("_fm_ignored_bang")
+                                and room_online(self.react.store, f"mx_room_{room_id}")
+                                and self.is_claimed_room(room_id)
                                 and str((evt or {}).get("type") or "") == "m.room.message"
                                 and mtype_now in ("m.text", "m.image")
                                 and int((evt or {}).get("origin_server_ts") or 0) >= self._start_ms - 5000
@@ -644,7 +720,13 @@ class MatrixClient:
                                 img_mxc = str(c_now.get("url") or "") if str(c_now.get("msgtype") or "") == "m.image" else self._event_images.get(rep_eid, "")
                                 q_info = self._event_texts.get(rep_eid) if rep_eid else None
                                 txt_in = f"[引用 {q_info[0]} 的消息：{q_info[1]}]\n{txt}" if (q_info and q_info[1]) else txt
-                                asyncio.create_task(self._dispatch(room_id, sender_now, txt_in, is_owner, eid, img_mxc))
+                                args = (room_id, sender_now, txt_in, is_owner, eid, img_mxc)
+                                if command is not None or admin is not None or repeat or (is_owner and txt.startswith("/")):
+                                    asyncio.create_task(self._dispatch(room_id, sender_now, txt, is_owner, eid, img_mxc,
+                                                                       typing_command=command, admin_command=admin, repeat_candidate=repeat))
+                                else:
+                                    options = {"thread_reply": rep_eid} if rep_eid else {}
+                                    asyncio.create_task(self._dispatch(*args, **options))
             except Exception as exc:
                 msg = str(exc)
                 if "401" in msg or "M_UNKNOWN_TOKEN" in msg:

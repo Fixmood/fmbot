@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import time
+from contextvars import ContextVar
+from functools import wraps
 from typing import TYPE_CHECKING, Callable
 
 import re
@@ -14,6 +16,51 @@ if TYPE_CHECKING:
     from .tools import ToolRegistry
 
 HEAVY_PRE_ACK_TOOLS = {"web_browse", "web_search", "ai_draw", "qzone_publish", "forge_skill", "douyin_inspect", "bili_search", "world_where", "world_go", "code_exec"}
+
+_SMALL_TALK = re.compile(r"(?:你好(?:呀|啊|吗)?|在吗|早(?:安|上好)?|晚安|午安|晚上好|谢谢(?:你)?|多谢|不客气|哈哈+|好(?:的|呀|哒)?|嗯+|收到|hello|hi|thanks)[\s!！?？。~～]*", re.IGNORECASE)
+_INTENT_TOOLS = (
+    (r"文库|发文|跟打|赛文|字库|555|虎杯|锦标赛|极速杯|成绩曲线", {"typing_domain"}),
+    (r"编程|工程|仓库|单测|代码|codex|github|git\b", {"project_manage", "code_exec", "code_git", "workspace_read", "workspace_write", "run_python", "run_shell"}),
+    (r"搜(?:一下|索)|上网|网页|联网|https?://", {"web_search", "web_browse", "douyin_inspect"}),
+    (r"生图|画(?:一|个|张|图)|插画", {"ai_draw"}),
+    (r"语音|配音|朗读", {"audio_generate"}),
+    (r"哔哩哔哩|b站|bilibili|抖音|douyin", {"bili_hot", "bili_search", "douyin_hot", "douyin_inspect"}),
+    (r"漫游|足迹|你在哪|去哪里", {"world_where", "world_go"}),
+    (r"名片赞|点赞|发(?:一条)?说说|qq空间|qzone", {"qq_like_max", "qzone_read", "qzone_publish", "qzone_interact"}),
+    (r"记住|记忆|聊天记录|知识库|谁说过|以前.*说", {"chat_search", "chat_log", "memory_search", "memory_save", "sender_memory"}),
+    (r"盯梢|长期目标|巡检", {"goal_list", "goal_add", "goal_complete"}),
+    (r"提醒|定时|倒计时|闹钟|remind|schedule", {"schedule"}),
+    (r"造.*工具|自造|升级.*技能|自我改进", {"forge_skill", "improve_skill", "self_improve", "list_custom_skills", "run_python"}),
+)
+_CONTEXT_TOOLS = {"chat_log", "chat_search", "memory_search", "qq_member_info", "relay_message"}
+
+
+def select_tool_schemas(text: str, schemas: list[dict], *, has_images: bool = False) -> list[dict]:
+    if not has_images and _SMALL_TALK.fullmatch(text.strip()):
+        return []
+    selected = set()
+    for pattern, names in _INTENT_TOOLS:
+        if re.search(pattern, text, re.IGNORECASE):
+            selected.update(names)
+    if not selected or has_images:
+        return schemas
+    return [schema for schema in schemas if schema["function"]["name"] in selected | _CONTEXT_TOOLS]
+
+
+_STOP_SIGNAL = ContextVar("fmbot_agent_stop", default=None)
+
+
+def _tracked_agent(run):
+    @wraps(run)
+    def tracked(self, user_text, conv_key="api_default", *args, **kwargs):
+        with self.store.agent_run(conv_key) as stop:
+            token = _STOP_SIGNAL.set(stop)
+            try:
+                return run(self, user_text, conv_key, *args, **kwargs)
+            finally:
+                _STOP_SIGNAL.reset(token)
+    return tracked
+
 
 SYSTEM_BASE = """你是 FM（20岁左右性格偏甜、聪明灵动又极度靠谱的女生，也是 Fix哥 的私人专属搭档与得力副手）。
 
@@ -101,8 +148,7 @@ class ReactEngine:
         if not is_owner or not raw:
             return None
         if raw in ("/reset", "重置对话", "清空记忆"):
-            with self.store._lock, self.store._conn() as c:
-                c.execute("DELETE FROM messages WHERE conv_key=?", (conv_key,))
+            self.store.reset_conversation(conv_key)
             return "好嘞，当前会话上下文已清空"
         if raw in ("开启拟人模式", "打开拟人模式", "拟人模式开启"):
             r = self.humanlike.set_enabled(chat_kind, chat_id, True, scope_override=scope_override)
@@ -111,7 +157,11 @@ class ReactEngine:
             r = self.humanlike.set_enabled(chat_kind, chat_id, False, scope_override=scope_override)
             return "已切回标准助手模式，后台同步已关闭拟人。" if r.get("ok") else f"切换失败：{r.get('error')}"
         if raw == "/stop":
+            stopped = self.store.stop_agents(conv_key)
             sr = self.tools.coder.stop_active()
+            if stopped:
+                suffix = "，并终止了编程子进程" if sr.get("ok") else ""
+                return f"已请求停止当前会话的 {stopped} 个 Agent 任务{suffix}。"
             return f"已终止编程任务：{sr.get('stopped')}" if sr.get("ok") else str(sr.get("error") or "没有正在运行的任务")
         if raw == "/project" or raw.startswith("/project "):
             arg = raw[len("/project"):].strip()
@@ -142,14 +192,15 @@ class ReactEngine:
             aid = raw.split(None, 1)[1].strip()
             dec = self.store.decide_approval(aid, approve)
             if not dec:
-                return f"未找到审批单 `{aid}`"
+                return f"未找到待处理的审批单 `{aid}`，或该单已处理。"
             if not approve:
                 return f"已拒绝审批单 `{aid}`（{dec.get('title')}）"
             kind = dec.get("kind")
             payload = dec.get("payload") or {}
             if kind == "code_action":
                 out = self.tools.coder.execute_approved_action(payload)
-                return f"已批准并执行 `{aid}`：\n{out.get('output') or out.get('error') or out}"
+                status = "已批准并执行" if out.get("ok") else "已批准，执行失败"
+                return f"{status} `{aid}`：\n{out.get('output') or out.get('error') or out}"
             if kind == "forge_skill":
                 res = self.tools.forge.save_skill(
                     str(payload.get("name") or ""),
@@ -182,6 +233,7 @@ class ReactEngine:
                 return f"已切换主模型源为：{label}"
         return None
 
+    @_tracked_agent
     def run(
         self,
         user_text: str,
@@ -203,7 +255,10 @@ class ReactEngine:
         t0 = time.time()
         eff_cid = chat_id or (conv_key.split("_")[-1] if "_" in conv_key else "")
         is_hl = is_humanlike_override if is_humanlike_override is not None else self.humanlike.is_enabled(chat_kind, eff_cid)
-        history = self.store.recent_messages(conv_key, limit=12)
+        thread = self.store.current_thread(conv_key)
+        history = self.store.recent_messages(thread or conv_key, limit=32 if thread else 12)
+        stop = _STOP_SIGNAL.get()
+        cancelled = {"ok": False, "cancelled": True, "answer": ""}
         plat = "matrix" if (source or "").lower() in ("matrix", "mx") else "qq"
         sys_txt = self._build_system_prompt(is_owner, chat_kind, eff_cid, sender_id, user_text, is_hl, extra_ctx=extra_ctx, platform=plat, conv_key=conv_key, sender_name=sender_name)
         messages: list[dict] = [{"role": "system", "content": sys_txt}]
@@ -224,9 +279,16 @@ class ReactEngine:
         final_answer = ""
         pre_ack_sent = False
 
+        tool_schemas = select_tool_schemas(
+            user_text, self.tools.openai_schemas(is_owner=is_owner), has_images=bool(imgs),
+        )
+        visible_tools = {schema["function"]["name"] for schema in tool_schemas}
         for turn in range(1, max(1, int(max_turns)) + 1):
-            tool_schemas = self.tools.openai_schemas(is_owner=is_owner)
+            if stop.is_set():
+                return cancelled
             resp = self.llm.chat(messages, tools=tool_schemas, tier=tier)
+            if stop.is_set():
+                return cancelled
             if not resp.get("ok"):
                 final_answer = f"模型调用暂不可用：{resp.get('error') or 'unknown error'}"
                 steps_trace.append({"turn": turn, "error": resp.get("error")})
@@ -240,10 +302,10 @@ class ReactEngine:
                 final_answer = content or "已完成。"
                 break
 
-            if not pre_ack_sent and pre_ack_cb is not None and any(tc["name"] in HEAVY_PRE_ACK_TOOLS for tc in tool_calls):
+            if not pre_ack_sent and pre_ack_cb is not None and any(tc["name"] in HEAVY_PRE_ACK_TOOLS & visible_tools for tc in tool_calls):
                 pre_ack_sent = True
                 try:
-                    tname0 = tool_calls[0]["name"]
+                    tname0 = next(tc["name"] for tc in tool_calls if tc["name"] in HEAVY_PRE_ACK_TOOLS & visible_tools)
                     ack_msg = {
                         "ai_draw": "我这就给你画一下，稍等",
                         "qzone_publish": "好嘞我去写条说说发上去",
@@ -273,6 +335,8 @@ class ReactEngine:
             })
 
             for tc in tool_calls:
+                if stop.is_set():
+                    return cancelled
                 tname = tc["name"]
                 targs = tc["arguments"]
                 tres = self.tools.execute(
@@ -288,7 +352,7 @@ class ReactEngine:
                         "sender_id": sender_id,
                         "sender_name": sender_name,
                     },
-                )
+                ) if tname in visible_tools else {"ok": False, "error": "Tool not available for this request"}
                 steps_trace.append({
                     "turn": turn,
                     "tool": tname,
@@ -305,10 +369,11 @@ class ReactEngine:
         else:
             final_answer = content or "已达到单轮最大自主思考步数限制。"
 
+        if stop.is_set():
+            return cancelled
         final_answer = self.vault.redact(final_answer)
         dur_ms = int((time.time() - t0) * 1000)
-        self.store.add_message(conv_key, sender_id or ("owner" if is_owner else "user"), "user", user_text)
-        self.store.add_message(conv_key, "fmbot", "assistant", final_answer)
+        self.store.record_turn(conv_key, sender_id or ("owner" if is_owner else "user"), user_text, final_answer)
         trace_id = self.store.record_trace(source, conv_key, user_text, steps_trace, final_answer, provider_used, dur_ms)
         return {
             "ok": True,
