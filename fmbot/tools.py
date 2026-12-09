@@ -685,6 +685,10 @@ class ToolRegistry:
                     return last
                 msg = f"{last.get('message') or ''} {last.get('wording') or ''} {last.get('error') or ''}"
                 if attempt == 0 and ("-3000" in msg or "请先登录" in msg or last.get("status") == "failed"):
+                    try:
+                        self._call_onebot("get_cookies", {"domain": "qzone.qq.com"})
+                    except Exception:
+                        pass
                     _time.sleep(2.0)
                     continue
                 break
@@ -710,12 +714,12 @@ class ToolRegistry:
                 p: dict = {"tid": tid}
                 if uid_s:
                     p["target_uin"] = int(uid_s)
-                return self._call_onebot("like_qzone", p)
+                return _call_onebot_qzone("like_qzone", p)
             if act == "comment":
                 p = {"tid": tid, "content": str(a.get("content") or "")}
                 if uid_s:
                     p["target_uin"] = int(uid_s)
-                return self._call_onebot("comment_qzone", p)
+                return _call_onebot_qzone("comment_qzone", p)
             if act == "delete":
                 return self._call_onebot("delete_qzone", {"tid": tid})
             return {"ok": False, "error": f"unsupported action: {act}"}
