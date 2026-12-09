@@ -5,6 +5,9 @@ import json
 import re
 import time
 from pathlib import Path
+from tempfile import NamedTemporaryFile
+from threading import Lock
+from uuid import uuid4
 
 from .sandbox import _check_code_safety, run_python_sandbox
 
@@ -15,6 +18,8 @@ class SkillForge:
         self.workspace = Path(workspace)
         self.skills_dir.mkdir(parents=True, exist_ok=True)
         self.workspace.mkdir(parents=True, exist_ok=True)
+        self._reflections_file = self.workspace / "self_improvements.jsonl"
+        self._reflections_lock = Lock()
 
     @staticmethod
     def valid_name(name: str) -> bool:
@@ -112,23 +117,58 @@ class SkillForge:
         if not clean:
             return {"ok": False, "error": "lesson cannot be empty"}
         entry = {
-            "id": f"ref_{int(time.time() * 1000)}",
+            "id": f"ref_{uuid4().hex}",
             "category": (category or "workflow").strip()[:32],
             "skill_name": (skill_name or "").strip()[:48],
             "lesson": clean,
             "created_at": time.time(),
         }
-        rf = self.workspace / "self_improvements.jsonl"
-        with rf.open("a", encoding="utf-8") as fh:
+        with self._reflections_lock, self._reflections_file.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
         return {"ok": True, "entry": entry}
 
+    def delete_reflection(self, entry_id: str) -> dict:
+        if not entry_id:
+            return {"ok": False, "error": "id cannot be empty"}
+        with self._reflections_lock:
+            try:
+                lines = self._reflections_file.read_bytes().splitlines(keepends=True)
+            except FileNotFoundError:
+                lines = []
+            for index, line in enumerate(lines):
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(entry, dict) and entry.get("id") == entry_id:
+                    del lines[index]
+                    break
+            else:
+                return {"ok": False, "error": f"unknown reflection: {entry_id}"}
+
+            temp_file = NamedTemporaryFile(dir=self.workspace, delete=False)
+            temp_path = Path(temp_file.name)
+            try:
+                with temp_file:
+                    temp_file.writelines(lines)
+                temp_path.replace(self._reflections_file)
+            finally:
+                temp_path.unlink(missing_ok=True)
+        return {"ok": True, "deleted": True, "id": entry_id}
+
+    def clear_reflections(self) -> dict:
+        with self._reflections_lock:
+            self._reflections_file.unlink(missing_ok=True)
+        return {"ok": True, "cleared": True}
+
     def recent_reflections(self, limit: int = 8) -> list[dict]:
-        rf = self.workspace / "self_improvements.jsonl"
-        if not rf.is_file():
-            return []
+        with self._reflections_lock:
+            try:
+                contents = self._reflections_file.read_text(encoding="utf-8", errors="ignore")
+            except FileNotFoundError:
+                return []
         out: list[dict] = []
-        for ln in rf.read_text(encoding="utf-8", errors="ignore").splitlines():
+        for ln in contents.splitlines():
             ln = ln.strip()
             if not ln:
                 continue

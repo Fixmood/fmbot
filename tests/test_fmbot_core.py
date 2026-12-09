@@ -254,6 +254,48 @@ def test_self_improve_and_skill_upgrade(tmp_path: Path):
     refs = forge.recent_reflections(5)
     assert any("ping_tool" in item["lesson"] for item in refs)
 
+    cleared = tools.execute("self_improve", {"action": "clear"}, {"is_owner": True})
+    assert cleared == {"ok": True, "cleared": True}
+    assert forge.recent_reflections(5) == []
+    assert forge.get_skill("ping_tool")["version"] == 2
+
+
+def test_self_improve_delete_and_clear_reflections(tmp_path: Path):
+    forge = SkillForge(tmp_path / "skills", tmp_path / "ws")
+    tools = ToolRegistry(BotConfig(), CredentialVault(), StateStore(tmp_path / "imp.db"), forge)
+    owner = {"is_owner": True}
+    schema = next(s["function"] for s in tools.openai_schemas(is_owner=True) if s["function"]["name"] == "self_improve")
+    properties = schema["parameters"]["properties"]
+    assert {"delete", "clear"} <= set(properties["action"]["enum"])
+    assert properties["id"]["type"] == "string"
+
+    legacy = {"id": "ref_1710000000000", "lesson": "旧版记录"}
+    log = forge.workspace / "self_improvements.jsonl"
+    log.write_text(json.dumps(legacy) + "\ninvalid json\n", encoding="utf-8")
+    entries = [
+        tools.execute("self_improve", {"action": "record", "lesson": f"经验 {i}"}, owner)["entry"]
+        for i in range(13)
+    ]
+    assert len({entry["id"] for entry in entries}) == 13
+    original = log.read_bytes()
+    assert not tools.execute("self_improve", {"action": "delete"}, owner)["ok"]
+    assert not tools.execute("self_improve", {"action": "delete", "id": "missing"}, owner)["ok"]
+    assert not tools.execute("self_improve", {"action": "delete", "id": legacy["id"]})["ok"]
+    assert not tools.execute("self_improve", {"action": "clear"})["ok"]
+    assert log.read_bytes() == original
+
+    deleted = tools.execute("self_improve", {"action": "delete", "id": legacy["id"]}, owner)
+    assert deleted == {"ok": True, "deleted": True, "id": legacy["id"]}
+    assert forge.recent_reflections(20) == entries
+    assert b"invalid json\n" in log.read_bytes()
+    assert not tools.execute("self_improve", {"action": "delete", "id": legacy["id"]}, owner)["ok"]
+
+    for _ in range(2):
+        assert tools.execute("self_improve", {"action": "clear"}, owner) == {"ok": True, "cleared": True}
+        assert tools.execute("self_improve", {"action": "list"}, owner)["reflections"] == []
+    fresh = tools.execute("self_improve", {"action": "record", "lesson": "清空后的经验"}, owner)
+    assert forge.recent_reflections() == [fresh["entry"]]
+
 
 def test_matrix_to_qq_bridge_mirror_and_echo_guard(tmp_path: Path):
     import asyncio

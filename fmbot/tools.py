@@ -206,6 +206,10 @@ class ToolRegistry:
                 category=str(args.get("category") or "workflow"),
                 skill_name=str(args.get("skill_name") or ""),
             )
+        if act == "delete":
+            return self.forge.delete_reflection(str(args.get("id") or "").strip())
+        if act == "clear":
+            return self.forge.clear_reflections()
         if act == "inspect_skill":
             sname = str(args.get("skill_name") or "").strip()
             sk = self.forge.get_skill(sname)
@@ -344,11 +348,12 @@ class ToolRegistry:
         )
         self.register(
             "self_improve",
-            "自我改进与进化记录（action=record 记录刚学到的避坑经验/用户纠偏/技巧，list 查看最近自我改进记录与自造技能，inspect_skill 查看某已有技能源码以便修复升级）。",
+            "自我改进与进化记录（record 记录避坑经验、用户纠偏或技巧，list 查看最近记录与自造技能，delete 按 ID 删除单条记录，clear 清空全部记录，inspect_skill 查看已有技能源码）。",
             {
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["record", "list", "inspect_skill"]},
+                    "action": {"type": "string", "enum": ["record", "list", "inspect_skill", "delete", "clear"]},
+                    "id": {"type": "string", "description": "action=delete 时填写进化经验记录的 ID"},
                     "lesson": {"type": "string", "description": "action=record 时填写提炼后的规则或避坑经验"},
                     "category": {"type": "string", "enum": ["tool_fix", "preference", "workflow"], "default": "workflow"},
                     "skill_name": {"type": "string", "description": "可选：关联的自定义技能名"},
