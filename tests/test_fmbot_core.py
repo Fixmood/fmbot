@@ -912,3 +912,68 @@ def test_code_agent_workspaces_and_approval_flow(tmp_path):
     # 5. 非主人无法调用云端工程工具
     deny = tools.execute("code_exec", {"prompt": "hi"}, ctx={"is_owner": False})
     assert deny["ok"] is False and "owner" in deny["error"]
+
+
+def test_unaddressed_group_like_and_qzone_retry(tmp_path):
+    import asyncio
+    from fmbot.config import BotConfig, CredentialVault
+    from fmbot.llm import LLMRouter
+    from fmbot.onebot import OneBotClient, _is_pure_like_request
+    from fmbot.react import ReactEngine
+    from fmbot.skill_forge import SkillForge
+    from fmbot.store import StateStore
+    from fmbot.tools import ToolRegistry
+
+    # 1. 识别求赞短语，同时放行普通文字
+    assert _is_pure_like_request("赞我") is True
+    assert _is_pure_like_request("帮我点个赞！") is True
+    assert _is_pure_like_request("赞") is False
+    assert _is_pure_like_request("今天天气真不错大家点个赞") is False
+
+    cfg = BotConfig(active_groups=["906230260"], owner_ids=["2822751355"], bot_qq="3471095459")
+    store = StateStore(tmp_path / "fmbot.db")
+    tools = ToolRegistry(cfg, CredentialVault(), store, SkillForge(tmp_path / "sk", tmp_path / "ws"))
+    sent_actions = []
+    qzone_attempts = {"n": 0}
+
+    def fake_onebot(action, params):
+        sent_actions.append((action, params))
+        if action == "get_friend_list":
+            return {"status": "ok", "retcode": 0, "data": []}
+        if action == "send_like":
+            return {"status": "ok", "retcode": 0}
+        if action == "get_qzone_msg_list":
+            qzone_attempts["n"] += 1
+            if qzone_attempts["n"] == 1:
+                return {"status": "failed", "retcode": -3000, "message": "请先登录空间"}
+            return {"status": "ok", "retcode": 0, "data": {"total": 1, "msglist": [{"tid": "t1"}]}}
+        return {"status": "ok", "retcode": 0}
+
+    tools.ws_action = fake_onebot
+    # Qzone -3000 自动重试一次并成功
+    qz = tools.execute("qzone_read", {"mode": "msg_list", "limit": 1}, ctx={"is_owner": False})
+    assert qz["status"] == "ok" and qzone_attempts["n"] == 2
+
+    # 群友不 @FM 只发「赞我」即可直通秒赞
+    ob = OneBotClient(cfg, CredentialVault(), ReactEngine(cfg, CredentialVault(), store, LLMRouter(cfg, CredentialVault()), tools))
+    replied = []
+
+    async def fake_send_chunks(mtype, tid, chunks):
+        replied.append((mtype, tid, chunks))
+
+    ob._send_reply_chunks = fake_send_chunks  # type: ignore[method-assign]
+    evt = {"post_type": "message", "message_type": "group", "group_id": 906230260, "user_id": 1234567, "sender": {"nickname": "路人"}, "raw_message": "赞我", "message": "赞我"}
+    ok, txt, _, _ = ob._should_handle(evt)
+    assert ok is True and evt.get("_fm_fast_like") is True
+    asyncio.run(ob._dispatch(evt, txt, False, []))
+    like_calls = [p for act, p in sent_actions if act == "send_like"]
+    assert sum(int(p["times"]) for p in like_calls) == 50
+    assert any("50 个名片赞" in c for _, _, ch in replied for c in ch)
+
+    # 当日同人无 @ 再次发「赞我」不重复刷屏
+    replied.clear()
+    evt2 = dict(evt)
+    ok2, txt2, _, _ = ob._should_handle(evt2)
+    assert ok2 is True
+    asyncio.run(ob._dispatch(evt2, txt2, False, []))
+    assert replied == []

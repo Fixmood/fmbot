@@ -676,15 +676,29 @@ class ToolRegistry:
                 timeout_s=90.0,
             )
 
+        def _call_onebot_qzone(action: str, params: dict) -> dict:
+            import time as _time
+            last: dict = {}
+            for attempt in range(2):
+                last = self._call_onebot(action, params)
+                if isinstance(last, dict) and last.get("status") == "ok" and int(last.get("retcode") or 0) == 0:
+                    return last
+                msg = f"{last.get('message') or ''} {last.get('wording') or ''} {last.get('error') or ''}"
+                if attempt == 0 and ("-3000" in msg or "请先登录" in msg or last.get("status") == "failed"):
+                    _time.sleep(2.0)
+                    continue
+                break
+            return last
+
         def _qzone_read(a: dict, _c: dict) -> dict:
             uid_s = re.sub(r"[^0-9]", "", str(a.get("target_uin") or ""))
             lim = max(1, min(15, int(a.get("limit") or 6)))
             if not uid_s and str(a.get("mode") or "") == "feeds":
-                return self._call_onebot("get_qzone_feeds", {"page_num": 1, "count": lim})
-            params: dict = {"page_num": 1, "count": lim}
+                return _call_onebot_qzone("get_qzone_feeds", {"page_num": 1, "count": lim})
+            params: dict = {"pos": 0, "num": lim}
             if uid_s:
                 params["target_uin"] = int(uid_s)
-            return self._call_onebot("get_qzone_msg_list", params)
+            return _call_onebot_qzone("get_qzone_msg_list", params)
 
         def _qzone_interact(a: dict, _c: dict) -> dict:
             act = str(a.get("action") or "like").strip().lower()
