@@ -32,12 +32,11 @@ def test_durable_reminders_deliver_to_origin_and_recheck_whitelist(tmp_path, mon
     qq = {"source": "qq", "chat_kind": "group", "chat_id": "90001", "sender_id": "20001"}
     mx = {"source": "matrix", "chat_kind": "group", "chat_id": "!room:test", "sender_id": "@reader:test"}
     request = {"op": "create", "delay_seconds": 1, "prompt": "[image] https://example.test/p.png"}
-    qq_id = tools.execute("schedule", request, qq)["schedule_id"]
-    mx_id = tools.execute("schedule", request, mx)["schedule_id"]
-    assert tools.execute("schedule", {"op": "list"}, qq)["reminders"][0]["schedule_id"] == qq_id
-    assert not tools.execute("schedule", {"op": "delete", "schedule_id": qq_id}, {**qq, "sender_id": "20002"})["ok"]
-    assert not tools.execute("schedule", request, {**qq, "chat_kind": "private", "chat_id": "20002"})["ok"]
-    held = tools.execute("schedule", request, {**qq, "chat_id": "90002"})["schedule_id"]
+    assert not tools.execute("schedule", request, qq)["ok"]
+    assert not tools.execute("schedule", request, mx)["ok"]
+    store.schedule("qq_group_90001", qq["sender_id"], request)
+    mx_id = store.schedule("mx_room_!room:test", mx["sender_id"], request)["schedule_id"]
+    held = store.schedule("qq_group_90002", qq["sender_id"], request)["schedule_id"]
     with store._conn() as conn:
         conn.execute("UPDATE reminders SET due_at=1,ready_at=1")
 
@@ -195,7 +194,8 @@ def test_scheduled_agent_runs_in_origin_only_once_on_delivery_retry(tmp_path, mo
     scope = {"source": "qq", "chat_kind": "group", "chat_id": "90001", "sender_id": "20001"}
     args = {"op": "create", "delay_seconds": 1, "prompt": "查一查待办", "mode": "agent"}
     assert not tools.execute("schedule", args, scope)["ok"]
-    assert tools.execute("schedule", args, {**scope, "is_owner": True})["ok"]
+    assert not tools.execute("schedule", args, {**scope, "is_owner": True})["ok"]
+    assert store.schedule("qq_group_90001", scope["sender_id"], args)["ok"]
     with store._conn() as conn:
         conn.execute("UPDATE reminders SET due_at=1,ready_at=1")
     now = [time.time()]

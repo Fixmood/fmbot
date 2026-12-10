@@ -15,7 +15,7 @@ from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-from .chat_commands import chat_command, dispatch_chat_command, halt_task, is_bang_command, registered_trigger, repeat_text, room_online, task_halt, progress_request, task_progress
+from .chat_commands import chat_command, dispatch_chat_command, halt_task, registered_trigger, repeat_text, room_online, task_halt, progress_request, task_progress
 from .chat_control import decode_huma, deletion_match, fix_codes, guarded_bot, huma_annotation
 from .config import BotConfig, CredentialVault
 from .persona import format_qq_reply, format_reply
@@ -460,9 +460,6 @@ class MatrixClient:
         is_owner = self._is_owner_sender(sender)
         management_owner = sender in self.cfg.matrix_superusers
         command_text = body.replace(bot_id, "").strip() if bot_id else body
-        if is_bang_command(command_text):
-            evt["_fm_ignored_bang"] = True
-            return False, "", False, ""
         command = chat_command(command_text)
         if command is not None:
             evt["_fm_admin_command"] = command
@@ -470,8 +467,8 @@ class MatrixClient:
         if progress_request(command_text):
             evt["_fm_progress"] = True
             return True, command_text, management_owner, eid
-        if command_text.startswith("/"):
-            return (True, command_text, True, eid) if management_owner else (False, "", False, "")
+        if command_text == "/stop" and management_owner:
+            return True, command_text, True, eid
         if not room_online(self.react.store, f"mx_room_{room_id}"):
             return False, "", False, ""
         if body == "fix":
@@ -803,7 +800,6 @@ class MatrixClient:
                             progress = bool(evt.get("_fm_progress"))
                             if (
                                 command is None and admin is None and not repeat and not halt and not progress and not (is_owner and txt.startswith("/"))
-                                and not evt.get("_fm_ignored_bang")
                                 and room_online(self.react.store, f"mx_room_{room_id}")
                                 and self.is_claimed_room(room_id)
                                 and str((evt or {}).get("type") or "") == "m.room.message"

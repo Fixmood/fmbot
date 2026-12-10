@@ -14,7 +14,7 @@ from urllib.request import Request, urlopen
 import websockets
 
 from .model_management import format_codex_quota
-from .chat_commands import chat_command, dispatch_chat_command, halt_task, is_bang_command, registered_trigger, repeat_text, room_online, task_halt, progress_request, task_progress
+from .chat_commands import chat_command, dispatch_chat_command, halt_task, registered_trigger, repeat_text, room_online, task_halt, progress_request, task_progress
 from .chat_control import decode_huma, deletion_match, fix_codes, guarded_bot, huma_annotation
 from .config import BotConfig, CredentialVault
 import threading
@@ -286,8 +286,6 @@ class OneBotClient:
                         daemon=True,
                     ).start()
         command_text = _CQ_AT_RE.sub("", clean_raw).strip()
-        if is_bang_command(command_text):
-            return False, "", False, []
         if is_owner and online and (
             (mtype == "group" and gid in self.cfg.active_groups) or mtype == "private"
         ) and re.search(r"codex", command_text, re.IGNORECASE) and re.search(
@@ -304,7 +302,7 @@ class OneBotClient:
         if progress_request(command_text):
             evt["_fm_progress"] = True
             return True, command_text, is_owner, []
-        if is_owner and command_text.startswith("/"):
+        if is_owner and command_text == "/stop":
             return True, command_text, is_owner, []
         if not online:
             return False, "", False, []

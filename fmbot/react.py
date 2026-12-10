@@ -39,7 +39,6 @@ _INTENT_TOOLS = (
     (r"名片赞|点赞|发(?:一条)?说说|qq空间|qzone", {"qq_like_max", "qzone_read", "qzone_publish", "qzone_interact"}),
     (r"记住|记忆|聊天记录|知识库|谁说过|以前.*说|人设|回复风格", {"chat_search", "chat_log", "memory_search", "memory_save", "sender_memory", "chat_memory", "chat_persona", "member_style"}),
     (r"盯梢|长期目标|巡检", {"goal_list", "goal_add", "goal_complete"}),
-    (r"提醒|定时|倒计时|闹钟|remind|schedule", {"schedule"}),
     (r"造.*工具|自造|升级.*技能|自我改进", {"forge_skill", "improve_skill", "self_improve", "list_custom_skills", "run_python"}),
 )
 _CONTEXT_TOOLS = {"chat_log", "chat_search", "memory_search", "qq_member_info", "relay_message"}

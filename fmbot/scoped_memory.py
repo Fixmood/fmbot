@@ -36,6 +36,19 @@ def scope_paths(ctx: dict, kind: str) -> list[Path]:
                 paths.append(Path("matrix", kind, f"{sender}.md"))
             return paths
         return []
+    if kind == "chat" and chat_kind == "group":
+        bridges = ctx.get("memory_bridges", {})
+        group = bridges.get(chat, "") if matrix else chat
+        if _qq_id(group):
+            rooms = [room for room, qq in bridges.items() if qq == group]
+            if rooms:
+                qq_ctx = {**ctx, "source": "qq", "chat_id": group, "memory_bridges": {},
+                          "legacy_chat_ambiguous": group in ctx.get("memory_active_users", ())}
+                paths = [Path("shared", "chat", f"{group}.md"), *scope_paths(qq_ctx, kind)]
+                for room in rooms:
+                    room_ctx = {**ctx, "source": "matrix", "chat_id": room, "memory_bridges": {}}
+                    paths.extend(scope_paths(room_ctx, kind))
+                return list(dict.fromkeys(paths))
     if matrix:
         if not re.fullmatch(r"![^:/\s]+:[^/\s]+", chat):
             return []
@@ -56,7 +69,10 @@ def scope_paths(ctx: dict, kind: str) -> list[Path]:
 
 def memory_context(cfg, ctx: dict) -> dict:
     # Old QQ filenames omitted group/private type. Prefer isolation for overlapping IDs.
-    return {**ctx, "legacy_chat_ambiguous": str(ctx.get("chat_id") or "") in cfg.active_users}
+    return {**ctx, "legacy_chat_ambiguous": str(ctx.get("chat_id") or "") in cfg.active_users,
+            "memory_active_users": cfg.active_users,
+            "memory_bridges": {room: group for room, group in cfg.matrix_qq_bridges.items()
+                               if room not in cfg.matrix_direct_rooms}}
 
 
 def _safe_path(root: Path | str, relative: Path) -> Path:
@@ -69,14 +85,19 @@ def _safe_path(root: Path | str, relative: Path) -> Path:
     return path
 
 
-def read_memory(root: Path | str, paths: list[Path], limit: int = 8000) -> str:
-    for relative in paths:
+def read_memory(root: Path | str, paths: list[Path], limit: int = 8000, *, combine: bool = False) -> str:
+    chunks = []
+    for index, relative in enumerate(paths):
         try:
             with _safe_path(root, relative).open(encoding="utf-8", errors="replace") as file:
-                return file.read(limit).strip()
+                content = file.read(limit).strip()
+                if not combine or index == 0:
+                    return content
+                if content and content not in chunks:
+                    chunks.append(content)
         except (OSError, ValueError):
             continue
-    return ""
+    return "\n".join(chunks)[:limit]
 
 
 def write_memory(root: Path | str, relative: Path, content: str) -> None:
@@ -99,7 +120,9 @@ def search_memory(root: Path | str, ctx: dict, query: str) -> list[dict]:
               for i in range(len(word) - 2)}
     hits = []
     for kind in ("chat", "sender"):
-        for line in read_memory(root, scope_paths(ctx, kind)).splitlines():
+        paths = scope_paths(ctx, kind)
+        combine = bool(paths and paths[0].parts[0] == "shared")
+        for line in read_memory(root, paths, combine=combine).splitlines():
             score = sum(term in line.casefold() for term in terms)
             if score and line.strip():
                 hits.append({"scope": kind, "score": score, "snippet": line.strip()[:420]})

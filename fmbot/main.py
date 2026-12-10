@@ -41,7 +41,6 @@ async def _run_drivers(ob: OneBotClient, mx: MatrixClient, cfg) -> None:
     if tasks:
         background = ChatBackground(ob, mx, cfg)
         tasks.extend((
-            asyncio.create_task(background.run(background.deliver_due, 5)),
             asyncio.create_task(background.run(background.sync_controls, 30)),
             asyncio.create_task(background.run(background.proactive_tick, 300)),
         ))

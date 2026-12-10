@@ -109,7 +109,7 @@ def test_qq_management_commands_and_whitelist(tmp_path, monkeypatch):
         assert [item[1] for item in domain if item[0].endswith("/repeat-follow/state")] == [
             {"group_id": "90001", "enabled": True}, {"group_id": "90001", "enabled": False},
         ]
-        assert "未知快捷指令" in await issue("/not-a-command")
+        assert not ob._should_handle(qq_event("/not-a-command"))[0]
 
     assert not ob._should_handle(qq_event("FM上线", group=90002))[0]
     assert not ob._should_handle(qq_event("/project", group=90002))[0]
@@ -167,7 +167,7 @@ def test_bare_stop_cancels_running_agent(tmp_path, monkeypatch):
     asyncio.run(exercise())
 
 
-def test_matrix_owner_shortcuts_and_native_recall(tmp_path, monkeypatch):
+def test_matrix_native_recall_without_bare_owner_shortcuts(tmp_path, monkeypatch):
     _, mx = make_clients(tmp_path)
     replies, redactions = [], []
 
@@ -187,7 +187,7 @@ def test_matrix_owner_shortcuts_and_native_recall(tmp_path, monkeypatch):
     mx.react.store.record_sent("mx_room_!elsewhere:test", "$other")
 
     async def exercise():
-        for seq, text in enumerate(("/project", "撤回全部")):
+        for seq, text in enumerate(("撤回全部",)):
             evt = {"type": "m.room.message", "event_id": f"$event{seq}", "sender": "@owner:test",
                    "content": {"msgtype": "m.text", "body": text}}
             ok, cleaned, owner, eid = mx._should_handle_event("!room:test", evt)
@@ -195,7 +195,7 @@ def test_matrix_owner_shortcuts_and_native_recall(tmp_path, monkeypatch):
             await mx._dispatch("!room:test", evt["sender"], cleaned, owner, eid, admin_command=evt.get("_fm_admin_command"))
 
     asyncio.run(exercise())
-    assert "项目" in replies[0] and "已撤回 1 条" in replies[1]
+    assert "已撤回 1 条" in replies[0]
     assert len(redactions) == 1 and "/redact/%24own/" in redactions[0]
     assert mx.react.store.recent_sent("mx_room_!elsewhere:test", True) == ["$other"]
 
@@ -204,7 +204,7 @@ def test_matrix_owner_shortcuts_and_native_recall(tmp_path, monkeypatch):
     assert not mx._should_handle_event("!room:test", spoofed)[0]
 
 
-def test_retired_bang_commands_do_not_route(tmp_path, monkeypatch):
+def test_old_bang_commands_are_treated_as_addressed_chat(tmp_path, monkeypatch):
     ob, mx = make_clients(tmp_path)
     mx.cfg.matrix_direct_rooms = ["!room:test"]
     monkeypatch.setattr(onebot, "report_domain_event", lambda *args: None)
@@ -214,10 +214,10 @@ def test_retired_bang_commands_do_not_route(tmp_path, monkeypatch):
     )
     for index, command in enumerate(commands):
         assert chat_commands.chat_command(command) is None
-        assert not ob._should_handle(qq_event(f"[CQ:at,qq=10000] {command}"))[0]
+        assert ob._should_handle(qq_event(f"[CQ:at,qq=10000] {command}"))[0]
         event = {"type": "m.room.message", "event_id": f"$retired{index}", "sender": "@owner:test",
                  "content": {"msgtype": "m.text", "body": f"FM {command}"}}
-        assert not mx._should_handle_event("!room:test", event)[0]
+        assert mx._should_handle_event("!room:test", event)[0]
     assert chat_commands.chat_command("fm 干到哪了") is None
 
 

@@ -104,7 +104,6 @@ class ToolRegistry:
         "sender_memory": "记忆与聊记",
         "memory_save": "记忆与聊记",
         "humanlike_mode": "记忆与聊记",
-        "schedule": "记忆与聊记",
         "goal_add": "盯梢与调度",
         "goal_list": "盯梢与调度",
         "goal_complete": "盯梢与调度",
@@ -631,34 +630,6 @@ class ToolRegistry:
             lambda a, _c: {"ok": self.store.update_goal(str(a.get("goal_id") or ""), status="done", last_result=str(a.get("note") or ""), touched=True)},
         )
 
-        def _schedule(a: dict, ctx: dict) -> dict:
-            if a.get("op") == "create" and a.get("mode") == "agent" and not ctx.get("is_owner"):
-                return {"ok": False, "error": "仅主人可安排定时 Agent 执行。"}
-            source = str(ctx.get("source") or "").lower()
-            chat = str(ctx.get("chat_id") or "")
-            sender = str(ctx.get("sender_id") or "")
-            if source in ("matrix", "mx") and chat.startswith("!") and chat in self.cfg.matrix_active_rooms:
-                return self.store.schedule(f"mx_room_{chat}", sender, a)
-            if source == "qq" and chat.isascii() and chat.isdigit():
-                if ctx.get("chat_kind") == "group" and chat in self.cfg.active_groups:
-                    return self.store.schedule(f"qq_group_{chat}", sender, a)
-                if ctx.get("chat_kind") == "private" and chat == sender and chat in self.cfg.active_users:
-                    return self.store.schedule(f"qq_priv_{chat}", sender, a)
-            return {"ok": False, "error": "提醒需要已准入的 QQ 或 Matrix 会话。"}
-
-        self.register(
-            "schedule",
-            "在当前会话管理定时提醒。默认原样发送正文，主人可显式选 agent 模式到点运行任务。",
-            {"type": "object", "properties": {
-                "op": {"type": "string", "enum": ["create", "list", "delete"]},
-                "delay_seconds": {"type": "integer"},
-                "prompt": {"type": "string"},
-                "schedule_id": {"type": "integer"},
-                "mode": {"type": "string", "enum": ["reminder", "agent"]},
-            }, "required": ["op"]},
-            _schedule,
-        )
-
         # 7. Memory Search & Save
         sender_memory_lock = threading.Lock()
         def _manage_memory(kind: str, a: dict, ctx: dict) -> dict:
@@ -685,7 +656,7 @@ class ToolRegistry:
             if not paths:
                 return {"ok": False, "error": "无法识别当前会话或成员"}
             if action == "read":
-                return {"ok": True, "content": read_memory(self.cfg.memory_dir, paths)}
+                return {"ok": True, "content": read_memory(self.cfg.memory_dir, paths, combine=kind == "chat" and paths[0].parts[0] == "shared")}
             if kind != "member_style" and not is_owner:
                 return {"ok": False, "error": "只有主人可以修改此设置"}
             content = str(a.get("content") or "").strip()
@@ -821,8 +792,7 @@ class ToolRegistry:
         )
         self.register("memory_search", "检索当前会话共享记忆与当前发送者的个人记忆。",
                       {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
-                      lambda a, ctx: {"ok": True, "hits": search_memory(self.cfg.memory_dir, memory_context(self.cfg, ctx), str(a.get("query") or "")[:300])},
-                      owner_only=True)
+                      lambda a, ctx: {"ok": True, "hits": search_memory(self.cfg.memory_dir, memory_context(self.cfg, ctx), str(a.get("query") or "")[:300])})
         for tool, kind, description in (
             ("chat_memory", "chat", "读取当前会话共享记忆。主人可替换或清空。"),
             ("chat_persona", "persona", "读取、替换或清空当前群或私聊的人设覆盖。"),

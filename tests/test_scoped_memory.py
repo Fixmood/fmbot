@@ -27,7 +27,7 @@ def seed(root: Path, path: str, text: str) -> None:
     fp.write_text(text, encoding="utf-8")
 
 
-def test_memory_search_is_owner_only_and_bound_to_context(memory):
+def test_memory_search_is_available_to_members_and_bound_to_context(memory):
     root, _, tools, _ = memory
     ctx = {"chat_id": "9001", "chat_kind": "group", "sender_id": "101"}
     seed(root, "qq/chat/9001.md", "计划周五发布")
@@ -41,10 +41,10 @@ def test_memory_search_is_owner_only_and_bound_to_context(memory):
     def names(schemas):
         return {schema["function"]["name"] for schema in schemas}
 
-    assert "memory_search" not in names(tools.openai_schemas(is_owner=False))
+    assert "memory_search" in names(tools.openai_schemas(is_owner=False))
     assert "memory_search" in names(select_tool_schemas("查记忆", tools.openai_schemas(is_owner=True)))
-    assert not tools.execute("memory_search", args, ctx)["ok"]
-    result = tools.execute("memory_search", args, {**ctx, "is_owner": True})
+    result = tools.execute("memory_search", args, ctx)
+    assert result["ok"]
     assert {hit["snippet"] for hit in result["hits"]} == {"计划周五发布", "计划-本人笔记"}
     assert tools.execute("memory_search", args, {"is_owner": True})["hits"] == []
 
@@ -131,3 +131,25 @@ def test_memory_rejects_symlinks_and_invalid_ids(memory):
     assert not tools.execute("chat_memory", {"action": "replace", "content": "change"}, ctx)["ok"]
     assert not tools.execute("chat_memory", {"action": "read"}, {**ctx, "chat_id": "../../self/secret"})["ok"]
     assert (root / "self/secret.md").read_text(encoding="utf-8") == "hidden"
+
+
+def test_bridged_group_memory_is_shared_and_other_rooms_are_isolated(memory):
+    root, cfg, tools, _ = memory
+    room = "!bridge:pfeiwu.com"
+    cfg.matrix_qq_bridges[room] = "9001"
+    qq = {"source": "qq", "chat_kind": "group", "chat_id": "9001", "sender_id": "101"}
+    mx = {"source": "matrix", "chat_kind": "group", "chat_id": room, "sender_id": "@qq_101:pfeiwu.com"}
+    seed(root, "qq/chat/group/9001.md", "计划甲")
+    seed(root, "matrix/chat/%21bridge%3Apfeiwu.com.md", "计划乙")
+    seed(root, "qq/sender/101.md", "计划丙")
+    query = {"query": "计划"}
+    for ctx in (qq, mx):
+        hits = tools.execute("memory_search", query, ctx)["hits"]
+        assert {hit["snippet"] for hit in hits} == {"计划甲", "计划乙", "计划丙"}
+    other = {**mx, "chat_id": "!other:pfeiwu.com", "sender_id": "@guest:pfeiwu.com"}
+    assert tools.execute("memory_search", query, other)["hits"] == []
+    assert tools.execute("chat_memory", {"action": "replace", "content": "计划丁"},
+                         {**mx, "is_owner": True})["ok"]
+    assert tools.execute("chat_memory", {"action": "read"}, qq)["content"] == "计划丁"
+    assert tools.execute("chat_memory", {"action": "clear"}, {**qq, "is_owner": True})["ok"]
+    assert tools.execute("chat_memory", {"action": "read"}, mx)["content"] == ""
