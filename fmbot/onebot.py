@@ -636,12 +636,19 @@ class OneBotClient:
     def _archive_room_images(self, log_id: int, urls: list[str]) -> None:
         archived = []
         for url in urls:
-            try:
-                uri = _download_image_data_uri(url)
-                ref = archive_image(self.cfg, base64.b64decode(uri.split(",", 1)[1])) if uri else ""
-            except (OSError, ValueError, sqlite3.Error) as exc:
-                print(f"[fmbot-onebot] archive image failed: {type(exc).__name__}", flush=True)
-                ref = ""
+            ref = ""
+            for attempt in range(3):
+                if attempt:
+                    time.sleep(attempt)
+                try:
+                    uri = _download_image_data_uri(url)
+                    ref = archive_image(self.cfg, base64.b64decode(uri.split(",", 1)[1])) if uri else ""
+                except (OSError, ValueError, sqlite3.Error) as exc:
+                    print(f"[fmbot-onebot] archive image failed: {type(exc).__name__}", flush=True)
+                if ref:
+                    break
+            if not ref:
+                print(f"[fmbot-onebot] archive image unavailable log_id={log_id}", flush=True)
             archived.append(ref or url)
         self.react.store.set_room_log_images(log_id, archived)
 
