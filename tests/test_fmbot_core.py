@@ -795,15 +795,19 @@ def test_quoted_message_images_and_sender_knowledge_base(tmp_path):
                 "status": "ok",
                 "data": {
                     "sender": {"nickname": "滑顺吐司", "user_id": 30003},
-                    "message": [
-                        {"type": "text", "data": {"text": "这是两张评测长图"}},
-                        {"type": "image", "data": {"url": "https://example.com/q1.png"}},
-                        {"type": "image", "data": {"url": "https://example.com/q2.png"}},
-                    ],
+                    "message": "这是两张评测长图[CQ:image,file=first.jpg,url=https://example.com/q1.png]"
+                               "[CQ:image,file=second.jpg]",
                 },
             }
+        if action == "get_image":
+            assert params == {"file": "second.jpg"}
+            return {"status": "ok", "data": {"url": "https://example.com/q2.png"}}
         return {"status": "ok", "data": {"message_id": "out_1"}}
 
+    def unexpected_steer(*args, **kwargs):
+        raise AssertionError("quoted messages must fetch attachments before dispatch")
+
+    store.steer_agent = unexpected_steer
     ob.send_action = fake_send  # type: ignore[method-assign]
     orig_dl = ob_mod._download_image_data_uri
     ob_mod._download_image_data_uri = lambda u: f"data:image/png;base64,FAKE_{u[-6:]}"

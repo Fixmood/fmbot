@@ -48,6 +48,13 @@ def _download_image_data_uri(url: str) -> str | None:
         return None
 
 
+def _cq_image_fields(raw: str):
+    for match in re.finditer(r"\[CQ:image,([^\]]*)\]", raw):
+        fields = dict(part.split("=", 1) for part in match[1].split(",") if "=" in part)
+        yield {key: value.replace("&#44;", ",").replace("&#91;", "[").replace("&#93;", "]")
+               .replace("&amp;", "&") for key, value in fields.items()}
+
+
 _LIKE_PHRASE_RE = re.compile(
     r"^(?:请|麻烦|帮忙|帮我|给我|给我也|能|可以)?(?:点个?|回个?|互|刷)?(?:名片)?赞(?:我|一下|一个|一哈|好吗)?(?:啊|呀|吧|呢|啦|嘛|哦|谢谢|感谢|plz|[!！~～?？。])*$",
     re.IGNORECASE,
@@ -171,7 +178,7 @@ class OneBotClient:
         return False
 
     def _extract_text_and_images(self, evt: dict) -> tuple[str, list[str], str]:
-        raw_msg = str(evt.get("raw_message") or "")
+        raw_msg = str(evt.get("raw_message") or (evt.get("message") if isinstance(evt.get("message"), str) else "") or "")
         img_urls: list[str] = []
         reply_id = ""
         segs = evt.get("message")
@@ -195,8 +202,8 @@ class OneBotClient:
             if not raw_msg:
                 raw_msg = "".join(t_parts)
         if not img_urls and raw_msg:
-            for m in re.finditer(r"\[CQ:image,[^\]]*(?:url|file)=([^,\]]+)", raw_msg):
-                u = m.group(1).replace("&amp;", "&").strip()
+            for fields in _cq_image_fields(raw_msg):
+                u = (fields.get("url") or fields.get("file") or "").strip()
                 if u.startswith(("http://", "https://")):
                     img_urls.append(u)
         if not reply_id and raw_msg:
@@ -633,6 +640,25 @@ class OneBotClient:
         q_who = str(snd.get("card") or snd.get("nickname") or snd.get("user_id") or "原发送者").strip()
         q_evt = {"message": d.get("message"), "raw_message": d.get("raw_message") or ""}
         q_txt, q_imgs, _ = self._extract_text_and_images(q_evt)
+        message = q_evt["message"]
+        if isinstance(message, list):
+            attachments = [seg["data"] for seg in message if isinstance(seg, dict)
+                           and seg.get("type") == "image" and isinstance(seg.get("data"), dict)]
+        else:
+            attachments = list(_cq_image_fields(str(q_evt["raw_message"] or message or "")))
+        for attachment in attachments[:4]:
+            if len(q_imgs) >= 4:
+                break
+            file_id = str(attachment.get("file") or "").strip()
+            location = str(attachment.get("url") or file_id).strip()
+            if location.startswith(("https://", "http://")) or not file_id:
+                continue
+            resolved = await self.send_action("get_image", {"file": file_id}, timeout_s=5.0)
+            info = resolved.get("data")
+            if resolved.get("status") == "ok" and isinstance(info, dict):
+                url = str(info.get("url") or "").strip()
+                if url.startswith(("https://", "http://")) and url not in q_imgs:
+                    q_imgs.append(url)
         fwd_id = str(q_evt.get("_fm_forward_id") or "")
         if fwd_id:
             ftxt, fimgs = await self._fetch_forward_summary(fwd_id)
@@ -643,6 +669,8 @@ class OneBotClient:
                     q_imgs.append(u)
         if q_txt and q_imgs:
             ctx_line = f"[引用 {q_who} 的消息（附带 {len(q_imgs)} 张图片）：{q_txt[:800]}]"
+        elif attachments:
+            ctx_line = f"[引用 {q_who} 的消息（原图未能取回）：{q_txt[:800]}]"
         elif q_txt:
             ctx_line = f"[引用 {q_who} 的消息：{q_txt[:800]}]"
         elif q_imgs:
@@ -858,9 +886,10 @@ class OneBotClient:
             await self._send_reply_chunks(mtype, target_id, [quick or "未知快捷指令。"])
             return
 
-        if not img_urls and (mtype == "private" or evt.get("_fm_addressed")) and self.react.store.steer_agent(
-            conv_key, uid, text, str(evt.get("_fm_reply_id") or ""),
-        ):
+        reply_id = str(evt.get("_fm_reply_id") or "")
+        if not (img_urls or reply_id or evt.get("_fm_forward_id")) and (
+            mtype == "private" or evt.get("_fm_addressed")
+        ) and self.react.store.steer_agent(conv_key, uid, text, ""):
             return
 
         ingress = self.react.store.ingress
@@ -872,7 +901,6 @@ class OneBotClient:
         img_urls = ingress.images(conv_key, uid, img_urls or [], followup=bool(evt.get("_fm_followup")))
 
         all_imgs = list(img_urls or [])
-        reply_id = str(evt.get("_fm_reply_id") or "")
         if reply_id:
             q_ctx, q_imgs = await self._fetch_quoted_context(reply_id)
             if q_ctx:
@@ -889,11 +917,12 @@ class OneBotClient:
                 if fu not in all_imgs and len(all_imgs) < 4:
                     all_imgs.append(fu)
 
-        data_uris: list[str] = []
-        for iu in all_imgs[:4]:
-            du = await asyncio.to_thread(_download_image_data_uri, iu)
-            if du:
-                data_uris.append(du)
+        downloads = await asyncio.gather(
+            *(asyncio.to_thread(_download_image_data_uri, url) for url in all_imgs[:4])
+        )
+        data_uris = [data for data in downloads if data]
+        if len(data_uris) < len(downloads):
+            text += f"\n[有 {len(downloads) - len(data_uris)} 张图片下载失败，无法查看这些图片。]"
 
         def _pre_ack(ack_txt: str) -> None:
             if self._loop and ack_txt:
