@@ -5,7 +5,7 @@ import inspect
 import json
 import threading
 import time
-from contextvars import ContextVar, copy_context
+from contextvars import ContextVar
 from functools import wraps
 from itertools import count
 from typing import TYPE_CHECKING, Callable
@@ -75,38 +75,9 @@ def _tracked_agent(run):
                                   bound.arguments.get("message_id", "")) as stop:
             token = _STOP_SIGNAL.set(stop)
             callback = bound.arguments.get("pre_ack_cb")
-            timer = None
             if callback is not None:
                 lock = threading.Lock()
                 acknowledged = False
-
-                finished = False
-                progress_timer = None
-                sent_updates = 0
-
-                def schedule_progress():
-                    nonlocal progress_timer
-                    progress_timer = threading.Timer(60, copy_context().run, args=(report_progress,))
-                    progress_timer.daemon = True
-                    progress_timer.start()
-
-                def report_progress():
-                    from .chat_commands import progress_line
-
-                    nonlocal sent_updates
-                    with lock:
-                        if finished or stop.is_set():
-                            return
-                        runs = self.store.agent_progress(conv_key, signal=stop)
-                        if not runs:
-                            return
-                        sent_updates += 1
-                        if sent_updates < 4:
-                            schedule_progress()
-                    try:
-                        callback(progress_line(runs[0]))
-                    except (OSError, RuntimeError):
-                        pass
 
                 def acknowledge(text):
                     nonlocal acknowledged
@@ -120,19 +91,12 @@ def _tracked_agent(run):
                         pass
 
                 bound.arguments["pre_ack_cb"] = acknowledge
-                timer = threading.Timer(5, copy_context().run, args=(acknowledge, "收到，我正在处理这件事。"))
-                timer.daemon = True
-                timer.start()
-                schedule_progress()
             try:
                 return run(*bound.args, **bound.kwargs)
             finally:
-                if timer is not None:
-                    timer.cancel()
+                if callback is not None:
                     with lock:
                         acknowledged = True
-                        finished = True
-                        progress_timer.cancel()
                 _STOP_SIGNAL.reset(token)
     return tracked
 
@@ -437,7 +401,7 @@ class ReactEngine:
             if not tool_calls:
                 if add_updates(close_if_empty=True):
                     continue
-                final_answer = content or "已完成。"
+                final_answer = content or "这次没有拿到最终回复，任务是否完成还无法确认。"
                 break
 
             if not pre_ack_sent and pre_ack_cb is not None and any(tc["name"] in HEAVY_PRE_ACK_TOOLS & visible_tools for tc in tool_calls):

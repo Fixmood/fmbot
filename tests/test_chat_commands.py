@@ -233,6 +233,9 @@ def test_followup_and_custom_triggers_are_room_and_sender_scoped(tmp_path, monke
     assert not ob._should_handle(qq_event("heythere"))[0]
     assert not ob._should_handle(qq_event("小风，查资料", group=90002))[0]
     store.open_followup("qq_group_90001", "20001")
+    assert not ob._should_handle(qq_event("普通模式不自动接话"))[0]
+    monkeypatch.setattr(ob.react.humanlike, "is_enabled", lambda *_: True)
+    monkeypatch.setattr(ob, "_group_gate_pass", lambda *_args, **_kwargs: False)
     assert not ob._should_handle(qq_event("别人的普通消息", sender=20002))[0]
     for _ in range(3):
         assert ob._should_handle(qq_event("接着上面的事"))[0]

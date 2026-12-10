@@ -117,29 +117,18 @@ def test_running_agent_accepts_only_own_supplement(agent):
     assert "补充条件" in engine.store.recent_messages(room)[0]["content"]
 
 
-def test_progress_timer_notifies_at_most_once(agent, monkeypatch):
+def test_quick_reply_has_no_generic_acknowledgement(agent):
     engine, _ = agent
-    timers = []
-
-    class Timer:
-        def __init__(self, interval, target, args):
-            assert interval in (5, 60)
-            self.target, self.args, self.cancelled = target, args, False
-            timers.append(self)
-
-        def start(self):
-            pass
-
-        def cancel(self):
-            self.cancelled = True
-
-    monkeypatch.setattr(react_module, "threading", SimpleNamespace(Timer=Timer, Lock=react_module.threading.Lock))
     sent = []
-    engine.llm = ScriptedModel(tool_turns=0, hook=lambda _: timers[0].target(*timers[0].args))
+    engine.llm = ScriptedModel(tool_turns=0)
     assert engine.run("处理任务", pre_ack_cb=sent.append, is_humanlike_override=False)["answer"] == "任务完成"
-    assert sent == ["收到，我正在处理这件事。"] and timers[0].cancelled
-    timers[0].target(*timers[0].args)
-    assert len(sent) == 1
+    assert sent == []
+
+
+def test_empty_model_reply_reports_unknown_completion(agent):
+    engine, _ = agent
+    engine.llm = SimpleNamespace(chat=lambda *args, **kwargs: {"ok": True, "content": ""})
+    assert "无法确认" in engine.run("处理任务", is_humanlike_override=False)["answer"]
 
 
 def test_ask_cannot_claim_a_chat_identity_without_service_token(agent, monkeypatch):
@@ -216,30 +205,24 @@ def test_thread_tools_mount_on_next_turn_and_do_not_grant_owner_access(agent):
     assert engine.store.thread_tags(thread) == []
 
 
-def test_long_run_sends_multiple_scoped_progress_updates(agent, monkeypatch):
+def test_run_tracks_progress_without_scheduling_broadcasts(agent, monkeypatch):
     engine, _ = agent
     room = "qq_group_90001"
-    timers, sent = [], []
+    sent = []
 
-    class Timer:
-        def __init__(self, interval, target, args):
-            self.interval, self.target, self.args, self.cancelled = interval, target, args, False
-            timers.append(self)
-        def start(self):
-            pass
-        def cancel(self):
-            self.cancelled = True
+    def unexpected_timer(*args, **kwargs):
+        pytest.fail("Progress must not schedule an unsolicited broadcast")
+
+    monkeypatch.setattr(react_module, "threading", SimpleNamespace(
+        Timer=unexpected_timer, Lock=react_module.threading.Lock))
 
     def during_run(_):
-        for index in (0, 1, 2, 3, 4):
-            timers[index].target(*timers[index].args)
+        assert engine.store.agent_progress(room)
 
-    monkeypatch.setattr(react_module, "threading", SimpleNamespace(Timer=Timer, Lock=react_module.threading.Lock))
     engine.llm = ScriptedModel(tool_turns=0, hook=during_run)
     assert engine.run("处理记录", conv_key=room, sender_id="20001", pre_ack_cb=sent.append,
                       is_humanlike_override=False)["answer"] == "任务完成"
-    assert len(sent) == 5 and all("工具调用" in update for update in sent[1:])
-    assert [timer.interval for timer in timers] == [5, 60, 60, 60, 60]
+    assert sent == []
     assert not engine.store.agent_progress(room)
 
 

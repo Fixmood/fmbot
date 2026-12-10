@@ -221,7 +221,7 @@ class OneBotClient:
 
     def _group_gate_pass(self, text: str, gid: str = "") -> bool:
         is_hl = bool(gid and self.react.humanlike.is_enabled("group", gid))
-        if not self.cfg.group_gate_enabled and not is_hl:
+        if not is_hl:
             return False
         clean = (text or "").strip()
         if len(clean) < 4 or re.match(r"^(?:签到|打卡|[./!！])", clean):
@@ -346,7 +346,8 @@ class OneBotClient:
                     evt["_fm_typing_command"] = typing_command
                     return True, cleaned, is_owner, []
             agent_enabled = self.react.store.get_kv(f"agent:{room}", "1") != "0"
-            followup = agent_enabled and not addressed and not mentions and (cleaned or img_urls) and (
+            humanlike_enabled = self.react.humanlike.is_enabled("group", gid)
+            followup = agent_enabled and humanlike_enabled and not addressed and not mentions and (cleaned or img_urls) and (
                 self.react.store.ingress.pending(room, uid) or self.react.store.claim_followup(room, uid)
             )
             if agent_enabled and (addressed or followup):
@@ -909,7 +910,7 @@ class OneBotClient:
                 ans = str(res.get("answer") or "").strip()
                 is_hl = bool(res.get("humanlike", False))
                 if ans and mtype == "group":
-                    if evt.get("_fm_addressed"):
+                    if is_hl and evt.get("_fm_addressed"):
                         self.react.store.open_followup(conv_key, uid)
                     self.react.store.add_room_log(conv_key, str(self.cfg.bot_qq or "fm"), "FM", ans)
                 chunks = format_qq_reply(ans, is_hl=is_hl)
