@@ -1484,7 +1484,8 @@ def test_intent_tool_selection_and_blank_codex_model(tmp_path):
     tools = ToolRegistry(cfg, vault, store, SkillForge(tmp_path / "skills", tmp_path / "ws"))
     schemas = tools.openai_schemas(is_owner=False)
     assert select_tool_schemas("你好呀！", schemas) == []
-    assert select_tool_schemas("你好", schemas, has_images=True) == schemas
+    image_tools = {schema["function"]["name"] for schema in select_tool_schemas("你好", schemas, has_images=True)}
+    assert "tool_enable" in image_tools and "ai_draw" not in image_tools
     selected = select_tool_schemas("帮我查虎杯赛文和抖音", schemas)
     names = {schema["function"]["name"] for schema in selected}
     assert {"typing_domain", "douyin_inspect"} <= names

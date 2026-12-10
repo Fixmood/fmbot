@@ -7,6 +7,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from .config import BotConfig, CredentialVault
+from .model_management import selected_model
 
 
 def is_quota_error(text: str) -> bool:
@@ -81,9 +82,10 @@ def _sanitize_messages_for_provider(messages: list[dict], pname: str) -> list[di
 
 
 class LLMRouter:
-    def __init__(self, cfg: BotConfig, vault: CredentialVault):
+    def __init__(self, cfg: BotConfig, vault: CredentialVault, store=None):
         self.cfg = cfg
         self.vault = vault
+        self.store = store
 
     def _provider_chain(self, tier: str = "smart") -> list[tuple[str, str, str, str]]:
         # (name, url, api_key, model)
@@ -91,6 +93,10 @@ class LLMRouter:
         agy_override = (getattr(self.cfg, "agy_model", "") or "").strip()
         agy_model = agy_override or ("gemini-4-hydrogen-low" if tier == "fast" else "gemini-4-hydrogen-medium")
         codex_model = (getattr(self.cfg, "codex_model", "") or "").strip() or BotConfig.codex_model
+        if tier == "fast":
+            agy_model = (self.cfg.agy_fast_model or "").strip() or agy_model
+            codex_model = (self.cfg.codex_fast_model or "").strip() or codex_model
+            ds_model = (self.cfg.deepseek_fast_model or "").strip() or ds_model
         chain_map = {
             "agy": [
                 ("agy", self.cfg.agy_url.rstrip("/") + "/v1/chat/completions", "", agy_model),
@@ -109,7 +115,27 @@ class LLMRouter:
             ],
         }
         chain = chain_map.get(self.cfg.primary_provider, chain_map["agy"])
-        return [(n, u, k, m) for (n, u, k, m) in chain if (n == "agy" or bool(k))]
+        if tier == "vision":
+            chain = [entry for entry in chain if entry[0] in ("agy", "codex")]
+        return [(n, u, k, m) for (n, u, k, m) in chain if n == "agy" or k]
+
+    def _chat_routes(self, tier, profile):
+        selected = profile if profile is not None else selected_model(self.store, tier)
+        chain = self._provider_chain(tier)
+        if selected:
+            provider = selected["provider"]
+            target = next((row for row in chain if row[0] == provider), None)
+            if target:
+                chain = [(*target[:3], selected["model"])] + [
+                    row for row in chain if row[0] != provider
+                ]
+            if profile is not None and not target:
+                return [], {}
+            if profile is not None:
+                return chain[:1], selected
+            if target:
+                return chain, selected
+        return chain, {}
 
     def chat(
         self,
@@ -117,20 +143,26 @@ class LLMRouter:
         tools: list[dict] | None = None,
         tier: str = "smart",
         timeout_s: float = 75.0,
+        *, profile: dict | None = None,
     ) -> dict:
         errors: list[str] = []
-        for pname, url, api_key, model in self._provider_chain(tier):
+        routes, chosen = self._chat_routes(tier, profile)
+        for index, (pname, url, api_key, model) in enumerate(routes):
             payload: dict = {
                 "model": model,
                 "messages": _sanitize_messages_for_provider(messages, pname),
                 "temperature": 0.4 if tier == "smart" else 0.2,
                 "stream": False,
             }
+            effort = (chosen.get("effort") if chosen.get("provider") == pname else None) or (self.cfg.reasoning_effort or "").strip()
+            if pname == "codex" and effort:
+                payload["reasoning_effort"] = effort
             if tools:
                 payload["tools"] = tools
                 payload["tool_choice"] = "auto"
             headers = {"Content-Type": "application/json"}
             if pname == "agy":
+                # Keep scope, RAG and the exact tool list under the local Agent.
                 headers["X-FM-Raw"] = "1"
             if api_key:
                 headers["Authorization"] = f"Bearer {api_key}"
@@ -158,7 +190,11 @@ class LLMRouter:
                                 "arguments": args if isinstance(args, dict) else {},
                             })
                 if not parsed_tcs and content:
-                    content, parsed_tcs = _normalize_json_tool_calls(content)
+                    clean_content, inline_calls = _normalize_json_tool_calls(content)
+                    if inline_calls:
+                        names = {item["function"]["name"] for item in tools or ()}
+                        content = clean_content
+                        parsed_tcs = [call for call in inline_calls if call["name"] in names]
                 return {
                     "ok": True,
                     "provider": f"{pname}:{model}",
@@ -171,6 +207,9 @@ class LLMRouter:
                     body = he.read().decode("utf-8", errors="replace")[:300]
                 except Exception:
                     pass
+                if (profile is None and pname == "codex" and chosen.get("provider") != "codex"
+                        and model != "fm-codex" and he.code == 400 and "unknown model" in body.casefold()):
+                    routes.insert(index + 1, (pname, url, api_key, "fm-codex"))
                 errors.append(f"{pname}: HTTP {he.code} {body}")
             except (URLError, Exception) as exc:
                 errors.append(f"{pname}: {exc}")

@@ -11,6 +11,7 @@ from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 
+from .ingress import ChatIngress
 from .legacy_chat import LegacyChat, RECENT_THREAD_SECONDS
 
 
@@ -22,6 +23,7 @@ class StateStore:
         self._group_runs_lock = threading.Lock()
         self._group_runs = {}
         self._agent_runs = {}
+        self.ingress = ChatIngress()
         self._thread = ContextVar("fmbot_thread", default=None)
         self.legacy = LegacyChat(legacy_db_path)
         self._init_db()
@@ -126,6 +128,10 @@ class StateStore:
                     room TEXT NOT NULL, message_id TEXT NOT NULL, thread_key TEXT NOT NULL,
                     PRIMARY KEY(room,message_id)
                 );
+                CREATE TABLE IF NOT EXISTS imported_threads (
+                    thread_key TEXT NOT NULL, legacy_message_id TEXT NOT NULL, payload TEXT NOT NULL,
+                    PRIMARY KEY(thread_key, legacy_message_id)
+                );
                 CREATE TABLE IF NOT EXISTS kv_state (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL,
@@ -146,11 +152,16 @@ class StateStore:
                 """
             )
 
+            columns = {row["name"] for row in c.execute("PRAGMA table_info(reminders)")}
+            if "mode" not in columns:
+                c.execute("ALTER TABLE reminders ADD COLUMN mode TEXT NOT NULL DEFAULT 'reminder'")
+
     @contextmanager
-    def agent_run(self, room: str):
-        started, stop = time.monotonic(), threading.Event()
+    def agent_run(self, room: str, sender: str = "", message_id: str = ""):
+        handle = {"started": time.monotonic(), "sender": sender, "message_id": message_id, "updates": [], "accepting": True}
+        stop = threading.Event()
         with self._lock:
-            self._agent_runs.setdefault(room, {})[stop] = started
+            self._agent_runs.setdefault(room, {})[stop] = handle
         try:
             yield stop
         finally:
@@ -159,17 +170,99 @@ class StateStore:
                 if not self._agent_runs[room]:
                     del self._agent_runs[room]
 
-    def stop_agents(self, room: str) -> int:
+    def stop_agents(self, room: str, *, sender: str = "", message_id: str = "") -> int:
         with self._lock:
-            running = [stop for stop in self._agent_runs.get(room, {}) if not stop.is_set()]
+            running = [stop for stop, run in self._agent_runs.get(room, {}).items()
+                       if not stop.is_set() and (not sender or run["sender"] == sender)
+                       and (not message_id or run["message_id"] == message_id)]
             for stop in running:
                 stop.set()
             return len(running)
 
+    def steer_agent(self, room: str, sender: str, text: str, reply: str = "") -> bool:
+        if not sender or not text.strip():
+            return False
+        with self._lock:
+            for stop, run in reversed(tuple(self._agent_runs.get(room, {}).items())):
+                if stop.is_set() or not run["accepting"] or run["sender"] != sender or (reply and run["message_id"] != reply):
+                    continue
+                if len(run["updates"]) >= 8:
+                    return False
+                run["updates"].append(text.strip()[:2000])
+                return True
+        return False
+
+    def take_agent_updates(self, room: str, stop: threading.Event, *, close_if_empty: bool = False) -> list[str]:
+        with self._lock:
+            run = self._agent_runs.get(room, {}).get(stop)
+            if not run:
+                return []
+            updates, run["updates"] = run["updates"], []
+            if close_if_empty and not updates:
+                run["accepting"] = False
+            return updates
+
+    def update_agent_progress(self, room: str, stop: threading.Event, **progress) -> None:
+        with self._lock:
+            run = self._agent_runs.get(room, {}).get(stop)
+            if run is not None:
+                run.update(progress)
+
+    def agent_progress(self, room: str, *, sender: str | None = None, signal: threading.Event | None = None) -> list[dict]:
+        with self._lock:
+            return [
+                {"elapsed": int(time.monotonic() - run["started"]), "turn": run.get("turn", 0),
+                 "completed_tools": run.get("completed_tools", 0), "phase": run.get("phase", "准备上下文")}
+                for stop, run in self._agent_runs.get(room, {}).items()
+                if not stop.is_set() and (sender is None or run["sender"] == sender)
+                and (signal is None or signal is stop)
+            ]
+
     def agent_status(self, room: str) -> tuple[int, int]:
         with self._lock:
-            running = self._agent_runs.get(room, {})
-            return len(running), int(time.monotonic() - min(running.values())) if running else 0
+            running = [run["started"] for stop, run in self._agent_runs.get(room, {}).items() if not stop.is_set()]
+            return len(running), int(time.monotonic() - min(running)) if running else 0
+
+    def chat_triggers(self, room: str, action: str = "read", words: list[str] | None = None) -> list[str]:
+        key = f"trigger_words:{room}"
+        with self._lock, self._conn() as c:
+            if action != "read":
+                c.execute("BEGIN IMMEDIATE")
+            row = c.execute("SELECT value FROM kv_state WHERE key=?", (key,)).fetchone()
+            try:
+                values = json.loads(row[0]) if row else []
+            except ValueError:
+                values = []
+            current = {word.casefold(): word for word in values if isinstance(word, str) and word} if isinstance(values, list) else {}
+            if action in ("set", "reset"):
+                current.clear()
+            for word in words or []:
+                if action in ("set", "add"):
+                    current[word.casefold()] = word
+                elif action == "remove":
+                    current.pop(word.casefold(), None)
+            if len(current) > 12:
+                raise ValueError("每个会话最多设置 12 个触发词。")
+            result = list(current.values())
+            if action != "read":
+                c.execute("INSERT OR REPLACE INTO kv_state VALUES(?,?,?)", (key, json.dumps(result, ensure_ascii=False), time.time()))
+            return result
+
+    def open_followup(self, room: str, sender: str) -> None:
+        self.set_kv(f"followup:{room}", json.dumps([sender, time.time() + 120, 3]))
+
+    def claim_followup(self, room: str, sender: str) -> bool:
+        key = f"followup:{room}"
+        with self._lock, self._conn() as c:
+            c.execute("BEGIN IMMEDIATE")
+            row = c.execute("SELECT value FROM kv_state WHERE key=?", (key,)).fetchone()
+            if not row:
+                return False
+            expected, until, remaining = json.loads(row[0])
+            if sender != expected or until < time.time() or not remaining:
+                return False
+            c.execute("UPDATE kv_state SET value=? WHERE key=?", (json.dumps([expected, until, remaining - 1]), key))
+            return True
 
     def record_sent(self, room: str, message_id: str) -> None:
         if not message_id:
@@ -229,6 +322,7 @@ class StateStore:
         if not row:
             reset = self.get_kv(f"thread_reset:{room}")
             legacy_id, history = ("", []) if reset else self.legacy.thread(room, sender, reply, now)
+            rich = self.legacy.rich_thread(room, sender, legacy_id or reply) if not reset else []
             with self._lock, self._conn() as c:
                 if not c.execute("SELECT 1 FROM kv_state WHERE key=?", (f"thread_reset:{room}",)).fetchone():
                     if not history and not reply and not c.execute(
@@ -251,6 +345,8 @@ class StateStore:
                     )
                     if legacy_id:
                         c.execute("INSERT OR IGNORE INTO sent_threads VALUES(?,?,?)", (room, legacy_id, key))
+                    c.executemany("INSERT OR IGNORE INTO imported_threads VALUES(?,?,?)",
+                                  [(key, item["message_id"], json.dumps(item, ensure_ascii=False)) for item in rich])
                 c.execute("INSERT INTO chat_threads VALUES(?,?,?,?)", (key, room, sender, now if history else 0))
         token = self._thread.set((room, key))
         try:
@@ -261,6 +357,8 @@ class StateStore:
     def reset_conversation(self, room: str) -> None:
         with self._lock, self._conn() as c:
             c.execute("DELETE FROM messages WHERE conv_key=? OR conv_key IN (SELECT thread_key FROM chat_threads WHERE room=?)", (room, room))
+            c.execute("DELETE FROM imported_threads WHERE thread_key IN (SELECT thread_key FROM chat_threads WHERE room=?)", (room,))
+            c.execute("DELETE FROM kv_state WHERE key IN (SELECT 'thread_tools:' || thread_key FROM chat_threads WHERE room=?)", (room,))
             c.execute("DELETE FROM chat_threads WHERE room=?", (room,))
             c.execute("DELETE FROM sent_threads WHERE room=?", (room,))
             c.execute("INSERT OR REPLACE INTO kv_state VALUES(?,?,?)", (f"thread_reset:{room}", "1", time.time()))
@@ -281,6 +379,29 @@ class StateStore:
                 )],
             )
 
+    def thread_tags(self, thread: str) -> list[str]:
+        return json.loads(self.get_kv(f"thread_tools:{thread}", "[]")) if thread else []
+
+    def enable_thread_tags(self, room: str, tags: list[str]) -> list[str] | None:
+        thread = self.current_thread(room)
+        if not thread:
+            return None
+        key = f"thread_tools:{thread}"
+        with self._lock, self._conn() as c:
+            c.execute("BEGIN IMMEDIATE")
+            if c.execute("SELECT 1 FROM chat_threads WHERE thread_key=? AND room=?", (thread, room)).fetchone() is None:
+                return None
+            row = c.execute("SELECT value FROM kv_state WHERE key=?", (key,)).fetchone()
+            result = sorted(set(json.loads(row[0]) if row else []) | set(tags))
+            c.execute("INSERT OR REPLACE INTO kv_state VALUES(?,?,?)", (key, json.dumps(result), time.time()))
+            return result
+
+    def imported_context(self, thread: str) -> list[dict]:
+        with self._lock, self._conn() as c:
+            return [json.loads(row[0]) for row in c.execute(
+                "SELECT payload FROM imported_threads WHERE thread_key=? ORDER BY rowid DESC", (thread,),
+            )]
+
     def schedule(self, room: str, sender_id: str, args: dict) -> dict:
         if not room or not sender_id:
             return {"ok": False, "error": "提醒需要当前会话和发送者身份。"}
@@ -292,19 +413,22 @@ class StateStore:
                 if (type(delay) is not int or not 1 <= delay <= 2**31 - 1
                         or not isinstance(body, str) or not body.strip()):
                     return {"ok": False, "error": "请输入有效的延时秒数和提醒正文。"}
+                mode = args.get("mode", "reminder")
+                if mode not in ("reminder", "agent"):
+                    return {"ok": False, "error": "未知调度模式。"}
                 due_at = now + delay
                 row = c.execute(
-                    "INSERT INTO reminders(room,sender_id,body,due_at,ready_at) VALUES(?,?,?,?,?)",
-                    (room, sender_id, body.strip(), due_at, due_at),
+                    "INSERT INTO reminders(room,sender_id,body,due_at,ready_at,mode) VALUES(?,?,?,?,?,?)",
+                    (room, sender_id, body.strip(), due_at, due_at, mode),
                 )
                 return {"ok": True, "schedule_id": row.lastrowid, "remaining_seconds": delay}
             if op == "list":
                 rows = c.execute(
-                    "SELECT id,body,due_at,attempts FROM reminders WHERE room=? AND sender_id=? ORDER BY due_at,id",
+                    "SELECT id,body,due_at,attempts,mode FROM reminders WHERE room=? AND sender_id=? ORDER BY due_at,id",
                     (room, sender_id),
                 ).fetchall()
                 return {"ok": True, "reminders": [
-                    {"schedule_id": row["id"], "prompt": row["body"],
+                    {"schedule_id": row["id"], "prompt": row["body"], "mode": row["mode"],
                      "remaining_seconds": max(0, int(row["due_at"] - now)), "failed": row["attempts"] >= 5}
                     for row in rows
                 ]}
@@ -331,6 +455,18 @@ class StateStore:
             claim = uuid.uuid4().hex
             c.execute("UPDATE reminders SET claim=?,lease_until=? WHERE id=?", (claim, now + 120, row["id"]))
             return {**dict(row), "claim": claim}
+
+    def start_scheduled_agent(self, reminder: dict, now: float) -> bool:
+        with self._lock, self._conn() as c:
+            return bool(c.execute(
+                "UPDATE reminders SET mode='running', lease_until=? WHERE id=? AND claim=? AND mode='agent'",
+                (now + 3600, reminder["id"], reminder["claim"]),
+            ).rowcount)
+
+    def save_scheduled_answer(self, reminder: dict, answer: str) -> None:
+        with self._lock, self._conn() as c:
+            c.execute("UPDATE reminders SET mode='answer',body=? WHERE id=? AND claim=?",
+                      (answer, reminder["id"], reminder["claim"]))
 
     def finish_reminder(self, reminder: dict, result: str, now: float) -> None:
         key = (reminder["id"], reminder["claim"])
@@ -504,6 +640,15 @@ class StateStore:
         with self._lock, self._conn() as c:
             row = c.execute("SELECT value FROM kv_state WHERE key=?", (key,)).fetchone()
         return str(row["value"]) if row else default
+
+    def compare_and_set_kv(self, key: str, expected: str, value: str) -> bool:
+        with self._lock, self._conn() as c:
+            c.execute("BEGIN IMMEDIATE")
+            row = c.execute("SELECT value FROM kv_state WHERE key=?", (key,)).fetchone()
+            if (row[0] if row else "{}") != expected:
+                return False
+            c.execute("INSERT OR REPLACE INTO kv_state VALUES(?,?,?)", (key, value, time.time()))
+            return True
 
     def set_kv(self, key: str, value: str) -> None:
         with self._lock, self._conn() as c:

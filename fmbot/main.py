@@ -42,6 +42,7 @@ async def _run_drivers(ob: OneBotClient, mx: MatrixClient, cfg) -> None:
         background = ChatBackground(ob, mx, cfg)
         tasks.extend((
             asyncio.create_task(background.run(background.deliver_due, 5)),
+            asyncio.create_task(background.run(background.sync_controls, 30)),
             asyncio.create_task(background.run(background.proactive_tick, 300)),
         ))
         await asyncio.gather(*tasks)
@@ -55,7 +56,7 @@ def main() -> None:
     store = StateStore(DATA_DIR / "fmbot.db", Path(cfg.legacy_db_path) if cfg.legacy_db_path else None)
     forge = SkillForge(CUSTOM_SKILLS_DIR, WORKSPACE_DIR)
     hl = HumanlikeManager(cfg)
-    llm = LLMRouter(cfg, vault)
+    llm = LLMRouter(cfg, vault, store)
     tools = ToolRegistry(cfg, vault, store, forge, humanlike=hl)
     react = ReactEngine(cfg, vault, store, llm, tools, humanlike=hl)
     ob = OneBotClient(cfg, vault, react)

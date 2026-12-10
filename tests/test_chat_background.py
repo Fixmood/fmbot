@@ -1,5 +1,6 @@
 import asyncio
 import time
+import pytest
 from datetime import datetime, timedelta, timezone
 
 from fmbot import matrix, onebot
@@ -186,3 +187,64 @@ def test_proactive_daily_cap_persists_and_resets_next_day(tmp_path):
     reopened = StateStore(path)
     assert not reopened.claim_proactive(room, "2026-12-10", 21, start + 20 * 35 * 60)
     assert reopened.claim_proactive(room, "2026-12-11", 22, start + 86400)
+
+
+def test_scheduled_agent_runs_in_origin_only_once_on_delivery_retry(tmp_path, monkeypatch):
+    cfg, store, tools, ob, matrix_client = setup_chat(tmp_path)
+    cfg.owner_ids = ["20001"]
+    scope = {"source": "qq", "chat_kind": "group", "chat_id": "90001", "sender_id": "20001"}
+    args = {"op": "create", "delay_seconds": 1, "prompt": "查一查待办", "mode": "agent"}
+    assert not tools.execute("schedule", args, scope)["ok"]
+    assert tools.execute("schedule", args, {**scope, "is_owner": True})["ok"]
+    with store._conn() as conn:
+        conn.execute("UPDATE reminders SET due_at=1,ready_at=1")
+    now = [time.time()]
+    runs, sent = [], []
+
+    def run(prompt, **opts):
+        runs.append((prompt, opts))
+        assert store.current_thread(opts["conv_key"])
+        return {"ok": True, "answer": "任务结果"}
+
+    async def send(action, params):
+        sent.append((action, params))
+        return {"status": "failed" if len(sent) == 1 else "ok"}
+
+    monkeypatch.setattr(ob.react, "run", run)
+    monkeypatch.setattr(ob, "send_action", send)
+    bg = ChatBackground(ob, matrix_client, cfg, clock=lambda: now[0])
+    asyncio.run(bg.deliver_due())
+    now[0] += 31
+    asyncio.run(bg.deliver_due())
+    assert runs == [("查一查待办", {**scope, "conv_key": "qq_group_90001", "is_owner": True})]
+    assert len(sent) == 2 and sent[0] == sent[1] == ("send_group_msg", {"group_id": 90001, "message": "定时任务｜任务结果"})
+    assert store.schedule("qq_group_90001", "20001", {"op": "list"})["reminders"] == []
+
+
+def test_interrupted_agent_is_reported_without_reexecution(tmp_path, monkeypatch):
+    cfg, store, _, ob, mx = setup_chat(tmp_path)
+    room = "qq_group_90001"
+    store.schedule(room, "20001", {"op": "create", "delay_seconds": 1, "prompt": "有副作用的操作", "mode": "agent"})
+    with store._conn() as conn:
+        conn.execute("UPDATE reminders SET ready_at=1,mode='running'")
+    sent = []
+
+    async def send(action, params):
+        sent.append(params["message"])
+        return {"status": "ok"}
+
+    monkeypatch.setattr(ob, "send_action", send)
+    monkeypatch.setattr(ob.react, "run", lambda *_, **__: pytest.fail("interrupted operation rerun"))
+    asyncio.run(ChatBackground(ob, mx, cfg).deliver_due())
+    assert sent == ["定时任务｜上次定时任务中途停止，执行结果未确认。"]
+
+
+def test_proactive_daily_mood_stays_stable_within_time_block(tmp_path):
+    cfg, _, _, ob, mx = setup_chat(tmp_path)
+    worker = ChatBackground(ob, mx, cfg)
+    tz = timezone(timedelta(hours=8))
+    early = datetime(2026, 12, 10, 9, 20, tzinfo=tz)
+    assert worker._mood("room", early) == worker._mood("room", early.replace(hour=11))
+    assert worker._mood("room", early) != worker._mood("room", early.replace(hour=22))
+    cfg.matrix_direct_rooms = ["!room:test"]
+    assert list(worker._proactive_rooms(["matrix:room:!room:test"])) == []

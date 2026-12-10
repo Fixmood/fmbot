@@ -1,17 +1,20 @@
 """HTTP Control Plane for FMBot (:18800)."""
 from __future__ import annotations
 
+import hmac
 import json
 import threading
+import uuid
 from http import HTTPStatus
 from urllib.parse import parse_qs, urlparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from .autonomy import AutonomyEngine
-from .config import BotConfig, CredentialVault, save_runtime_overrides
+from .config import BotConfig, CredentialVault
 from .react import ReactEngine
 from .admin_queries import AdminQueryService
 from .store import StateStore
+from .model_management import manage_models, selected_model
 from .tools import ToolRegistry
 
 
@@ -41,12 +44,34 @@ def create_http_server(
             n = min(int(self.headers.get("Content-Length") or "0"), 1024 * 1024)
             return json.loads(self.rfile.read(n) or b"{}") if n > 0 else {}
 
+        def _service_authorized(self) -> bool:
+            authorization = getattr(self, "headers", {}).get("Authorization", "")
+            return bool(vault.service_token) and hmac.compare_digest(
+                authorization.encode(), f"Bearer {vault.service_token}".encode(),
+            )
+
+        def _model_action(self, body: dict) -> None:
+            result = tools.execute("chat_model_manage", body, {"is_owner": True})
+            self._send_json(HTTPStatus.OK if result.get("ok") else HTTPStatus.BAD_REQUEST, result)
+
         def do_GET(self) -> None:
+            path = urlparse(self.path)
+            if path.path in ("/v1/models", "/v1/models/quota"):
+                if not self._service_authorized():
+                    self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "service authorization required"})
+                    return
+                if path.path == "/v1/models/quota":
+                    target = parse_qs(path.query).get("target", ["all"])[0]
+                    result = tools.execute("account_balance", {"target": target}, {"is_owner": True})
+                    self._send_json(HTTPStatus.OK if result.get("ok") else HTTPStatus.BAD_REQUEST, result)
+                else:
+                    self._model_action({"action": "status"})
+                return
             if self.path.startswith("/health"):
                 self._send_json(HTTPStatus.OK, {
                     "ok": True,
                     "service": "fmbot",
-                    "primary_provider": cfg.primary_provider,
+                    "primary_provider": (selected_model(store, "smart") or {}).get("provider", cfg.primary_provider),
                     "agy_model": getattr(cfg, "agy_model", ""),
                     "codex_model": getattr(cfg, "codex_model", "gpt-6.2-sol"),
                     "deepseek_model": getattr(cfg, "deepseek_model", "deepseek-chat"),
@@ -90,7 +115,7 @@ def create_http_server(
                     "ok": True,
                     "host": cfg.host,
                     "port": cfg.port,
-                    "primary_provider": cfg.primary_provider,
+                    "primary_provider": (selected_model(store, "smart") or {}).get("provider", cfg.primary_provider),
                     "agy_model": getattr(cfg, "agy_model", ""),
                     "codex_model": getattr(cfg, "codex_model", "gpt-6.2-sol"),
                     "deepseek_model": getattr(cfg, "deepseek_model", "deepseek-chat"),
@@ -165,38 +190,32 @@ def create_http_server(
                 self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
                 return
 
-            if self.path.startswith("/v1/models/switch"):
-                raw_p = str(body.get("provider") or "").strip().lower()
-                alias_map = {"fm-codex": "codex", "codex": "codex", "gpt": "codex", "agy": "agy", "agy-acp": "agy", "gemini": "agy"}
-                target = alias_map.get(raw_p, "deepseek" if "deepseek" in raw_p else "")
-                if target not in ("agy", "codex", "deepseek"):
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"unsupported provider: {raw_p}"})
+            if not isinstance(body, dict):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "JSON object required"})
+                return
+
+            if self.path in ("/v1/models", "/v1/models/switch"):
+                if not self._service_authorized():
+                    self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "service authorization required"})
                     return
-                updates: dict[str, Any] = {"primary_provider": target}
-                cfg.primary_provider = target
-                mid = str(body.get("model_id") or "").strip()
-                eff = str(body.get("effort") or "").strip().lower()
-                if mid:
-                    if target == "agy":
-                        cfg.agy_model = mid
-                        updates["agy_model"] = mid
-                    elif target == "codex":
-                        cfg.codex_model = mid
-                        updates["codex_model"] = mid
-                    else:
-                        cfg.deepseek_model = mid
-                        updates["deepseek_model"] = mid
-                if eff:
-                    cfg.reasoning_effort = eff
-                    updates["reasoning_effort"] = eff
-                save_runtime_overrides(updates)
-                self._send_json(HTTPStatus.OK, {
-                    "ok": True,
-                    "primary_provider": target,
-                    "model_id": mid,
-                    "effort": eff,
-                    "via": "fmbot",
-                })
+                if self.path == "/v1/models":
+                    self._model_action(body)
+                else:
+                    raw = str(body.get("provider") or "").strip().lower()
+                    provider = {"gpt": "codex", "fm-codex": "codex", "gemini": "agy", "agy-acp": "agy"}.get(raw, raw)
+                    if "deepseek" in provider:
+                        provider = "deepseek"
+                    model = str(body.get("model_id") or "").strip()
+                    if not model and provider in ("agy", "codex", "deepseek"):
+                        model = getattr(cfg, f"{provider}_model") or ("gemini-4-hydrogen-medium" if provider == "agy" else provider)
+                        if provider == "codex":
+                            model = "fm-codex"
+                    result = manage_models(cfg, vault, store, {"action": "switch", "name": "http-smart",
+                                           "slot": "smart", "provider": provider, "model": model,
+                                           "effort": str(body.get("effort") or "").strip().lower()})
+                    if result.get("ok"):
+                        result.update(primary_provider=provider, model_id=model, via="fmbot")
+                    self._send_json(HTTPStatus.OK if result.get("ok") else HTTPStatus.BAD_REQUEST, result)
                 return
             if self.path.startswith("/v1/ask"):
                 txt = str(body.get("prompt") or body.get("text") or "").strip()
@@ -209,17 +228,23 @@ def create_http_server(
                 except (TypeError, ValueError, OverflowError):
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "max_turns must be an integer"})
                     return
+                # Transport adapters establish identity themselves. HTTP callers need
+                # the existing service credential before supplying a scoped identity.
+                trusted = self._service_authorized()
+                if not trusted and any(body.get(key) for key in ("chat_id", "sender_id", "is_owner")):
+                    self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "scoped chat requests require service authorization"})
+                    return
                 res = react.run(
                     txt,
-                    conv_key=str(body.get("conv_key") or "api_default"),
-                    is_owner=bool(body.get("is_owner", True)),
-                    source=str(body.get("platform") or body.get("source") or "qq"),
+                    conv_key=str(body.get("conv_key") or "api_default") if trusted else f"api_anonymous_{uuid.uuid4().hex}",
+                    is_owner=trusted and bool(body.get("is_owner", True)),
+                    source=str(body.get("platform") or body.get("source") or "qq") if trusted else "api",
                     max_turns=max_turns,
                     tier=str(body.get("tier") or "smart"),
-                    chat_kind=str(body.get("chat_kind") or "private"),
-                    chat_id=str(body.get("chat_id") or ""),
-                    sender_id=str(body.get("sender_id") or ""),
-                    is_humanlike_override=body.get("humanlike") if "humanlike" in body else None,
+                    chat_kind=str(body.get("chat_kind") or "private") if trusted else "private",
+                    chat_id=str(body.get("chat_id") or "") if trusted else "",
+                    sender_id=str(body.get("sender_id") or "") if trusted else "",
+                    is_humanlike_override=body.get("humanlike") if trusted else False,
                 )
                 self._send_json(HTTPStatus.OK, res)
                 return

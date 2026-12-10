@@ -359,3 +359,10 @@ def test_matrix_novel_shortcuts_send_literal_and_recall_in_original_room(typing,
     assert sent == [(room, "[image] https://example.test/literal"), (room, "已停止小说，最近一段也已撤回。")]
     assert redactions == [(room, "$out1")]
     assert calls[0][2]["platform"] == "matrix" and calls[0][2]["requester_id"] == "@reader:test"
+
+
+def test_legacy_contest_text_uses_existing_domain_pick_endpoint(typing):
+    execute, _, calls, _, responses, _ = typing
+    responses["/contest/pick"] = {"title": "旧赛文", "content": "正文"}
+    assert execute("contest_text", source="虎杯", date="2026-01-05")["title"] == "旧赛文"
+    assert calls[-1] == ("/contest/pick", {"q": "", "source": "虎杯", "date": "2026-01-05"}, None)

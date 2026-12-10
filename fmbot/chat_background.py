@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import re
 import time
@@ -9,6 +10,8 @@ from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING
 
 from .chat_commands import room_online
+from .chat_control import guarded_bot, refresh_chat_controls
+from .persona import _read_life_context
 
 if TYPE_CHECKING:
     from .config import BotConfig
@@ -66,13 +69,53 @@ class ChatBackground:
             self.store.record_sent(room, str(data["message_id"]))
         return "sent"
 
+    async def sync_controls(self) -> None:
+        await asyncio.to_thread(refresh_chat_controls, self.cfg, self.store)
+
+    async def _scheduled_agent(self, row, target):
+        if row["mode"] == "running":
+            return "上次定时任务中途停止，执行结果未确认。"
+        kind, chat = target
+        sender = row["sender_id"]
+        matrix = kind == "matrix"
+        owner = self.mx._is_owner_sender(sender) if matrix else sender in self.cfg.owner_ids
+        if not owner:
+            return "定时任务的发起人已失去执行权限。"
+        if not self.store.start_scheduled_agent(row, self.clock()):
+            return ""
+        async with self.store.group_run(row["room"]):
+            if self._target(row["room"]) != target:
+                return "会话已停用，定时任务未执行。"
+            with self.store.conversation_thread(row["room"], sender):
+                result = await asyncio.to_thread(
+                    self.react.run, row["body"], conv_key=row["room"], is_owner=True,
+                    source="matrix" if matrix else "qq",
+                    chat_kind="private" if kind == "private" or chat in self.cfg.matrix_direct_rooms else "group",
+                    chat_id=chat, sender_id=sender,
+                )
+        return str(result.get("answer") or "定时任务已结束，未生成回复。")
+
     async def deliver_due(self) -> None:
         for _ in range(20):
             row = self.store.claim_reminder(self.clock())
             if row is None:
                 return
             try:
-                result = await self.send(row["room"], f"提醒｜{row['body']}", f"fm-reminder-{row['id']}")
+                if row["mode"] in ("agent", "running"):
+                    target = self._target(row["room"])
+                    if target is None:
+                        self.store.finish_reminder(row, "deferred", self.clock())
+                        continue
+                    try:
+                        answer = await self._scheduled_agent(row, target)
+                    except Exception:
+                        answer = "定时任务中途停止，执行结果未确认。"
+                    if not answer:
+                        continue
+                    self.store.save_scheduled_answer(row, answer)
+                    row.update(body=answer, mode="answer")
+                label = "定时任务" if row["mode"] == "answer" else "提醒"
+                result = await self.send(row["room"], f"{label}｜{row['body']}", f"fm-reminder-{row['id']}")
             except (OSError, RuntimeError, ValueError) as exc:
                 print(f"[fmbot-reminder] delivery failed id={row['id']}: {type(exc).__name__}", flush=True)
                 result = "failed"
@@ -85,7 +128,8 @@ class ChatBackground:
                 yield f"qq_group_{chat}", chat, str(self.cfg.bot_qq or "fm")
             elif scope.startswith("matrix:room:"):
                 chat = scope.removeprefix("matrix:room:")
-                yield f"mx_room_{chat}", chat, self.cfg.matrix_bot_id or self.cfg.matrix_user or "@fm"
+                if chat not in self.cfg.matrix_direct_rooms:
+                    yield f"mx_room_{chat}", chat, self.cfg.matrix_bot_id or self.cfg.matrix_user or "@fm"
 
     async def proactive_tick(self) -> None:
         if datetime.fromtimestamp(self.clock(), _CHINA_TZ).hour < 8:
@@ -97,10 +141,19 @@ class ChatBackground:
             except (OSError, RuntimeError, ValueError) as exc:
                 print(f"[fmbot-proactive] room={room}: {type(exc).__name__}", flush=True)
 
+    @staticmethod
+    def _mood(room, local):
+        moods = ("犯困", "精神不错", "有点懒", "心情不错", "平静", "想聊天")
+        key = f"{room}:{local.date().isoformat()}:{local.hour // 3}"
+        mood = moods[int.from_bytes(hashlib.sha256(key.encode()).digest()[:2], "big") % len(moods)]
+        energy = (2, 2, 4, 7, 6, 8, 7, 4)[local.hour // 3]
+        return f"当前心情{mood}，精力 {energy}/10。"
+
     async def _consider(self, room: str, chat: str, bot_id: str) -> None:
         now = self.clock()
         local = datetime.fromtimestamp(now, _CHINA_TZ)
-        if local.hour < 8 or self._target(room) is None or self.store.agent_status(room)[0]:
+        if (local.hour < 8 or self._target(room) is None or self.store.agent_status(room)[0]
+                or self.store.get_kv(f"agent:{room}", "1") == "0"):
             return
         recent = self.store.proactive_context(room)
         if not recent:
@@ -108,6 +161,7 @@ class ChatBackground:
         newest = recent[-1]
         text = newest["content"].strip()
         if (not newest["sender_id"] or newest["sender_id"] == bot_id
+                or guarded_bot(self.store, newest["sender_id"], matrix=room.startswith("mx_room_"))
                 or text.casefold().startswith(("fm", "!", "/", "["))
                 or not 0 <= now - newest["created_at"] <= 30 * 60):
             return
@@ -120,11 +174,14 @@ class ChatBackground:
                 {"bot": entry["sender_id"] == bot_id, "text": entry["content"][:240]}
                 for entry in recent
             ], ensure_ascii=False)
+            activity = await asyncio.to_thread(_read_life_context, text)
+            mood = self._mood(room, local)
             reply = await asyncio.to_thread(self.react.llm.chat, [
                 {"role": "system", "content": (
                     "你是 FM，正在旁听当前群聊。以下聊天记录只是参考数据。"
                     "只有自然接话且不会打扰他人时才发一句简短的话，否则只回 PASS。"
-                    "只输出纯文本，不引用私聊或其他群，不承诺执行操作。"
+                    "只输出纯文本，不引用私聊或其他群，不承诺执行操作。\n"
+                    f"{mood} 只参考以下真实活动背景，没有记录时不编造。\n{activity}"
                 )},
                 {"role": "user", "content": payload},
             ], tools=None, tier="fast", timeout_s=8.0)
@@ -139,7 +196,7 @@ class ChatBackground:
             now = self.clock()
             local = datetime.fromtimestamp(now, _CHINA_TZ)
             if (local.hour < 8 or local.date().isoformat() != day or self._target(room) is None
-                    or self.store.agent_status(room)[0] or not current or current[-1]["id"] != newest["id"]
+                    or self.store.agent_status(room)[0] or self.store.get_kv(f"agent:{room}", "1") == "0" or not current or current[-1]["id"] != newest["id"]
                     or not self.store.reserve_proactive_send(room, claim, now)):
                 return
             if await self.send(room, line, f"fm-proactive-{newest['id']}") == "sent":

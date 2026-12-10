@@ -30,6 +30,8 @@ class CredentialVault:
     onebot_token: str = ""
     deepseek_api_key: str = ""
     codex_api_key: str = ""
+    weilai_api_key: str = ""
+    botcf_api_key: str = ""
     tavily_keys: list[str] = field(default_factory=list)
     service_token: str = ""
     matrix_password: str = ""
@@ -38,7 +40,7 @@ class CredentialVault:
 
     def redact(self, text: str) -> str:
         out = str(text or "")
-        for secret in [self.onebot_token, self.deepseek_api_key, self.codex_api_key, self.service_token, self.matrix_password, self.matrix_access_token, self.fish_api_key, *self.tavily_keys]:
+        for secret in [self.onebot_token, self.deepseek_api_key, self.codex_api_key, self.weilai_api_key, self.botcf_api_key, self.service_token, self.matrix_password, self.matrix_access_token, self.fish_api_key, *self.tavily_keys]:
             s = (secret or "").strip()
             if len(s) >= 8 and s in out:
                 out = out.replace(s, s[:3] + "***" + s[-2:])
@@ -66,6 +68,9 @@ class BotConfig:
     require_approval_for_high_risk: bool = True
     primary_provider: str = "agy"  # agy | deepseek | codex
     agy_model: str = ""
+    agy_fast_model: str = ""
+    codex_fast_model: str = ""
+    deepseek_fast_model: str = ""
     codex_model: str = "gpt-6.2-sol"
     deepseek_model: str = "deepseek-chat"
     reasoning_effort: str = ""
@@ -80,6 +85,8 @@ class BotConfig:
     humanlike_dir: str = "/opt/fm-cosmobot/runtime/humanlike"
     humanlike_cache_ttl: float = 15.0
     group_gate_enabled: bool = False
+    inbound_delete_patterns: list[str] = field(default_factory=list)
+    huma_decode_script: str = "/opt/fm-cosmobot/runtime/huma/decode.py"
     matrix_enabled: bool = False
     matrix_homeserver: str = ""
     matrix_user: str = ""
@@ -175,7 +182,7 @@ def load_runtime() -> tuple[BotConfig, CredentialVault]:
                     if fld in ov and ov[fld] is not None:
                         setattr(cfg, fld, ov[fld])
                 sec = ov.get("secrets") if isinstance(ov.get("secrets"), dict) else {}
-                for sf in ("onebot_token", "deepseek_api_key", "codex_api_key", "service_token", "matrix_password", "matrix_access_token", "fish_api_key"):
+                for sf in ("onebot_token", "deepseek_api_key", "codex_api_key", "weilai_api_key", "botcf_api_key", "service_token", "matrix_password", "matrix_access_token", "fish_api_key"):
                     if sec.get(sf):
                         setattr(vault, sf, str(sec[sf]))
                 if isinstance(sec.get("tavily_keys"), list) and sec["tavily_keys"]:

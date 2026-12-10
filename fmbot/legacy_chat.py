@@ -46,6 +46,42 @@ class LegacyChat:
         except (OSError, sqlite3.Error):
             return None
 
+    def rich_thread(self, room: str, sender: str, message_id: str) -> list[dict]:
+        target = legacy_chat_keys(room)
+        if not target or not sender or not message_id:
+            return []
+        platform, keys = target
+        scope = f"platform_key=? AND chat_id IN ({','.join('?' for _ in keys)}) AND sender_id=?"
+        args = (platform, *keys, sender)
+        rows = self._rows(
+            f"SELECT message_id,thread_id,parent_chat_id,parent_message_id,messages_json FROM threads "
+            f"WHERE {scope} AND (message_id=? OR thread_id=(SELECT thread_id FROM threads WHERE {scope} "
+            "AND message_id=? ORDER BY id DESC LIMIT 1)) ORDER BY id", (*args, message_id, *args, message_id),
+        )
+        if not rows:
+            # Older exports did not carry lineage columns.
+            rows = self._rows(f"SELECT message_id,NULL,NULL,NULL,messages_json FROM threads WHERE {scope} AND message_id=?",
+                              (*args, message_id))
+        found = {}
+        pending = list(rows or [])
+        while pending:
+            mid, thread_id, parent_chat, parent, payload = pending.pop()
+            if mid in found:
+                continue
+            try:
+                transcript = json.loads(payload)
+            except (TypeError, ValueError):
+                continue
+            found[mid] = {"message_id": str(mid), "thread_id": thread_id, "parent_chat_id": parent_chat,
+                          "parent_message_id": parent, "transcript": transcript}
+            if parent and (parent_chat is None or str(parent_chat) in keys) and parent not in found:
+                parents = self._rows(
+                    f"SELECT message_id,thread_id,parent_chat_id,parent_message_id,messages_json FROM threads "
+                    f"WHERE {scope} AND message_id=? ORDER BY id DESC LIMIT 1", (*args, parent),
+                )
+                pending.extend(parents or [])
+        return list(found.values())
+
     def thread(self, room: str, sender: str, message_id: str, now: float) -> tuple[str, list[dict]]:
         target = legacy_chat_keys(room)
         if not target:
@@ -66,8 +102,10 @@ class LegacyChat:
             "AND (?='' OR sender_id=?) ORDER BY id DESC LIMIT 1",
             (platform, *keys, message_id, sender, sender),
         )
+        if not rows:
+            return "", []
         try:
-            transcript = json.loads(rows[0][0]) if rows else []
+            transcript = json.loads(rows[0][0])
         except (TypeError, ValueError):
             return "", []
         if not isinstance(transcript, list):
@@ -78,4 +116,4 @@ class LegacyChat:
                 content = _text_content(row.get("content"))
                 if content.strip():
                     messages.append({"role": row["role"], "content": content})
-        return (message_id, messages[-32:]) if messages else ("", [])
+        return message_id, messages[-32:]

@@ -147,3 +147,32 @@ def test_qq_reply_receives_same_thread_after_restart_and_many_sends(tmp_path, mo
     assert observed == [["初次提问"], ["初次提问", "答复", "继续提问"]]
     assert "601" not in second.react.store.recent_sent(room, True)
     assert second.react.store.is_bot_reply(room, "601")
+
+
+def test_rich_import_preserves_artifacts_and_lineage_without_other_users(tmp_path):
+    db_path = tmp_path / "rich.db"
+    legacy = [
+        {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}],
+         "attachments": [{"name": "screen.png", "uri": "res:42"}]},
+        {"role": "assistant", "tool_calls": [{"id": "abc", "function": {"name": "search"}}]},
+        {"role": "tool", "tool_call_id": "abc", "content": "原工具结果", "resources": ["res:43"]},
+    ]
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("CREATE TABLE threads(id INTEGER PRIMARY KEY, platform_key TEXT, chat_id BIGINT,sender_id TEXT,"
+                     "message_id TEXT,thread_id BIGINT,parent_chat_id BIGINT,parent_message_id TEXT,messages_json TEXT)")
+        conn.executemany("INSERT INTO threads VALUES(?,?,?,?,?,?,?,?,?)", [
+            (1, "qq", 99, "reader", "old1", 1, None, None, json.dumps(legacy)),
+            (2, "qq", 99, "reader", "old2", 2, 99, "old1", json.dumps(legacy)),
+            (3, "qq", 99, "other", "secret", 2, None, None, json.dumps(legacy)),
+        ])
+    path = tmp_path / "fmbot.db"
+    store = StateStore(path, db_path)
+    with store.conversation_thread("qq_group_99", "reader", "old2"):
+        thread = store.current_thread("qq_group_99")
+        records = {entry["message_id"]: entry for entry in store.imported_context(thread)}
+        assert set(records) == {"old1", "old2"}
+        assert records["old2"]["parent_message_id"] == "old1"
+        assert records["old1"]["transcript"] == legacy
+    assert len(StateStore(path, db_path).imported_context(thread)) == 2
+    store.reset_conversation("qq_group_99")
+    assert not store.imported_context(thread)

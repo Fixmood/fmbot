@@ -217,3 +217,194 @@ def test_retained_restart_approval_executes_at_most_once(tmp_path, monkeypatch):
     assert "已重启" in ob.react.try_quick_command(command, room, True, "group", "90001")
     assert "已处理" in ob.react.try_quick_command(command, room, True, "group", "90001")
     assert executed == [["systemctl", "restart", "fmbot.service"]]
+
+
+def test_followup_and_custom_triggers_are_room_and_sender_scoped(tmp_path, monkeypatch):
+    ob, mx = make_clients(tmp_path)
+    ob.cfg.active_groups.append("90002")
+    monkeypatch.setattr(onebot, "report_domain_event", lambda *_, **__: None)
+    monkeypatch.setattr(ob.react.humanlike, "is_enabled", lambda *_: False)
+    store = ob.react.store
+    context = {"conv_key": "qq_group_90001", "chat_id": "90001", "is_owner": True}
+    args = {"action": "add", "words": ["hey", "小风"]}
+    assert not ob.react.tools.execute("trigger_manage", args, {**context, "is_owner": False})["ok"]
+    assert ob.react.tools.execute("trigger_manage", args, context)["words"] == ["hey", "小风"]
+    assert ob._should_handle(qq_event("小风，555"))[:2] == (True, "555")
+    assert not ob._should_handle(qq_event("heythere"))[0]
+    assert not ob._should_handle(qq_event("小风，查资料", group=90002))[0]
+    store.open_followup("qq_group_90001", "20001")
+    assert not ob._should_handle(qq_event("别人的普通消息", sender=20002))[0]
+    for _ in range(3):
+        assert ob._should_handle(qq_event("接着上面的事"))[0]
+    assert not ob._should_handle(qq_event("再说一句"))[0]
+
+    store.chat_triggers("mx_room_!room:test", "add", ["小风"])
+    evt = {"type": "m.room.message", "event_id": "$trigger", "sender": "@reader:test",
+           "content": {"msgtype": "m.text", "body": "小风，555"}}
+    assert mx._should_handle_event("!room:test", evt)[0] and evt["_fm_typing_command"]["action"] == "ai_contest_text"
+
+
+def test_task_halt_and_recall_only_cancel_matching_runs(tmp_path):
+    ob, mx = make_clients(tmp_path)
+    store = ob.react.store
+    with store.agent_run("qq_group_90001", "20001", "42") as first, store.agent_run("qq_group_90001", "20002", "43") as second:
+        assert "没有" in chat_commands.halt_task(store, "qq_group_90001", "20002", False, "current", "42")
+        event = {"post_type": "notice", "notice_type": "group_recall", "group_id": 90001, "user_id": 20001, "message_id": 42}
+        assert not ob._should_handle(event)[0]
+        assert first.is_set() and not second.is_set()
+    with store.agent_run("mx_room_!room:test", "@reader:test", "$in") as run:
+        redaction = {"type": "m.room.redaction", "sender": "@other:test", "content": {"redacts": "$in"}}
+        assert not mx._should_handle_event("!room:test", redaction)[0] and not run.is_set()
+        redaction["sender"] = "@reader:test"
+        assert not mx._should_handle_event("!room:test", redaction)[0] and run.is_set()
+
+
+def test_ingress_combines_short_burst_and_scopes_followup_images():
+    from fmbot.ingress import ChatIngress
+
+    ingress = ChatIngress()
+
+    async def exercise():
+        head = asyncio.create_task(ingress.merge("qq_group_1", "101", "第一条", ["image1"], wait=0.05))
+        await asyncio.sleep(0)
+        assert ingress.pending("qq_group_1", "101") and not ingress.pending("qq_group_1", "102")
+        assert await ingress.merge("qq_group_1", "101", "第二条", ["image2"], wait=0.05) is None
+        assert await head == ("第一条\n第二条", ["image1", "image2"])
+        assert not ingress.pending("qq_group_1", "101")
+
+    asyncio.run(exercise())
+    ingress.images("qq_group_1", "101", ["image1"], followup=False)
+    assert ingress.images("qq_group_1", "101", [], followup=True) == ["image1"]
+    assert not ingress.images("qq_group_1", "101", [], followup=False)
+    assert not ingress.images("qq_group_2", "101", [], followup=True)
+    assert not ingress.images("qq_group_1", "102", [], followup=True)
+
+
+def test_backend_controls_sync_and_keep_agent_switch_separate(tmp_path, monkeypatch):
+    from fmbot import chat_control
+
+    ob, mx = make_clients(tmp_path)
+    ob.cfg.matrix_qq_bridges = {"!room:test": "90001"}
+    store = ob.react.store
+    policy = {"online": False, "updated_at": 1}
+
+    def fetch(url, **_):
+        if "/bot-guard/state" in url:
+            return {"enabled": True, "accounts": {"20002": "relay bot"}}
+        if "/group-state" in url:
+            return policy
+        if "/repeat-follow/state" in url:
+            return {"enabled": True, "global_enabled": True}
+        return {"capabilities": {"agent": False, "poke": False, "recall": False}}
+
+    monkeypatch.setattr(chat_control, "_http_json", fetch)
+    monkeypatch.setattr(onebot, "report_domain_event", lambda *_, **__: None)
+    chat_control.refresh_chat_controls(ob.cfg, store)
+    assert store.get_kv("online:mx_room_!room:test") == "0"
+    assert store.get_kv("repeat:qq_group_90001") == "1"
+    assert not ob._should_handle(qq_event("555"))[0]
+    policy["online"] = True
+    chat_control.refresh_chat_controls(ob.cfg, store)
+    assert ob._should_handle(qq_event("555"))[0]
+    assert not ob._should_handle(qq_event("FM 帮我聊天"))[0]
+    assert not ob._should_handle(qq_event("FM 555", sender=20002))[0]
+    assert chat_control.guarded_bot(store, "@qq_20002:pfeiwu.com", matrix=True)
+    assert not chat_control.guarded_bot(store, "@qq_20002:other.test", matrix=True)
+
+
+def test_legacy_inbound_moderation_and_fix_permissions(tmp_path, monkeypatch):
+    ob, _ = make_clients(tmp_path)
+    ob.cfg.inbound_delete_patterns = [r"^回收[0-9]+$"]
+    decoder = tmp_path / "decode.py"
+    decoder.write_text("import sys\nprint('解码：' + sys.argv[1])\n", encoding="utf-8")
+    ob.cfg.huma_decode_script = str(decoder)
+    replies, actions = [], []
+
+    async def reply(kind, target, chunks):
+        replies.extend(chunks)
+
+    async def action(name, payload):
+        actions.append((name, payload))
+        return {"status": "ok"}
+
+    monkeypatch.setattr(ob, "_send_reply_chunks", reply)
+    monkeypatch.setattr(ob, "send_action", action)
+    monkeypatch.setattr(onebot, "report_domain_event", lambda *_, **__: None)
+
+    async def exercise():
+        for text, sender in (("回收02", 20002), ("*fix abc", 20002), ("*fix abc", 20001)):
+            evt = qq_event(text, sender)
+            evt["message_id"] = 456
+            ok, body, owner, images = ob._should_handle(evt)
+            assert ok
+            await ob._dispatch(evt, body, owner, images)
+
+    asyncio.run(exercise())
+    assert actions == [("delete_msg", {"message_id": 456})]
+    assert "只对主人" in replies[0] and replies[1] == "解码：abc"
+
+
+def test_onebot_receive_resolves_echo_during_blocked_admission(tmp_path, monkeypatch):
+    import json
+
+    ob, _ = make_clients(tmp_path)
+    ob.cfg.onebot_enabled = True
+    ob.cfg.proxy_enabled = False
+    entered, release = threading.Event(), threading.Event()
+
+    def admission(evt):
+        entered.set()
+        assert release.wait(2)
+        return False, "", False, []
+
+    class Socket:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return None
+
+        async def __aiter__(self):
+            yield json.dumps(qq_event("先做模型准入"))
+            try:
+                assert await asyncio.to_thread(entered.wait, 1)
+                yield json.dumps({"echo": "pending", "status": "ok"})
+                assert ob._pending["pending"].done()
+            finally:
+                ob._running = False
+                release.set()
+
+    monkeypatch.setattr(ob, "_should_handle", admission)
+    monkeypatch.setattr(onebot.websockets, "connect", lambda *_, **__: Socket())
+
+    async def exercise():
+        ob._pending["pending"] = asyncio.get_running_loop().create_future()
+        await asyncio.wait_for(ob.run_forever(), timeout=3)
+        assert ob._pending["pending"].result()["status"] == "ok"
+
+    asyncio.run(exercise())
+
+
+def test_status_command_reports_only_sender_or_owner_scope(tmp_path, monkeypatch):
+    ob, _ = make_clients(tmp_path)
+    store = ob.react.store
+    sent = []
+    async def send(_kind, _target, chunks):
+        sent.extend(chunks)
+    monkeypatch.setattr(ob, "_send_reply_chunks", send)
+    monkeypatch.setattr(onebot, "report_domain_event", lambda *_, **__: None)
+
+    async def issue(sender, text):
+        evt = qq_event(text, sender=sender)
+        ok, cleaned, owner, images = ob._should_handle(evt)
+        assert ok
+        await ob._dispatch(evt, cleaned, owner, images)
+
+    room = "qq_group_90001"
+    with store.agent_run(room, "20002") as first, store.agent_run(room, "20003") as second:
+        store.update_agent_progress(room, first, phase="读取文件", completed_tools=2)
+        store.update_agent_progress(room, second, phase="查询文库", completed_tools=1)
+        asyncio.run(issue(20002, "/status"))
+        asyncio.run(issue(20001, "任务进度"))
+    assert "读取文件" in sent[0] and "查询文库" not in sent[0]
+    assert "读取文件" in sent[1] and "查询文库" in sent[1]

@@ -19,6 +19,8 @@ from .config import BotConfig, CredentialVault, WORKSPACE_DIR
 import base64
 from .media_bridge import fetch_bytes, generate_fish_tts, pick_meme_bytes, render_typst_png, to_cq_image, to_cq_record
 from .persona import HumanlikeManager
+from .model_management import account_balance, manage_models
+from .tool_tags import TAG_TOOLS
 from .sandbox import browse_url_sandbox, run_python_sandbox, run_shell_sandbox
 from .skill_forge import SkillForge
 from .store import StateStore
@@ -306,6 +308,35 @@ class ToolRegistry:
         return res
 
     def _register_builtins(self) -> None:
+        def _enable_tools(args, ctx):
+            tags = args.get("tags")
+            if not isinstance(tags, list) or not tags or not all(isinstance(tag, str) and tag in TAG_TOOLS for tag in tags):
+                return {"ok": False, "error": "请选择有效工具标签。", "available_tags": sorted(TAG_TOOLS)}
+            enabled = self.store.enable_thread_tags(str(ctx.get("conv_key") or ""), tags)
+            if enabled is None:
+                return {"ok": False, "error": "需要已绑定的会话线程。"}
+            allowed = {spec["function"]["name"] for spec in self.openai_schemas(bool(ctx.get("is_owner")))}
+            return {"ok": True, "tags": enabled, "tools": sorted(set().union(*(TAG_TOOLS[tag] for tag in enabled)) & allowed)}
+
+        self.register("tool_enable", "为当前线程增加工具标签，下一次模型调用生效。不会额外授予工具的权限。",
+                      {"type": "object", "properties": {
+                          "tags": {"type": "array", "items": {"type": "string", "enum": sorted(TAG_TOOLS)}},
+                      }, "required": ["tags"]}, _enable_tools)
+        self.register("chat_model_manage", "查看、验证、新增、编辑、删除模型档案，选择或重置 smart、fast、vision 档位。",
+                      {"type": "object", "properties": {
+                          "action": {"type": "string", "enum": ["status", "validate", "add", "edit", "delete", "select", "reset",
+                                                                  "codex_bridge_status", "codex_bridge_set"]},
+                          "name": {"type": "string"}, "model": {"type": "string"},
+                          "provider": {"type": "string", "enum": ["agy", "codex", "deepseek"]},
+                          "slot": {"type": "string", "enum": ["smart", "fast", "vision"]},
+                          "vision": {"type": "boolean"}, "effort": {"type": "string"},
+                      }, "required": ["action"]},
+                      lambda a, _: manage_models(self.cfg, self.vault, self.store, a, _http_json), owner_only=True)
+        self.register("account_balance", "查询已配置供应商的余额和配额。",
+                      {"type": "object", "properties": {
+                          "target": {"type": "string", "enum": ["all", "deepseek", "codex", "weilai", "botcf", "tavily"]},
+                      }}, lambda a, _: account_balance(self.cfg, self.vault, a.get("target") or "all", _http_json), owner_only=True)
+
         # 1. Sandboxed Python / Shell / Browser
         self.register(
             "run_python",
@@ -489,6 +520,63 @@ class ToolRegistry:
             owner_only=True,
         )
 
+        def _trigger_manage(a: dict, ctx: dict) -> dict:
+            room = str(ctx.get("conv_key") or "")
+            chat = str(ctx.get("chat_id") or "")
+            if not ((room == f"qq_group_{chat}" and chat in self.cfg.active_groups)
+                    or (room == f"mx_room_{chat}" and chat in self.cfg.matrix_active_rooms)):
+                return {"ok": False, "error": "请在已启用的群或房间管理触发词。"}
+            action = str(a.get("action") or "read")
+            words = a.get("words") or []
+            if action not in ("read", "set", "add", "remove", "reset"):
+                return {"ok": False, "error": "未知触发词操作。"}
+            if not isinstance(words, list) or not all(isinstance(word, str) and 2 <= len(word.strip()) <= 32
+                                                       and not any(ch in word for ch in "\r\n")
+                                                       and word.strip()[0] not in "/!" for word in words):
+                return {"ok": False, "error": "触发词须为 2–32 字的普通文本。"}
+            return {"ok": True, "words": self.store.chat_triggers(room, action, [word.strip() for word in words])}
+
+        self.register(
+            "trigger_manage", "由主人管理当前群或房间的自定义呼叫前缀。",
+            {"type": "object", "properties": {
+                "action": {"type": "string", "enum": ["read", "set", "add", "remove", "reset"]},
+                "words": {"type": "array", "items": {"type": "string"}},
+            }, "required": ["action"]},
+            _trigger_manage, owner_only=True,
+        )
+
+        def _group_control(a: dict, ctx: dict) -> dict:
+            room = str(ctx.get("conv_key") or "")
+            chat = str(ctx.get("chat_id") or "")
+            matrix = room == f"mx_room_{chat}" and chat in self.cfg.matrix_active_rooms
+            group = self.cfg.matrix_qq_bridges.get(chat, "") if matrix else chat
+            if not matrix and (room != f"qq_group_{chat}" or chat not in self.cfg.active_groups):
+                return {"ok": False, "error": "请在已启用的群或房间管理功能。"}
+            if not group:
+                return {"ok": False, "error": "当前 Matrix 房间未映射到 QQ 群。"}
+            base = self.cfg.domain_url.rstrip("/")
+            key = str(a.get("capability") or "")
+            if key and key not in {"agent", "library", "contest", "ai_contest", "scores", "recall", "repeat", "poke", "score_archive"}:
+                return {"ok": False, "error": "未知群功能。"}
+            if a.get("action") == "set":
+                if not key or type(a.get("enabled")) is not bool:
+                    return {"ok": False, "error": "修改功能需要 capability 与布尔 enabled。"}
+                result = _http_json(base + "/group-capability", {"group_id": group, "capability": key, "enabled": a["enabled"]})
+                if result.get("ok") is not False and isinstance(result.get("enabled"), bool):
+                    value = str(int(result["enabled"]))
+                    self.store.set_kv(f"capability:{room}:{key}", value)
+                    if key == "agent":
+                        self.store.set_kv(f"agent:{room}", value)
+                return result
+            return _http_json(base + "/group-capability?" + urlencode({"group_id": group, "capability": key}))
+
+        self.register("group_control", "查看或修改当前 QQ 群或对应桥接群的后台能力开关。",
+                      {"type": "object", "properties": {
+                          "action": {"type": "string", "enum": ["status", "set"]},
+                          "capability": {"type": "string"},
+                          "enabled": {"type": "boolean"},
+                      }, "required": ["action"]}, _group_control, owner_only=True)
+
         # 5. Workspace Read/Write
         def _safe_ws_path(rel: str) -> Path | None:
             p = (WORKSPACE_DIR / (rel or "").lstrip("/")).resolve()
@@ -544,6 +632,8 @@ class ToolRegistry:
         )
 
         def _schedule(a: dict, ctx: dict) -> dict:
+            if a.get("op") == "create" and a.get("mode") == "agent" and not ctx.get("is_owner"):
+                return {"ok": False, "error": "仅主人可安排定时 Agent 执行。"}
             source = str(ctx.get("source") or "").lower()
             chat = str(ctx.get("chat_id") or "")
             sender = str(ctx.get("sender_id") or "")
@@ -558,12 +648,13 @@ class ToolRegistry:
 
         self.register(
             "schedule",
-            "在当前会话创建、列出或取消发送者自己的定时提醒。提醒到期时原样发送 prompt 文本到原会话。",
+            "在当前会话管理定时提醒。默认原样发送正文，主人可显式选 agent 模式到点运行任务。",
             {"type": "object", "properties": {
                 "op": {"type": "string", "enum": ["create", "list", "delete"]},
                 "delay_seconds": {"type": "integer"},
                 "prompt": {"type": "string"},
                 "schedule_id": {"type": "integer"},
+                "mode": {"type": "string", "enum": ["reminder", "agent"]},
             }, "required": ["op"]},
             _schedule,
         )
@@ -1001,6 +1092,8 @@ class ToolRegistry:
             if act in {"typing_score_archive", "library_score", "library_mark_recalled", "library_single_start"} and not quick:
                 return {"ok": False, "error": "Action only available to the typing shortcut router"}
             if act == "typing_score_archive":
+                if ctx.get("conv_key") and self.store.get_kv(f"capability:{ctx['conv_key']}:score_archive", "1") == "0":
+                    return {"ok": True, "score_archived": False}
                 return _http_json(base + "/events/message", {
                     "platform": plat, "group_id": cid if is_group else "", "message_id": ctx.get("message_id") or "",
                     "sender_id": uid, "sender_name": ctx.get("sender_name") or uid,
@@ -1038,7 +1131,7 @@ class ToolRegistry:
 
             get_map = {
                 "leaderboard": ("/ai-contest/leaderboard", {"date": day} if day else None),
-                "contest_text": ("/contest/text", None),
+                "contest_text": ("/contest/pick", contest_filters),
                 "stats": ("/typing/stats", None),
                 "library_stats": ("/library/stats", None),
                 "contest_search": ("/contest/search", {**contest_filters, "limit": limit}),
@@ -1049,6 +1142,8 @@ class ToolRegistry:
             if act in get_map:
                 return get(*get_map[act])
             if act in ("competition_scores", "competition_summary", "score_analysis"):
+                if not typing_enabled("scores"):
+                    return {"ok": False, "disabled": True, "error": "本群未开启成绩查询。"}
                 if day or dates or days is not None or act == "score_analysis":
                     span = {"start_date": day, "end_date": day} if day else {}
                     return get("/analysis/scores", {**profile, **span, **dates,
