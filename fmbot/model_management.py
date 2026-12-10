@@ -147,12 +147,23 @@ def account_balance(cfg, vault, target, fetch):
             filtered = {field: data[field] for field in fields if field in data}
             usage = _clean_usage(filtered)
             if provider == "codex" and isinstance(data.get("fields"), list):
-                usage["windows"] = [
-                    {"window": entry[0], "remaining_percent": float(match[1])}
-                    for entry in data["fields"] if isinstance(entry, (list, tuple)) and len(entry) == 2
-                    and isinstance(entry[0], str) and re.fullmatch(r"(?:短周期|长周期|\d+ (?:天|小时|分钟))", entry[0])
-                    and (match := re.match(r"剩余 ([0-9]+(?:\.[0-9]+)?)%", str(entry[1]))) and 0 <= float(match[1]) <= 100
-                ]
+                usage["windows"] = []
+                for entry in data["fields"]:
+                    if not isinstance(entry, (list, tuple)) or len(entry) != 2:
+                        continue
+                    label, detail = entry
+                    if not isinstance(label, str) or not re.fullmatch(r"(?:短周期|长周期|\d+ (?:天|小时|分钟))", label):
+                        continue
+                    if not isinstance(detail, str):
+                        continue
+                    match = re.match(r"剩余 ([0-9]+(?:\.[0-9]+)?)%", detail)
+                    if not match or not 0 <= float(match[1]) <= 100:
+                        continue
+                    window = {"window": label, "remaining_percent": float(match[1])}
+                    reset = re.search(r"，(\d{2}-\d{2} \d{2}:\d{2}) 重置（北京时间）$", detail)
+                    if reset:
+                        window["reset_beijing"] = reset[1]
+                    usage["windows"].append(window)
             if provider == "tavily" and isinstance(filtered.get("account"), dict):
                 account = filtered["account"]
                 usage["account"] = _clean_usage({k: account[k] for k in ("plan_usage", "plan_limit", "paygo_usage", "paygo_limit") if k in account})
@@ -160,6 +171,20 @@ def account_balance(cfg, vault, target, fetch):
         except (OSError, ValueError, TypeError):
             output[provider] = {"ok": False, "error": "余额或配额接口暂不可用。"}
     return {"ok": any(item["ok"] for item in output.values()), "providers": output}
+
+
+def format_codex_quota(result):
+    provider = result.get("providers", {}).get("codex", {})
+    windows = provider.get("usage", {}).get("windows") or []
+    if not provider.get("ok") or not windows:
+        return "Codex 额度暂时查不到。"
+    lines = ["Codex 额度"]
+    for window in windows:
+        line = f"{window['window']}剩余 {window['remaining_percent']:g}%"
+        if reset := window.get("reset_beijing"):
+            line += f"，{reset} 重置（北京时间）"
+        lines.append(line)
+    return "\n".join(lines)
 
 
 def _clean_usage(value):

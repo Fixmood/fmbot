@@ -28,6 +28,31 @@ def qq_event(text, sender=20001, group=90001):
             "user_id": sender, "raw_message": text}
 
 
+def test_codex_quota_qq_owner_direct_reply(tmp_path, monkeypatch):
+    ob, _ = make_clients(tmp_path)
+    monkeypatch.setattr(onebot, "report_domain_event", lambda *args, **kwargs: None)
+    sent = []
+
+    async def send_chunks(kind, target, chunks):
+        sent.extend(chunks)
+
+    def execute(name, args, context):
+        assert (name, args, context) == ("account_balance", {"target": "codex"}, {"is_owner": True})
+        return {"providers": {"codex": {"ok": True, "usage": {"windows": [
+            {"window": "5 小时", "remaining_percent": 84.0, "reset_beijing": "12-10 16:25"}
+        ]}}}}
+
+    monkeypatch.setattr(ob, "_send_reply_chunks", send_chunks)
+    monkeypatch.setattr(ob.react.tools, "execute", execute)
+    request = qq_event("Codex 额度还剩多少")
+    assert ob._should_handle(request)[0] and request["_fm_codex_quota"]
+    not_owner = qq_event("Codex 额度还剩多少", sender=20002)
+    ob._should_handle(not_owner)
+    assert "_fm_codex_quota" not in not_owner
+    asyncio.run(ob._dispatch(request, "Codex 额度还剩多少", True))
+    assert "剩余 84%" in sent[0] and "12-10 16:25" in sent[0]
+
+
 def test_qq_management_commands_and_whitelist(tmp_path, monkeypatch):
     ob, _ = make_clients(tmp_path)
     store = ob.react.store

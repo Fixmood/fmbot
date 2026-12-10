@@ -77,13 +77,13 @@ def test_quota_filters_secrets_and_legacy_codex_windows(tmp_path):
     def fetch(url, **kwargs):
         calls.append((url, kwargs))
         if "/codex/quota" in url:
-            return {"available": True, "fields": [["5 小时", "剩余 84%，稍后重置"], ["credential", "keep-private"]]}
+            return {"available": True, "fields": [["5 小时", "剩余 84%，12-10 16:25 重置（北京时间）"], ["credential", "keep-private"]]}
         if "tavily" in url:
             return {"account": {"plan_limit": 1000, "plan_usage": 950, "email": "private-email"}}
         return {"is_available": True, "balance_infos": [{"currency": "CNY", "total_balance": "2.5", "token": "secret"}]}
 
     result = account_balance(cfg, vault, "all", fetch)
-    assert result["providers"]["codex"]["usage"]["windows"] == [{"window": "5 小时", "remaining_percent": 84.0}]
+    assert result["providers"]["codex"]["usage"]["windows"] == [{"window": "5 小时", "remaining_percent": 84.0, "reset_beijing": "12-10 16:25"}]
     assert result["providers"]["tavily"]["usage"]["account"] == {"plan_limit": 1000, "plan_usage": 950}
     assert result["providers"]["deepseek"]["usage"]["balance_infos"] == [{"currency": "CNY", "total_balance": "2.5"}]
     assert "private" not in json.dumps(result)

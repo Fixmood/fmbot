@@ -13,6 +13,7 @@ from urllib.request import Request, urlopen
 
 import websockets
 
+from .model_management import format_codex_quota
 from .chat_commands import chat_command, dispatch_chat_command, halt_task, is_bang_command, registered_trigger, repeat_text, room_online, task_halt, progress_request, task_progress
 from .chat_control import decode_huma, deletion_match, fix_codes, guarded_bot, huma_annotation
 from .config import BotConfig, CredentialVault
@@ -287,6 +288,15 @@ class OneBotClient:
         command_text = _CQ_AT_RE.sub("", clean_raw).strip()
         if is_bang_command(command_text):
             return False, "", False, []
+        if is_owner and online and (
+            (mtype == "group" and gid in self.cfg.active_groups) or mtype == "private"
+        ) and re.search(r"codex", command_text, re.IGNORECASE) and re.search(
+            r"额度|用量|限额|配额|余额|还剩|重置|quota", command_text, re.IGNORECASE
+        ) and not re.search(
+            r"全部|所有|各家|各平台|deepseek|tavily|weilai|botcf|深度求索", command_text, re.IGNORECASE
+        ):
+            evt["_fm_codex_quota"] = True
+            return True, command_text, is_owner, []
         command = chat_command(command_text)
         if command is not None:
             evt["_fm_admin_command"] = command
@@ -742,6 +752,13 @@ class OneBotClient:
         if "_fm_huma_codes" in evt:
             answer = await asyncio.to_thread(decode_huma, self.cfg, evt["_fm_huma_codes"], is_owner)
             await self._send_reply_chunks(mtype, target_id, [answer])
+            return
+
+        if evt.get("_fm_codex_quota") and is_owner and uid in self.cfg.owner_ids:
+            result = await asyncio.to_thread(
+                self.react.tools.execute, "account_balance", {"target": "codex"}, {"is_owner": True}
+            )
+            await self._send_reply_chunks(mtype, target_id, [format_codex_quota(result)])
             return
 
         if evt.get("_fm_progress"):

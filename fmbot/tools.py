@@ -332,7 +332,7 @@ class ToolRegistry:
                           "vision": {"type": "boolean"}, "effort": {"type": "string"},
                       }, "required": ["action"]},
                       lambda a, _: manage_models(self.cfg, self.vault, self.store, a, _http_json), owner_only=True)
-        self.register("account_balance", "查询已配置供应商的余额和配额。",
+        self.register("account_balance", "查询已配置供应商的余额和配额。汇报 Codex 时，如果窗口有 reset_beijing，请同时列出北京时间重置时间。",
                       {"type": "object", "properties": {
                           "target": {"type": "string", "enum": ["all", "deepseek", "codex", "weilai", "botcf", "tavily"]},
                       }}, lambda a, _: account_balance(self.cfg, self.vault, a.get("target") or "all", _http_json), owner_only=True)
