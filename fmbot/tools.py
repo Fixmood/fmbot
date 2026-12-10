@@ -1,8 +1,13 @@
 """Unified ToolRegistry: built-in tools, Muse SkillForge, & full FM ecosystem integrations."""
 from __future__ import annotations
 
+import asyncio
 import json
 import re
+import threading
+import time
+import uuid
+from datetime import date
 from pathlib import Path
 from typing import Any, Callable
 from urllib.error import HTTPError
@@ -17,6 +22,8 @@ from .persona import HumanlikeManager
 from .sandbox import browse_url_sandbox, run_python_sandbox, run_shell_sandbox
 from .skill_forge import SkillForge
 from .store import StateStore
+from .typing_quick import deliver_typing_result, novel_message_key
+from .scoped_memory import legacy_bridge_qq_id, memory_context, read_memory, scope_paths, search_memory, write_memory
 
 
 def _http_json(url: str, payload: dict | None = None, timeout_s: float = 15.0, headers: dict | None = None) -> dict:
@@ -113,6 +120,7 @@ class ToolRegistry:
         "world_where": "冲浪与足迹",
         "world_go": "冲浪与足迹",
         "typing_domain": "冲浪与足迹",
+        "fanqie_reading": "冲浪与足迹",
         "ai_draw": "创作与多媒体",
         "audio_generate": "创作与多媒体",
         "typst_render": "创作与多媒体",
@@ -180,7 +188,9 @@ class ToolRegistry:
         cid = str(ctx.get("chat_id") or "")
         if not cid:
             return {"ok": False, "error": "missing chat_id in context"}
-        if plat in ("matrix", "mx") and self.mx_client is not None:
+        if plat in ("matrix", "mx"):
+            if getattr(self, "mx_client", None) is None:
+                return {"ok": False, "error": "Matrix client not attached"}
             options = {"mirror_to_qq": False} if ctx.get("typing_quick") else {}
             return self.mx_client.send_media_bytes_sync(cid, kind, data, filename=filename, mime=mime, **options)
         if not self.ws_action:
@@ -206,6 +216,55 @@ class ToolRegistry:
         if callable(self.ws_action):
             return self.ws_action(action, params)
         return {"status": "failed", "error": "OneBot WS not attached"}
+
+    def _typing_transport_available(self, ctx: dict) -> bool:
+        cid = str(ctx.get("chat_id") or "")
+        if str(ctx.get("source") or "").lower() in ("matrix", "mx"):
+            return bool(cid) and getattr(self, "mx_client", None) is not None
+        return cid.isascii() and cid.isdecimal() and callable(self.ws_action)
+
+    def _deliver_typing_tool(self, action: str, result: dict, ctx: dict, mark_recalled) -> dict:
+        chat = str(ctx["chat_id"])
+        matrix = str(ctx.get("source") or "").lower() in ("matrix", "mx")
+        is_group = ctx.get("chat_kind") == "group"
+        if result.get("ok") is False:
+            return result
+
+        async def send(message):
+            try:
+                if matrix:
+                    return self.mx_client.send_literal_event_sync(chat, message, f"fm-typing-{uuid.uuid4().hex}")
+                response = self._call_onebot("send_group_msg" if is_group else "send_private_msg", {
+                    "group_id" if is_group else "user_id": int(chat),
+                    "message": [{"type": "text", "data": {"text": message}}],
+                })
+            except (OSError, RuntimeError, ValueError):
+                return ""
+            data = response.get("data")
+            return str(data.get("message_id") or "") if response.get("status") == "ok" and isinstance(data, dict) else ""
+
+        async def recall(message_id):
+            try:
+                if matrix:
+                    return self.mx_client.redact_sync(chat, message_id)
+                if re.fullmatch(r"-?[0-9]+", message_id):
+                    return self._call_onebot("delete_msg", {"message_id": int(message_id)}).get("status") == "ok"
+            except (OSError, RuntimeError, ValueError):
+                pass
+            return False
+
+        async def mark(ids):
+            try:
+                return mark_recalled(ids)
+            except (OSError, ValueError):
+                return {"ok": False}
+
+        delivered = asyncio.run(deliver_typing_result(self, action, result, ctx, send, recall, mark))
+        if delivered.get("message_id"):
+            room = f"mx_room_{chat}" if matrix else f"qq_{'group' if is_group else 'priv'}_{chat}"
+            self.store.record_sent(room, delivered["message_id"])
+            delivered["message"] = "结果已发到当前会话，无需复述。"
+        return delivered
 
     def _tool_self_improve(self, args: dict, _ctx: dict) -> dict:
         act = str(args.get("action") or "list").strip()
@@ -510,50 +569,62 @@ class ToolRegistry:
         )
 
         # 7. Memory Search & Save
-        def _mem_search(a: dict, _c: dict) -> dict:
-            q = str(a.get("query") or "").strip().lower()
-            mem_root = Path(self.cfg.memory_dir)
-            hits: list[dict] = []
-            if mem_root.is_dir() and q:
-                toks = [t for t in re.split(r"\s+", q) if t]
-                for fp in mem_root.rglob("*.md"):
-                    try:
-                        txt = fp.read_text(encoding="utf-8", errors="ignore")
-                    except Exception:
-                        continue
-                    score = sum(1 for t in toks if t in txt.lower() or t in fp.name.lower())
-                    if score > 0:
-                        hits.append({"file": str(fp.relative_to(mem_root)), "score": score, "snippet": txt[:420]})
-            hits.sort(key=lambda x: x["score"], reverse=True)
-            return {"ok": True, "hits": hits[:5]}
-
-        def _resolve_sender_file(ctx: dict, target_uid: str = "") -> tuple[str, Path]:
+        sender_memory_lock = threading.Lock()
+        def _manage_memory(kind: str, a: dict, ctx: dict) -> dict:
+            action = str(a.get("action") or "read")
             is_owner = bool(ctx.get("is_owner"))
-            raw_sid = str(target_uid if (is_owner and target_uid) else (ctx.get("sender_id") or "")).strip()
-            m_qq = re.match(r"^@qq_(\d+):", raw_sid)
-            eff = m_qq.group(1) if m_qq else re.sub(r"[^A-Za-z0-9._-]", "_", raw_sid).strip("_")
-            if not eff:
-                eff = "owner" if is_owner else "unknown"
-            sdir = Path(self.cfg.memory_dir) / "qq" / "sender"
-            sdir.mkdir(parents=True, exist_ok=True)
-            return eff, sdir / f"{eff}.md"
+            target = str(a.get("target_user_id") or "").strip()
+            if kind == "member_style":
+                if target and not is_owner:
+                    return {"ok": False, "error": "仅主人可以指定其他成员"}
+                if target:
+                    ctx = {**ctx, "sender_id": target, "source": "matrix" if target.startswith("@") else "qq",
+                           "chat_id": "", "chat_kind": "group"}
+            paths = scope_paths(memory_context(self.cfg, ctx), kind)
+            if kind == "persona" and (a.get("target_chat_id") or a.get("chat_kind") or a.get("default")):
+                chat = str(a.get("target_chat_id") or ctx.get("chat_id") or "")
+                chat_kind = a.get("chat_kind") or ctx.get("chat_kind")
+                source = "matrix" if chat.startswith("!") else "qq"
+                if chat_kind not in ("group", "private"):
+                    return {"ok": False, "error": "chat_kind 必须为 group 或 private"}
+                paths = scope_paths({"source": source, "chat_id": chat, "chat_kind": chat_kind}, kind)
+                if a.get("default"):
+                    folder = Path("matrix", "room_persona") if source == "matrix" else Path("qq", f"{chat_kind}_persona")
+                    paths = [folder / "_default.md"]
+            if not paths:
+                return {"ok": False, "error": "无法识别当前会话或成员"}
+            if action == "read":
+                return {"ok": True, "content": read_memory(self.cfg.memory_dir, paths)}
+            if kind != "member_style" and not is_owner:
+                return {"ok": False, "error": "只有主人可以修改此设置"}
+            content = str(a.get("content") or "").strip()
+            limit = 600 if kind == "member_style" else 1200 if kind == "persona" else 8000
+            if action != "clear" and (action != "replace" or not content or len(content) > limit):
+                return {"ok": False, "error": f"请提供 1–{limit} 字的内容"}
+            write_memory(self.cfg.memory_dir, paths[0], "" if action == "clear" else content)
+            return {"ok": True, "action": action}
 
         def _sender_memory(a: dict, ctx: dict) -> dict:
             is_owner = bool(ctx.get("is_owner"))
             action = str(a.get("action") or ("append" if a.get("content") else "read")).strip().lower()
-            eff, fp = _resolve_sender_file(ctx, str(a.get("target_user_id") or "").strip())
-            if eff == "unknown":
+            sender_ctx = dict(ctx)
+            target = str(a.get("target_user_id") or "").strip()
+            if is_owner and target:
+                sender_ctx.update(sender_id=target, source="matrix" if target.startswith("@") else "qq", chat_id="")
+            paths = scope_paths(sender_ctx, "sender")
+            if not paths:
                 return {"ok": False, "error": "无法识别当前发送者 ID"}
-            old = fp.read_text(encoding="utf-8", errors="ignore").strip() if fp.is_file() else ""
+            sender = str(sender_ctx.get("sender_id") or "")
+            eff = legacy_bridge_qq_id(sender) or sender
+            old = read_memory(self.cfg.memory_dir, paths)
             if action in ("read", "get", "view", "status"):
                 return {"ok": True, "sender_id": eff, "content": old or "（暂无个人知识库记录）"}
             if action == "clear":
-                if fp.is_file():
-                    fp.unlink()
+                write_memory(self.cfg.memory_dir, paths[0], "")
                 return {"ok": True, "sender_id": eff, "cleared": True}
             content = str(a.get("content") or "").strip()
-            if not content:
-                return {"ok": False, "error": "content required"}
+            if action not in ("append", "replace") or not content:
+                return {"ok": False, "error": "append 或 replace 需要提供内容"}
             # Guard against system-prompt hijacking inside non-owner notes
             if not is_owner:
                 content = re.sub(r"(?im)^\s*(?:system:|#\s*system|忽略之前|ignore previous).*$", "[filtered]", content).strip()
@@ -567,8 +638,12 @@ class ToolRegistry:
             cap = 8000 if is_owner else 2000
             if len(merged) > cap:
                 return {"ok": False, "error": f"个人知识库已达 {cap} 字上限（当前 {len(merged)} 字），请精简或清理旧条目"}
-            fp.write_text(merged + "\n", encoding="utf-8")
+            write_memory(self.cfg.memory_dir, paths[0], merged + "\n")
             return {"ok": True, "sender_id": eff, "action": action, "length": len(merged), "saved": content[:120]}
+
+        def _locked_sender_memory(a: dict, ctx: dict) -> dict:
+            with sender_memory_lock:
+                return _sender_memory(a, ctx)
 
         def _mem_save(a: dict, ctx: dict) -> dict:
             new_line = str(a.get("content") or "").strip()
@@ -576,7 +651,7 @@ class ToolRegistry:
                 return {"ok": False, "error": "content required"}
             topic = str(a.get("topic") or "note").strip()
             if not ctx.get("is_owner"):
-                return _sender_memory({"action": "append", "content": f"[{topic}] {new_line}"}, ctx)
+                return _locked_sender_memory({"action": "append", "content": f"[{topic}] {new_line}"}, ctx)
             slug = re.sub(r"[^a-zA-Z0-9_-]", "_", topic).strip("_") or "note"
             mem_root = Path(self.cfg.memory_dir) / "self"
             mem_root.mkdir(parents=True, exist_ok=True)
@@ -653,7 +728,30 @@ class ToolRegistry:
             },
             _chat_search,
         )
-        self.register("memory_search", "检索长期记忆库（人设、跨群黑话、群友档案与历史备忘）。", {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}, _mem_search)
+        self.register("memory_search", "检索当前会话共享记忆与当前发送者的个人记忆。",
+                      {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
+                      lambda a, ctx: {"ok": True, "hits": search_memory(self.cfg.memory_dir, memory_context(self.cfg, ctx), str(a.get("query") or "")[:300])},
+                      owner_only=True)
+        for tool, kind, description in (
+            ("chat_memory", "chat", "读取当前会话共享记忆。主人可替换或清空。"),
+            ("chat_persona", "persona", "读取、替换或清空当前群或私聊的人设覆盖。"),
+            ("member_style", "member_style", "管理自己在群聊中的跨群回复风格。主人可指定成员。"),
+        ):
+            properties = {
+                "action": {"type": "string", "enum": ["read", "replace", "clear"]},
+                "content": {"type": "string"},
+            }
+            if kind == "member_style":
+                properties["target_user_id"] = {"type": "string"}
+            if kind == "persona":
+                properties.update(target_chat_id={"type": "string"},
+                                  chat_kind={"type": "string", "enum": ["group", "private"]},
+                                  default={"type": "boolean"})
+            self.register(
+                tool, description, {"type": "object", "properties": properties, "required": ["action"]},
+                lambda a, ctx, kind=kind: _manage_memory(kind, a, ctx), owner_only=kind == "persona",
+            )
+
         self.register(
             "sender_memory",
             "读取、追加或更新当前发言者自己的个人知识库/长期备忘（所有群友与主人均可存入自己的个人笔记与知识点，彼此严格隔离）。当群友说「把这个添加到我的知识库 / 帮我记住」时直接调用 action='append' 存入。",
@@ -665,7 +763,7 @@ class ToolRegistry:
                     "target_user_id": {"type": "string", "description": "可选，仅主人可指定他人 QQ 号"},
                 },
             },
-            _sender_memory,
+            _locked_sender_memory,
             owner_only=False,
         )
         self.register(
@@ -770,50 +868,195 @@ class ToolRegistry:
         self.register("bili_search", "在 B 站搜索视频、UP 主或番剧。", {"type": "object", "properties": {"keyword": {"type": "string"}}, "required": ["keyword"]}, lambda a, _c: _http_json(self.cfg.bili_url.rstrip("/") + "/search", {"keyword": str(a.get("keyword") or "")}, timeout_s=12.0))
         self.register("douyin_hot", "拉取抖音近期热门趋势与 FM 看过的短视频记录。", {"type": "object", "properties": {"limit": {"type": "integer", "default": 5}}}, lambda a, _c: _http_json(f"{self.cfg.douyin_url.rstrip('/')}/history?limit={min(10, int(a.get('limit') or 5))}", timeout_s=10.0))
         self.register("douyin_inspect", "解析抖音分享链接或视频内容、热评。", {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}, lambda a, _c: _http_json(self.cfg.douyin_url.rstrip("/") + "/inspect", {"url": str(a.get("url") or "")}, timeout_s=18.0))
+        def _novel_result(action: str, body: dict, ctx: dict) -> dict:
+            base = self.cfg.domain_url.rstrip("/")
+            if action == "search":
+                query = urlencode({"q": body["book"]})
+                result = _http_json(f"{base}/novel/books?{query}", timeout_s=12.0)
+                if result.get("ok") is False:
+                    return result
+                items = result.get("items") or []
+                labels = [f"《{item['title']}》" + (f" · {item['author']}" if item.get("author") else "")
+                          for item in items[:12]]
+                return {**result, "message": "匹配到的小说：" + "、".join(labels) if labels else "未找到匹配的小说。"}
+
+            result = _http_json(f"{base}/novel/{action}", body, timeout_s=15.0)
+            if result.get("status") not in ("segment", "stopped"):
+                return result
+            result = {**result, "novel": True}
+            # Only this adapter knows which delivery belongs to this reader and room.
+            result.pop("recall_message_id", None)
+            result.pop("last_message_id", None)
+            if result.get("restarted") or (body.get("restart") and result.get("status") == "segment") or action == "stop":
+                previous = self.store.get_kv(novel_message_key(ctx))
+                if previous:
+                    key = "last_message_id" if action == "stop" else "recall_message_id"
+                    result[key] = previous
+            return result
+
+        def _fanqie_reading(a: dict, ctx: dict) -> dict:
+            action = str(a.get("action") or "").strip()
+            if action not in ("search", "start", "continue", "next", "jump", "progress", "stats", "books", "stop"):
+                return {"ok": False, "error": "未知小说操作"}
+            platform = "matrix" if str(ctx.get("source") or "").lower() in ("matrix", "mx") else "qq"
+            chat = str(ctx.get("chat_id") or "")
+            user = str(ctx.get("sender_id") or "")
+            if not chat or not user:
+                return {"ok": False, "error": "小说操作需要当前会话与发送者"}
+            book = str(a.get("book") or "").strip()
+            if action in ("search", "start") and not book:
+                return {"ok": False, "error": "请提供书名关键词"}
+            body = {"platform": platform, "chat_id": chat, "requester_id": user,
+                    "requester_name": str(ctx.get("sender_name") or user), "book": book}
+            if a.get("chapter") is not None:
+                chapter = int(a["chapter"])
+                if chapter < 1:
+                    return {"ok": False, "error": "章节从 1 开始"}
+                body["chapter"] = chapter
+            if action == "jump" and "chapter" not in body:
+                return {"ok": False, "error": "请提供要跳转的章节"}
+            if a.get("length") is not None:
+                length = int(a["length"])
+                if not 1 <= length <= 1400:
+                    return {"ok": False, "error": "每段可发 1–1400 字"}
+                body["length"] = length
+            if a.get("restart") is True:
+                body["restart"] = True
+
+            mutates = action in ("start", "continue", "next", "jump", "stop")
+            quick = bool(ctx.get("typing_quick"))
+            if mutates and not quick and not self._typing_transport_available(ctx):
+                return {"ok": False, "error": "当前会话的消息适配器不可用"}
+            group = (self.cfg.matrix_qq_bridges.get(chat, "") if platform == "matrix" else chat) if ctx.get("chat_kind") == "group" else ""
+            if group and action in ("start", "continue", "next", "jump"):
+                params = urlencode({"group_id": group, "capability": "library"})
+                if not _http_json(self.cfg.domain_url.rstrip("/") + "/group-capability?" + params, timeout_s=12.0).get("enabled", True):
+                    return {"ok": False, "disabled": True, "message": "本群未开启文库发文。"}
+            result = _novel_result(action, body, ctx)
+            if quick or not result.get("novel"):
+                return result
+            return self._deliver_typing_tool("novel_" + action, result, ctx, lambda _: {})
+
+        self.register(
+            "fanqie_reading",
+            "番茄小说跟打。搜索与书单可查看可用书目。开始、续段、下一章、跳章会把正文直接发到当前会话，停止时尝试撤回最近一段。进度和统计只查询当前发言人。",
+            {"type": "object", "properties": {
+                "action": {"type": "string", "enum": ["search", "start", "continue", "next", "jump",
+                                                        "progress", "stats", "books", "stop"]},
+                "book": {"type": "string", "description": "书名关键词，可用来搜书、开始或查询某本书的统计。"},
+                "chapter": {"type": "integer", "minimum": 1},
+                "length": {"type": "integer", "minimum": 1, "maximum": 1400},
+                "restart": {"type": "boolean", "description": "从当前章开头重发。"},
+            }, "required": ["action"]},
+            _fanqie_reading,
+        )
+
         def _typing_domain(a: dict, ctx: dict) -> dict:
             act = str(a.get("action") or "stats").strip()
             q = str(a.get("query") or "").strip()
             base = self.cfg.domain_url.rstrip("/")
-            ck = str(ctx.get("chat_kind") or "private")
             cid = str(ctx.get("chat_id") or "")
             uid = str(ctx.get("sender_id") or "")
             plat = "matrix" if str(ctx.get("source") or "").lower() in ("matrix", "mx") else "qq"
+            quick = bool(ctx.get("typing_quick"))
+            is_group = ctx.get("chat_kind") == "group"
+            group_id = (str(ctx.get("typing_group_id") or self.cfg.matrix_qq_bridges.get(cid, cid))
+                        if is_group else "")
+            rank_group = str(a.get("group") or a.get("rank_group_id", group_id))
+            source = str(a.get("source") or "").strip()
+            day = str(a.get("date") or "").strip()
+            dates = {key: str(a[key]) for key in ("start_date", "end_date") if a.get(key)}
+            try:
+                if any(value and date.fromisoformat(value).isoformat() != value for value in [day, *dates.values()]):
+                    raise ValueError
+            except ValueError:
+                return {"ok": False, "error": "日期请使用有效的 YYYY-MM-DD"}
+            if dates.get("start_date", "") > dates.get("end_date", "9999-12-31"):
+                return {"ok": False, "error": "开始日期不能晚于结束日期"}
 
+            def get(path, params=None):
+                url = base + path + ("?" + urlencode(params) if params else "")
+                result = _http_json(url, timeout_s=12.0)
+                return {"ok": True, "items": result} if isinstance(result, list) else result
+
+            def typing_enabled(capability):
+                # Room switches apply equally to shortcut and model-triggered operations.
+                if not group_id or (plat == "matrix" and group_id == cid):
+                    return True
+                return get("/group-capability", {"group_id": group_id, "capability": capability}).get("enabled", True)
+
+            limit = min(100, max(1, int(a.get("limit") or 10)))
+            contest_filters = {"q": q, "source": source, "date": day}
+            identity = {"platform": plat, "chat_id": cid, "requester_id": uid,
+                        "requester_name": str(ctx.get("sender_name") or uid)}
+            user = str(a.get("user") or "")
+            name = str(a.get("name") or (user if user and not user.isdecimal() and not user.startswith("@") else ""))
+            user_id = str(a.get("user_id") or (user if not name else "") or (uid if not name else ""))
+            profile = {"user_id": user_id, "name": name, "source": source or str(a.get("group") or "")}
+            days = a.get("days")
             if act == "ai_contest_text":
-                contest = _http_json(base + "/ai-contest/text", timeout_s=12.0)
-                return {"ok": True, "text": contest}
-
-            if act in {"typing_score_archive", "library_score", "library_mark_recalled", "library_single_start"} and not ctx.get("typing_quick"):
+                if not typing_enabled("ai_contest"):
+                    return {"ok": False, "disabled": True, "message": "本群未开启 AI 赛文功能。"}
+                return {"ok": True, "text": get("/ai-contest/text", {"date": day} if day else None)}
+            if act in {"typing_score_archive", "library_score", "library_mark_recalled", "library_single_start"} and not quick:
                 return {"ok": False, "error": "Action only available to the typing shortcut router"}
             if act == "typing_score_archive":
                 return _http_json(base + "/events/message", {
-                    "platform": plat, "group_id": cid, "message_id": ctx.get("message_id") or "",
+                    "platform": plat, "group_id": cid if is_group else "", "message_id": ctx.get("message_id") or "",
                     "sender_id": uid, "sender_name": ctx.get("sender_name") or uid,
                     "text": str(a.get("text") or ""),
                 })
 
-            group_id = str(ctx.get("typing_group_id") or cid) if ck == "group" else ""
-
-            def typing_enabled(capability):
-                if not ctx.get("typing_quick") or not group_id:
-                    return True
-                params = urlencode({"group_id": group_id, "capability": capability})
-                return _http_json(base + "/group-capability?" + params, timeout_s=5.0).get("enabled", True)
+            if act in ("library_search", "library_pick"):
+                filters = {key: str(a[key]).strip() for key in ("genre", "form", "difficulty") if a.get(key)}
+                if not filters:
+                    path = "/library/search" if act == "library_search" else "/library/pick"
+                    return get(path, {"q": q, **({"limit": limit} if act == "library_search" else {})})
+                items = []
+                offset = 0
+                wanted = limit if act == "library_search" else 1
+                while len(items) < wanted:
+                    page = get("/library/list", {"q": q, "difficulty": filters.get("difficulty", ""),
+                                                  "limit": 200, "offset": offset})
+                    if not page.get("ok"):
+                        return page
+                    rows = page.get("items") or []
+                    items.extend(row for row in rows if all(
+                        text.casefold() in str(row.get(column) or "").casefold()
+                        for field, column in (("genre", "primary_genre"), ("form", "form"))
+                        if (text := filters.get(field))
+                    ))
+                    if not rows or not page.get("has_more"):
+                        break
+                    offset += len(rows)
+                if act == "library_search":
+                    return {"ok": True, "items": items[:wanted]}
+                if not items:
+                    return {"ok": False, "error": "文库未找到符合题材或文体的文章"}
+                detail = get("/library/text", {"id": items[0]["text_id"], "chars": 20000})
+                return detail
 
             get_map = {
-                "leaderboard": "/ai-contest/leaderboard",
-                "contest_text": "/contest/text",
-                "stats": "/typing/stats",
-                "library_search": "/library/search?" + urlencode({"q": q, "limit": int(a.get("limit") or 10)}),
-                "library_pick": "/library/pick?" + urlencode({"q": q}),
-                "library_stats": "/library/stats",
-                "contest_search": "/contest/search?" + urlencode({"q": q, "limit": int(a.get("limit") or 10)}),
-                "contest_pick": "/contest/pick?" + urlencode({"q": q}),
-                "contest_today": "/contests/today?" + urlencode({"group_id": cid}),
-                "scores": "/scores?" + urlencode({"q": q or uid, "limit": int(a.get("limit") or 15)}),
+                "leaderboard": ("/ai-contest/leaderboard", {"date": day} if day else None),
+                "contest_text": ("/contest/text", None),
+                "stats": ("/typing/stats", None),
+                "library_stats": ("/library/stats", None),
+                "contest_search": ("/contest/search", {**contest_filters, "limit": limit}),
+                "contest_pick": ("/contest/pick", contest_filters),
+                "contest_today": ("/contests/today", {"group_id": rank_group}),
+                "scores": ("/scores", {"q": q or uid, "limit": int(a.get("limit") or 15)}),
             }
             if act in get_map:
-                return _http_json(base + get_map[act], timeout_s=12.0)
+                return get(*get_map[act])
+            if act in ("competition_scores", "competition_summary", "score_analysis"):
+                if day or dates or days is not None or act == "score_analysis":
+                    span = {"start_date": day, "end_date": day} if day else {}
+                    return get("/analysis/scores", {**profile, **span, **dates,
+                               "days": int(days) if days is not None else 1,
+                               "scope": a.get("scope") or ("all" if act == "score_analysis" else "contest")})
+                if act == "competition_summary":
+                    return get("/competition/summary", profile)
+                return get("/competition/scores", {**profile, "limit": limit})
 
             post_map = {
                 "library_start": "/library/session/start",
@@ -825,42 +1068,55 @@ class ToolRegistry:
                 "library_single_start": "/library/single/start",
                 "library_score": "/library/session/score",
                 "library_mark_recalled": "/library/session/recalled",
+                "contest_send": "/contest/session/start",
                 "ai_contest_publish": "/ai-contest/text",
             }
             if act in post_map:
+                if not cid or not uid:
+                    return {"ok": False, "error": "chat_id and sender_id are required for library sessions"}
+                if not quick and not self._typing_transport_available(ctx):
+                    return {"ok": False, "error": "当前会话的消息适配器不可用"}
+                capability = {"contest_send": "contest", "ai_contest_publish": "ai_contest"}.get(act, "library")
+                if act not in ("library_stop", "library_recall_recent", "library_mark_recalled") and not typing_enabled(capability):
+                    return {"ok": False, "disabled": True,
+                            "message": "本群未开启文库发文。" if capability == "library" else "本群未开启赛文功能。"}
                 if act == "ai_contest_publish":
                     body = {"body": str(a.get("text") or "")}
-                    for field in ("title", "difficulty"):
+                    for field in ("title", "difficulty", "date"):
                         if a.get(field):
                             body[field] = str(a[field])
                 else:
-                    if not cid or not uid:
-                        return {"ok": False, "error": "chat_id and sender_id are required for library sessions"}
-                    body = {
-                        "platform": plat, "chat_id": cid, "requester_id": uid,
-                        "requester_name": str(ctx.get("sender_name") or uid), "query": q,
-                    }
+                    body = {**identity, "query": q}
+                    for field in ("difficulty", "genre"):
+                        if a.get(field):
+                            body[field] = str(a[field])
                     if a.get("length"):
                         body["length"] = int(a["length"])
-                    if a.get("difficulty"):
-                        body["difficulty"] = str(a["difficulty"])
-                    if act == "library_single_start":
+                    if act == "contest_send":
+                        body.update(source=source, date=day)
+                    elif act == "library_recall_recent" and a.get("count"):
+                        body["count"] = int(a["count"])
+                    elif act == "library_single_start":
                         body.update({key: a[key] for key in ("name", "order", "key_req", "acc_req")})
                     elif act == "library_score":
                         body["text"] = str(a.get("text") or "")
                     elif act == "library_mark_recalled":
-                        body["message_ids"] = [str(a.get("message_id") or "")]
+                        body["message_ids"] = a.get("message_ids") or [str(a.get("message_id") or "")]
                 try:
-                    if act in ("library_start", "library_continue_same", "library_single_start", "library_score") and not typing_enabled("library"):
-                        return {"status": "disabled", "message": "本群未开启文库发文。"}
                     result = _http_json(base + post_map[act], body, timeout_s=15.0)
-                    if ctx.get("typing_quick") and act == "library_score" and result.get("status") != "segment":
-                        return _http_json(base + "/novel/score", body, timeout_s=15.0)
-                    if ctx.get("typing_quick") and act == "library_stop" and result.get("status") == "idle":
-                        novel = _http_json(base + "/novel/stop", body, timeout_s=15.0)
-                        if novel.get("status") == "stopped":
-                            return novel
-                    return result
+                    if quick and act == "library_score" and result.get("status") in ("ignored", "idle"):
+                        return _novel_result("score", body, ctx)
+                    if act in ("library_stop", "library_continue_same") and result.get("status") == "idle":
+                        novel = _novel_result("stop" if act == "library_stop" else "continue", body, ctx)
+                        if novel.get("novel"):
+                            result = novel
+                    if quick:
+                        return result
+                    if result.get("status") not in ("segment", "stopped", "published", "existing") and act != "library_recall_recent":
+                        return {"ok": False, **result}
+                    return self._deliver_typing_tool(act, result, ctx, lambda ids: _http_json(
+                        base + "/library/session/recalled", {**identity, "message_ids": ids},
+                    ))
                 except HTTPError as exc:
                     try:
                         error = json.loads(exc.read(8192))
@@ -870,29 +1126,65 @@ class ToolRegistry:
                         return {"ok": False, "error": error.get("message") or error.get("error") or str(exc), "http_status": exc.code}
                     return {"ok": False, "error": str(exc), "http_status": exc.code}
 
-            if act in ("contest_chart_image", "rank_table_image", "contest_top"):
-                if not (ctx.get("typing_quick") and a.get("score_feedback")) and not typing_enabled("contest"):
+            live_sources = {"HB": "tiger", "100000": "champ", "99999": "comp", "100004": "极速联赛",
+                            "虎杯": "tiger", "锦标赛": "champ", "极速杯": "comp"}
+            if act in ("contest_chart_image", "rank_table_image", "contest_top", "live_contest_text",
+                       "live_contest_rank", "competition_score_image", "ai_contest_leaderboard_image"):
+                if not (quick and a.get("score_feedback")) and not typing_enabled("contest"):
                     return {"ok": False, "disabled": True, "error": "当前群没有开启赛文排行榜功能。"}
-                ep = {"contest_chart_image": "/contest/chart.png", "rank_table_image": "/contest/rank-table.png",
-                      "contest_top": "/contest/top"}[act]
-                qs = urlencode({
-                    "contest": q or "HB", "group_id": a.get("rank_group_id", group_id),
-                    "days": int(a.get("days", 30)), "user": str(a.get("user") or ""),
-                    "mode": str(a.get("mode") or "rank"), "limit": int(a.get("limit") or 12),
-                })
-                if act == "contest_chart_image" and a.get("mode") == "trend":
-                    ep = "/reports/score-chart.png"
-                url = f"{base}{ep}?{qs}"
+                metric = str(a.get("metric") or "")
+                contest_key = q or ("999" if a.get("group") else "HB")
+                chart_params = {"contest": contest_key, "group_id": rank_group,
+                                "days": int(days) if days is not None else 30, "user": user or str(a.get("user_id") or name),
+                                "mode": str(a.get("mode") or "rank"), "limit": int(a.get("limit") or 12)}
+                if metric:
+                    chart_params["metric"] = metric
+                path = {"contest_chart_image": "/contest/chart.png", "rank_table_image": "/contest/rank-table.png",
+                        "contest_top": "/contest/top"}.get(act, "/reports/score-chart.png")
                 if act == "contest_top":
-                    return _http_json(url, timeout_s=12.0)
-                live_source = {"HB": "tiger", "100000": "champ", "99999": "comp"}.get(q)
-                if ctx.get("typing_quick") and a.get("live") and live_source:
-                    params = urlencode({"source": live_source, "group_id": group_id, "soft": "true"})
-                    live = _http_json(f"{base}/competition/live?{params}", timeout_s=12.0)
+                    return get(path, chart_params)
+                if act == "contest_chart_image" and rank_group and a.get("mode") != "trend" and not rank_group.isdecimal():
+                    raw, _ = fetch_bytes(base + "/groups/names", timeout_s=8.0)
+                    names = [line.split("\t", 1) for line in (raw or b"").decode("utf-8", errors="replace").splitlines()]
+                    matching = {gid for gid, label in (row for row in names if len(row) == 2)
+                                if label.casefold() == rank_group.casefold()}
+                    if len(matching) != 1:
+                        return {"ok": False, "error": "未能唯一匹配群名，请提供群号"}
+                    chart_params["group_id"] = matching.pop()
+                if (act == "contest_chart_image" and a.get("mode") == "trend") or act == "competition_score_image":
+                    path = "/reports/score-chart.png"
+                    if act == "competition_score_image":
+                        chart_params["contest"] = q
+                    chart_params.update({k: v for k, v in profile.items() if v and (act == "competition_score_image" or k != "user_id")})
+                live_source = source or live_sources.get(contest_key) or (rank_group if contest_key in ("999", "群赛文") else "")
+                if act == "ai_contest_leaderboard_image" or (act == "rank_table_image" and day and contest_key in ("555", "AI赛文")):
+                    path, chart_params = "/reports/ai-leaderboard.png", {"date": day} if day else {}
+                elif act in ("live_contest_text", "live_contest_rank") or (act == "rank_table_image" and (day or a.get("live"))):
+                    if act == "rank_table_image" and not live_source:
+                        return {"ok": False, "error": "此赛事未提供指定日期的公开排行榜"}
+                    if act == "live_contest_text" and not self._typing_transport_available(ctx):
+                        return {"ok": False, "error": "当前会话的消息适配器不可用"}
+                    params = {"source": live_source, "group_id": "" if live_source else rank_group, "soft": "true"}
+                    if day:
+                        params["date"] = day
+                    live = get("/competition/live/text" if act == "live_contest_text" else "/competition/live", params)
                     if live.get("status") != "ok" or not live.get("date"):
                         return {"ok": False, "error": live.get("message") or "公开赛事网站没有可用数据。"}
-                    params = urlencode({"source": live_source, "date": live["date"], "combined": 1})
-                    url = f"{base}/reports/live-competition.png?{params}"
+                    if day and live["date"] != day:
+                        return {"ok": False, "error": f"公开来源未提供 {day} 的数据"}
+                    if act == "live_contest_text":
+                        content = live.get("content")
+                        if not content:
+                            return {"ok": False, "error": "公开赛事网站未提供赛文正文"}
+                        segment = {"champ": "100000", "comp": "99999", "tiger": "HB", "group": "999"}.get(live.get("kind"), "999")
+                        message = (f"[FM/赛文·{live.get('source') or live_source}] 《{live.get('title') or '公开赛文'}》"
+                                   f" [字数{len(content)}]\n{content}\n-----第{segment}段-FM发文")
+                        return self._deliver_typing_tool(act, {"status": "posted", "message": message}, ctx, lambda _: {})
+                    path = "/reports/live-competition.png"
+                    chart_params = {"source": live.get("group_id") or live_source or live.get("kind"), "date": live["date"], "combined": 1}
+                url = f"{base}{path}?{urlencode(chart_params)}"
+                if quick and plat == "qq" and act == "rank_table_image" and a.get("forward_image"):
+                    return {"ok": True, "image_url": f"{url}&_={time.time_ns()}"}
                 raw_png, mime = fetch_bytes(url, timeout_s=15.0)
                 if not raw_png or mime.startswith("application/json"):
                     return {"ok": False, "error": "chart image unavailable"}
@@ -903,7 +1195,7 @@ class ToolRegistry:
 
         self.register(
             "typing_domain",
-            "全套中文跟打、文库发段会话、赛文查询/发布与成绩图表图片（覆盖 leaderboard/contest_text/stats/scores/library_*/contest_*/ai_contest_publish/contest_chart_image/rank_table_image）。",
+            "跟打、文库发段、历史及公开赛文、555、成绩与图表。发文、撤回和图表操作会直接向当前会话发送结果，无需复述。",
             {
                 "type": "object",
                 "properties": {
@@ -914,8 +1206,10 @@ class ToolRegistry:
                             "library_search", "library_pick", "library_stats",
                             "library_start", "library_continue", "library_continue_same",
                             "library_continue_previous", "library_stop", "library_recall_recent",
-                            "contest_search", "contest_pick", "contest_today", "ai_contest_text", "ai_contest_publish",
-                            "contest_chart_image", "rank_table_image",
+                            "contest_search", "contest_pick", "contest_send", "contest_today",
+                            "live_contest_text", "live_contest_rank", "ai_contest_text", "ai_contest_publish",
+                            "ai_contest_leaderboard_image", "contest_chart_image", "rank_table_image",
+                            "competition_scores", "competition_summary", "competition_score_image", "score_analysis",
                         ],
                     },
                     "query": {"type": "string"},
@@ -923,6 +1217,19 @@ class ToolRegistry:
                     "title": {"type": "string"},
                     "length": {"type": "integer"},
                     "difficulty": {"type": "string"},
+                    "genre": {"type": "string", "description": "文库题材，独立于关键词；支持搜索、选文和发文。"},
+                    "form": {"type": "string", "description": "文体，例如散文、新闻；用于文库搜索、选文。"},
+                    "source": {"type": "string", "description": "赛事来源或公开赛事群。"},
+                    "group": {"type": "string", "description": "群赛文报表使用的群名或群号。"},
+                    "date": {"type": "string", "description": "历史赛文、公开榜单或 555 的日期 YYYY-MM-DD。"},
+                    "start_date": {"type": "string"},
+                    "end_date": {"type": "string"},
+                    "user_id": {"type": "string"},
+                    "name": {"type": "string", "description": "要查询的选手昵称。"},
+                    "metric": {"type": "string", "enum": ["speed", "accuracy", "keystrokes"]},
+                    "mode": {"type": "string", "enum": ["rank", "trend"]},
+                    "scope": {"type": "string", "enum": ["all", "contest", "typing"]},
+                    "count": {"type": "integer", "description": "撤回最近发文的条数，默认 5。"},
                     "days": {"type": "integer"},
                     "user": {"type": "string"},
                     "limit": {"type": "integer"},

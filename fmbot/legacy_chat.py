@@ -9,7 +9,7 @@ from pathlib import Path
 RECENT_THREAD_SECONDS = 30 * 60
 
 
-def _chat_keys(room: str) -> tuple[str, tuple[str, ...]] | None:
+def legacy_chat_keys(room: str) -> tuple[str, tuple[str, ...]] | None:
     if room.startswith(("qq_group_", "qq_priv_")):
         return "qq", (room.rsplit("_", 1)[-1],)
     if room.startswith("mx_room_"):
@@ -47,7 +47,7 @@ class LegacyChat:
             return None
 
     def thread(self, room: str, sender: str, message_id: str, now: float) -> tuple[str, list[dict]]:
-        target = _chat_keys(room)
+        target = legacy_chat_keys(room)
         if not target:
             return "", []
         platform, keys = target

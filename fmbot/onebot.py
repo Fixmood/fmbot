@@ -324,6 +324,11 @@ class OneBotClient:
         if _is_pure_like_request(clean_raw):
             evt["_fm_like_target"] = uid
             evt["_fm_addressed"] = True
+        elif mtype == "private":
+            typing_command = typing_quick_command(command_text, addressed=True)
+            if typing_command is not None:
+                evt["_fm_typing_command"] = typing_command
+                return True, command_text, is_owner, []
         text_out = clean_raw.strip() or ("请看一下图片内容" if img_urls else "")
         return bool(text_out), text_out, is_owner, img_urls
 
@@ -567,23 +572,51 @@ class OneBotClient:
             ctx_line = ""
         return ctx_line, q_imgs
 
-    async def _dispatch_typing_quick(self, command: dict, gid: int, ctx: dict) -> None:
+    async def _dispatch_typing_quick(self, command: dict, target_id: int, ctx: dict) -> None:
+        is_group = ctx["chat_kind"] == "group"
+        target = {"group_id" if is_group else "user_id": target_id}
+        room = ctx["conv_key"]
+
         async def send(message):
-            sent = await self.send_action("send_group_msg", {"group_id": gid, "message": message})
+            # Ranking images use merged-forward nodes; ordinary content remains literal.
+            literal = command.get("action", "").startswith("novel_") or "[CQ:" in message
+            segments = [{"type": "text", "data": {"text": message}}] if literal else message
+            sent = await self.send_action("send_group_msg" if is_group else "send_private_msg",
+                                          {**target, "message": segments})
             data = sent.get("data")
             if sent.get("status") != "ok":
-                print(f"[fmbot-onebot] typing quick send failed group={gid}", flush=True)
+                print(f"[fmbot-onebot] typing quick send failed room={room}", flush=True)
                 return ""
             message_id = str(data.get("message_id") or "") if isinstance(data, dict) else ""
             if message_id:
-                self.react.store.record_sent(f"qq_group_{gid}", message_id)
+                self.react.store.record_sent(room, message_id)
             return message_id
 
         async def recall(message_id):
+            if not re.fullmatch(r"-?[0-9]+", message_id):
+                return False
             result = await self.send_action("delete_msg", {"message_id": int(message_id)})
             return result.get("status") == "ok"
 
-        await dispatch_typing_quick(self.react.tools, command, ctx, send, recall)
+        async def forward(entries):
+            nodes = []
+            for title, url in entries:
+                content = [{"type": "text", "data": {"text": title + ("\n" if url else "")}}]
+                if url:
+                    content.append({"type": "image", "data": {"file": url}})
+                nodes.append({"type": "node", "data": {
+                    "name": "FM", "uin": str(self.cfg.bot_qq or "10000"), "content": content,
+                }})
+            result = await self.send_action("send_group_forward_msg" if is_group else "send_private_forward_msg",
+                                            {**target, "messages": nodes}, timeout_s=45.0)
+            if result.get("status") != "ok":
+                return False
+            data = result.get("data")
+            if isinstance(data, dict) and data.get("message_id"):
+                self.react.store.record_sent(room, str(data["message_id"]))
+            return True
+
+        await dispatch_typing_quick(self.react.tools, command, ctx, send, recall, forward)
 
     async def _like_target_label(self, gid: str, uid: str, known_name: str) -> str:
         name = known_name
@@ -734,7 +767,7 @@ class OneBotClient:
                     conv_key,
                     is_owner,
                     "qq",
-                    10,
+                    None,
                     "smart",
                     "",
                     False,

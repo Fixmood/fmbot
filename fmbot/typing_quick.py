@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
+from datetime import date
 
 _ARTICLE = re.compile(r"(文来|发文|爆表|爆虐|淼|水|易|普|难|虐)([0-9]*)")
 _SINGLE = re.compile(
@@ -14,7 +16,11 @@ _CONTESTS = (
     ("HB", "虎杯"), ("100000", "锦标赛"), ("99999", "极速杯"),
     ("100004", "极速联赛"), ("555", "555"),
 )
-_GROUP_CONTESTS = ("776227233", "1021522088", "151040026", "201323122", "391047371", "488748631")
+_GROUP_NAMES = {
+    "776227233": ("梦幻打字阁",), "1021522088": ("五笔修炼基地",), "151040026": ("帝隆",),
+    "201323122": ("仓颉之友", "倉頡之友"), "391047371": ("092五笔",), "488748631": ("小鹤进修班",),
+}
+_GROUP_CONTESTS = tuple(_GROUP_NAMES)
 _ALIASES = (*_CONTESTS, ("777", "晴分身"), ("777", "777"), ("666", "666"),
             ("groupmatch", "groupmatch"), ("999", "赛文"), ("999", "寒文"))
 
@@ -30,15 +36,74 @@ def _number(digits: str, default: int) -> int:
     return int(digits[:5] or "0")
 
 
+def novel_quick_command(text: str, addressed: bool) -> dict | None:
+    compact = re.sub(r"\s+", "", text)
+    start = re.fullmatch(
+        r"(?:打(?:番茄)?小说|(?:番茄)?小说(?:开始|开读|选书)|番茄(?:开读|选书))"
+        r"\s*[：:]?\s*(?:《([^》]+)》|([^《》]+?))"
+        r"(?:\s*(?:从)?第\s*(\d+)\s*章)?(?:\s*(?:每段)?\s*(\d+)\s*字)?", text,
+    )
+    if not start and addressed:
+        start = re.fullmatch(r"打\s*《([^》]+)》()(?:(?:从)?第\s*(\d+)\s*章)?(?:\s*(\d+)\s*字)?", text)
+    if start:
+        quoted, name, chapter, length = start.groups()
+        args = {"action": "novel_start", "book": (quoted or name).strip()}
+        if chapter:
+            args["chapter"] = _number(chapter, 1)
+        if length:
+            args["length"] = _number(length, 300)
+        if args.get("chapter", 1) < 1 or not 1 <= args.get("length", 300) <= 1400:
+            return {"error": "章节从 1 开始，每段可发 1–1400 字。"}
+        return args
+    search = re.fullmatch(r"(?:番茄|小说)(?:找书|搜书|搜索)(?:[：:\s]+)?(.+)", text)
+    if search:
+        return {"action": "novel_search", "book": search[1].strip()}
+
+    explicit = bool(re.match(r"^(?:番茄(?:小说)?|小说)", compact))
+    if explicit:
+        compact = re.sub(r"^(?:番茄(?:小说)?|小说)[：:]?", "", compact)
+    if not (explicit or addressed):
+        return None
+    jump = re.fullmatch(r"(?:跳(?:到|转到|转)?|到)第?(\d+)章", compact)
+    if jump:
+        chapter = _number(jump[1], 1)
+        return {"action": "novel_jump", "chapter": chapter} if chapter else {"error": "章节从 1 开始。"}
+    stats = re.fullmatch(r"(?:《([^》]+)》)?(?:统计|成绩统计|成绩|(?:这本书)?均速(?:多少)?)", compact)
+    if stats and (explicit or stats[1] or "这本书" in compact):
+        return {"action": "novel_stats", **({"book": stats[1]} if stats[1] else {})}
+    if compact in ("书单", "书架", "选书", "有哪些书", "有什么书", "有哪些小说") or (explicit and not compact):
+        return {"action": "novel_books"}
+    if compact in ("续读", "继续", "继续发", "继续小说") or (explicit and compact in ("续", "续发", "续段")):
+        return {"action": "novel_continue"}
+    if compact in ("下一章", "下章"):
+        return {"action": "novel_next"}
+    if compact in ("从头发", "从开头发", "重发本章", "重新开始本章", "重新开始这一章"):
+        return {"action": "novel_continue", "restart": True}
+    if explicit and compact in ("停止", "停", "停发"):
+        return {"action": "novel_stop"}
+    if compact in ("我打到哪了", "打到哪了", "我读到哪了", "读到哪了") or (explicit and compact == "进度"):
+        return {"action": "novel_progress"}
+    return None
+
+
+def novel_message_key(ctx: dict) -> str:
+    source = "matrix" if ctx.get("source") in ("matrix", "mx") else "qq"
+    scope = "room" if source == "matrix" else ctx.get("chat_kind", "private")
+    return "typing:novel:last:" + json.dumps([source, scope, ctx["chat_id"], ctx["sender_id"]], ensure_ascii=False)
+
+
 def typing_quick_command(text: str, *, addressed: bool = False) -> dict | None:
     if is_typing_score(text):
         return {"action": "library_score", "text": text}
-    text = text.strip().casefold()
-    called = re.match(r"^@?fm(?:bot)?(?=$|[\s,，:：]|[^\x00-\x7f])", text)
+    text = text.strip()
+    called = re.match(r"^@?fm(?:bot)?(?=$|[\s,，:：]|[^\x00-\x7f])", text, re.IGNORECASE)
     if called:
         addressed = True
         text = text[called.end():].lstrip(" ,，:：\t")
-    compact = re.sub(r"\s+", "", text)
+    novel = novel_quick_command(text, addressed)
+    if novel is not None:
+        return novel
+    compact = re.sub(r"\s+", "", text).casefold()
     if compact in ("jb", "jsb", "hb") and addressed:
         return {"action": "rank_table_image", "query": {"jb": "100000", "jsb": "99999", "hb": "HB"}[compact], "live": True}
     if compact == "555":
@@ -68,12 +133,28 @@ def typing_quick_command(text: str, *, addressed: bool = False) -> dict | None:
 
     if compact in ("全部排行榜", "全部榜", "所有排行榜", "所有榜"):
         return {"action": "all_ranks"}
-    contest = next((key for key, alias in _ALIASES if alias in compact), "")
+    group = next((gid for gid, names in _GROUP_NAMES.items() if gid in compact or any(n in compact for n in names)), "")
+    contest = next((key for key, alias in _ALIASES if alias in compact), "") or ("999" if group else "")
+    dated = re.search(r"(?<![0-9])([0-9]{4})[-年]([0-9]{1,2})[-月]([0-9]{1,2})(?:日)?(?![0-9])", text)
+    if dated:
+        try:
+            contest_date = date(*map(int, dated.groups())).isoformat()
+        except ValueError:
+            return {"error": "这个日期无效，请用 YYYY-MM-DD。"} if addressed else None
+    else:
+        contest_date = ""
+    if contest == "555" and contest_date and "排行榜" not in compact and "榜" not in compact:
+        if addressed and re.fullmatch(r"(?:查|发|来)?[0-9年月日-]+的?555(?:赛文)?", compact):
+            return {"action": "ai_contest_text", "date": contest_date}
+    selectors = {"group": group} if group else {}
+
     short_request = re.fullmatch(
         r"(?:虎杯|锦标赛|极速杯|极速联赛|群赛文|555|666|777|晴分身|groupmatch)?"
         r"(?:谁最快|前三|前十|排行榜|成绩曲线)", compact,
     )
-    if not addressed and not short_request:
+    dated_rank = bool(dated and contest and "排行榜" in compact)
+    named_group_rank = bool(group and re.search(r"(?:谁最快|前三|前十|排行榜)$", compact))
+    if not addressed and not (short_request or dated_rank or named_group_rank):
         return None
     days_match = re.search(r"(?:近|最近|过去)([0-9]+)(天|日|周|个月|月)", compact)
     days = 0
@@ -83,42 +164,127 @@ def typing_quick_command(text: str, *, addressed: bool = False) -> dict | None:
     if any(word in compact for word in ("曲线", "走势", "折线", "趋势")):
         if any(word in compact for word in ("为什么", "怎么", "多少", "吗", "?", "？", "明天", "后天", "下周", "未来")):
             return None
+        if contest_date or any(word in compact for word in ("最好", "平均")):
+            return None
+        selected_user = re.search(r"(?:qq[号:]?|选手[：:]?)\s*(\d{5,})", compact)
+        named_user = re.search(r"[「『“](.+?)[」』”]的", compact)
+        if selected_user or named_user:
+            selectors["user"] = (selected_user or named_user)[1]
+        elif "的" in compact and "我的" not in compact and not group:
+            return None
+        if any(word in compact for word in ("键准", "准确率")):
+            selectors["metric"] = "accuracy"
+        elif "击键" in compact:
+            selectors["metric"] = "keystrokes"
         if contest or "成绩" in compact:
             return {"action": "contest_chart_image", "query": contest or "all", "days": days or 30,
-                    "mode": "trend", "self": "我的" in compact}
+                    "mode": "trend", "self": "我的" in compact and "user" not in selectors, **selectors}
     if any(word in compact for word in ("谁最快", "谁第一", "前几", "前三", "前十", "排名", "排行", "榜")):
         if contest or compact in ("谁最快", "前三", "前十"):
-            return {"action": "rank_table_image", "query": contest or "999", "days": days,
+            return {"action": "rank_table_image", "query": contest or "999", "days": days, **selectors,
+                    **({"date": contest_date} if contest_date else {}),
                     "limit": 3 if "前三" in compact else 10 if "前十" in compact else 12}
     return None
 
 
-async def dispatch_typing_quick(tools, command: dict, ctx: dict, send, recall=None) -> None:
+def ai_contest_message(contest):
+    if not isinstance(contest, dict) or not contest.get("body"):
+        return ""
+    body = contest["body"]
+    return (f"[FM/AI赛文·{contest.get('difficulty') or '普'}] 《{contest.get('title') or 'AI赛文'}》 "
+            f"[字数{len(body)}]\n{body}\n-----第555段 {contest.get('competition_date') or contest.get('date') or ''}-FM赛文")
+
+
+async def deliver_typing_result(tools, action, result, ctx, send, recall, mark_recalled):
+    """Apply the transport side of domain operations after the backend accepts them."""
+    recalled, failures = [], []
+    candidates = result.get("message_ids", []) if action == "library_recall_recent" else [
+        result.get("recall_message_id") or
+        (result.get("last_message_id") if result.get("status") == "stopped" else None),
+    ]
+    for candidate in dict.fromkeys(filter(None, candidates or [])):
+        message_id = str(candidate)
+        if recall and await recall(message_id):
+            recalled.append(message_id)
+        else:
+            failures.append(message_id)
+    if result.get("novel") and recalled:
+        tools.store.set_kv(novel_message_key(ctx), "")
+    mark_ok = not recalled or result.get("novel") or (await mark_recalled(recalled)).get("ok") is not False
+
+    message = ai_contest_message(result.get("text")) if action in ("ai_contest_text", "ai_contest_publish") else result.get("message", "")
+    if action == "library_recall_recent":
+        message = f"已撤回 {len(recalled)} 条发文。" + (f"另有 {len(failures)} 条撤回失败。" if failures else "")
+    elif result.get("status") == "stopped" and (recalled or failures):
+        message = (message or "发文已停止").rstrip("。") + ("，最近一段也已撤回。" if recalled else "，但最近一段撤回失败。")
+    elif (action == "library_continue_previous" or result.get("restarted")) and failures:
+        message = "刚才那段未能撤回。\n" + message
+
+    answer = {"status": result.get("status"), "recalled": recalled, "recall_failures": failures}
+    if not message:
+        return {**answer, "ok": False, "error": "领域服务未返回可发送内容"}
+    mid = await send(message)
+    if not mid:
+        return {**answer, "ok": False, "error": "平台未确认消息发送成功"}
+    answer.update(message_id=mid, ok=not failures and mark_ok)
+    if not mark_ok:
+        answer["error"] = "消息已撤回，但领域服务未登记撤回结果"
+    if result.get("status") == "segment" and result.get("session_id"):
+        try:
+            ack = await asyncio.to_thread(tools.acknowledge_library_message, result["session_id"], mid)
+            if isinstance(ack, dict) and ack.get("stored") is False:
+                raise ValueError("领域服务未登记消息")
+        except (OSError, ValueError) as exc:
+            print(f"[fmbot-typing] delivery acknowledgement failed chat={ctx['chat_id']}: {exc}", flush=True)
+            answer.update(ok=False, error="消息已发出，但领域服务未登记消息 ID")
+    if result.get("novel") and result.get("status") == "segment":
+        tools.store.set_kv(novel_message_key(ctx), mid)
+    return answer
+
+
+async def dispatch_typing_quick(tools, command: dict, ctx: dict, send, recall=None, forward=None) -> None:
+    """Serialize session updates with model-triggered operations in the same conversation."""
+    action = command.get("action", "")
+    changes_session = (action.startswith("library_") and action != "library_stats") or action in (
+        "novel_start", "novel_continue", "novel_next", "novel_jump", "novel_stop",
+    )
+    if ctx.get("conv_key") and changes_session:
+        async with tools.store.group_run(ctx["conv_key"]):
+            await _dispatch_typing_quick(tools, command, ctx, send, recall, forward)
+        return
+    await _dispatch_typing_quick(tools, command, ctx, send, recall, forward)
+
+
+async def _dispatch_typing_quick(tools, command: dict, ctx: dict, send, recall, forward) -> None:
     """Send a command response and acknowledge only successfully delivered segments."""
     if "error" in command:
         await send(command["error"])
         return
 
     async def execute(args):
+        if args["action"].startswith("novel_"):
+            return await asyncio.to_thread(tools.execute, "fanqie_reading", {**args, "action": args["action"][6:]}, ctx)
         return await asyncio.to_thread(tools.execute, "typing_domain", args, ctx)
 
-    async def send_result(result):
-        if result.get("status") == "segment":
-            message_id = await send(result["message"])
-            if message_id and result.get("session_id"):
-                try:
-                    await asyncio.to_thread(tools.acknowledge_library_message, result["session_id"], message_id)
-                except (OSError, ValueError) as exc:
-                    print(f"[fmbot-typing] delivery acknowledgement failed chat={ctx['chat_id']}: {exc}", flush=True)
+    async def mark_recalled(ids):
+        return await execute({"action": "library_mark_recalled", "message_ids": ids})
+
+    async def send_result(result, action=""):
+        if result.get("disabled"):
+            await send(result.get("message") or result.get("error") or "当前会话未开启此功能。")
         elif result.get("ok") is False:
             await send(f"发文失败：{result.get('error') or '文库服务异常'}")
-        elif result.get("message"):
-            await send(result["message"])
+        elif forward and action == "novel_books" and result.get("book_lines") and await forward(
+            [(line, "") for line in result["book_lines"]]
+        ):
+            return
+        else:
+            await deliver_typing_result(tools, action, result, ctx, send, recall, mark_recalled)
 
     async def rank(args):
         result = await execute(args)
         if not result.get("ok"):
-            if args["action"] == "rank_table_image" and not result.get("disabled"):
+            if args["action"] == "rank_table_image" and not result.get("disabled") and not args.get("date"):
                 fallback = await execute({**args, "action": "contest_top"})
                 if fallback.get("message"):
                     await send(fallback["message"])
@@ -127,14 +293,25 @@ async def dispatch_typing_quick(tools, command: dict, ctx: dict, send, recall=No
 
     act = command["action"]
     if act == "all_ranks":
-        boards = [(key, "") for key, _ in _CONTESTS] + [("999", gid) for gid in _GROUP_CONTESTS]
-        failures = 0
-        for key, gid in boards:
-            result = await execute({"action": "rank_table_image", "query": key, "rank_group_id": gid, "limit": 50})
+        boards = [(key, "", title) for key, title in _CONTESTS] + [
+            ("999", gid, _GROUP_NAMES[gid][0] + "群赛文") for gid in _GROUP_CONTESTS
+        ]
+        failures, nodes = 0, []
+        for key, gid, title in boards:
+            args = {"action": "rank_table_image", "query": key, "rank_group_id": gid, "limit": 50}
+            if forward:
+                args["forward_image"] = True
+            result = await execute(args)
             if result.get("disabled"):
                 await send(result["error"])
                 return
-            failures += not result.get("ok")
+            if forward and result.get("image_url"):
+                nodes.append((title + "排行榜", result["image_url"]))
+            elif forward or not result.get("ok"):
+                failures += 1
+        if nodes and not await forward(nodes):
+            await send("全部排行榜合并转发失败，请稍后再试。")
+            return
         if failures:
             await send(f"全部排行榜中有 {failures} 张发送失败。")
         return
@@ -158,24 +335,14 @@ async def dispatch_typing_quick(tools, command: dict, ctx: dict, send, recall=No
         return
 
     result = await execute(command)
-    if act == "ai_contest_text" and result.get("ok"):
-        contest = result.get("text")
-        if isinstance(contest, dict) and contest.get("body"):
-            body = contest["body"]
-            await send(f"[FM/AI赛文·{contest.get('difficulty') or '普'}] 《{contest.get('title') or 'AI赛文'}》 "
-                       f"[字数{len(body)}]\n{body}\n-----第555段 {contest.get('competition_date') or ''}-FM赛文")
+    if act == "ai_contest_text" and result.get("ok") and not ai_contest_message(result.get("text")):
+        if command.get("date"):
+            await send(f"{command['date']} 没有已保存的 AI 赛文。")
         else:
             await send("今天的 AI 赛文还没生成，直接告诉 FM 想要什么风格，我现在写。")
     elif act == "library_stats" and result.get("ok") is not False:
         categories = result.get("categories") or {}
         await send(f"FM 文库当前共有 {result.get('texts', 0)} 份文本，其中普通文本 {categories.get('fm_texts', 0)} 份、"
                    f"单字库 {categories.get('fm_single_chars', 0)} 份、爆表文 {categories.get('fm_baobiao_texts', 0)} 份。")
-    elif act == "library_stop" and result.get("status") == "stopped" and result.get("last_message_id") and recall:
-        message_id = str(result["last_message_id"])
-        if await recall(message_id):
-            await execute({"action": "library_mark_recalled", "message_id": message_id})
-            await send("发文已停止，最近一段也已撤回。")
-        else:
-            await send("发文已停止，但最近一段撤回失败。")
     else:
-        await send_result(result)
+        await send_result(result, act)

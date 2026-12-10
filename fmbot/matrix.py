@@ -19,6 +19,7 @@ from .chat_commands import chat_command, dispatch_chat_command, is_bang_command,
 from .config import BotConfig, CredentialVault
 from .persona import format_qq_reply, format_reply
 from .react import ReactEngine
+from .scoped_memory import legacy_bridge_qq_id
 from .typing_quick import dispatch_typing_quick, typing_quick_command
 
 
@@ -274,13 +275,24 @@ class MatrixClient:
         return last_res
 
     def send_literal_sync(self, room_id: str, text: str, txn: str) -> bool:
+        return bool(self.send_literal_event_sync(room_id, text, txn))
+
+    def send_literal_event_sync(self, room_id: str, text: str, txn: str) -> str:
         self._ensure_login_sync()
         path = f"/_matrix/client/v3/rooms/{quote(room_id, safe='')}/send/m.room.message/{quote(txn, safe='')}"
         result = self._api_sync("PUT", path, {"msgtype": "m.text", "body": text}, timeout_s=15.0)
         message_id = str(result.get("event_id") or "")
         if message_id:
             self.react.store.record_sent(f"mx_room_{room_id}", message_id)
-        return bool(message_id)
+        return message_id
+
+    def redact_sync(self, room_id: str, message_id: str) -> bool:
+        path = f"/_matrix/client/v3/rooms/{quote(room_id, safe='')}/redact/{quote(message_id, safe='')}/fm_{uuid.uuid4().hex}"
+        try:
+            result = self._api_sync("PUT", path, {})
+        except (OSError, RuntimeError):
+            return False
+        return bool(result.get("event_id"))
 
     def is_claimed_room(self, room_id: str) -> bool:
         if not self.cfg.matrix_enabled:
@@ -336,11 +348,8 @@ class MatrixClient:
             return False
         if s in {str(x).strip() for x in self.cfg.matrix_superusers if str(x).strip()}:
             return True
-        m_qq = re.match(r"^@qq_(\d+):", s)
-        if m_qq:
-            owners = {str(x).strip() for x in self.cfg.owner_ids if str(x).strip()}
-            return m_qq.group(1) in owners
-        return False
+        qq_id = legacy_bridge_qq_id(s)
+        return bool(qq_id) and qq_id in self.cfg.owner_ids
 
     def _resolve_sender_name(self, sender: str) -> str:
         s = (sender or "").strip()
@@ -496,16 +505,13 @@ class MatrixClient:
         management_owner = is_owner and sender in self.cfg.matrix_superusers
         if admin_command is not None or typing_command is not None:
             async def send(message):
+                if typing_command and (typing_command.get("action", "").startswith("novel_") or "[image]" in message):
+                    return await asyncio.to_thread(self.send_literal_event_sync, room_id, message, f"fm-typing-{uuid.uuid4().hex}")
                 result = await asyncio.to_thread(self.send_text_sync, room_id, message, "", False)
                 return str(result.get("event_id") or "")
 
             async def recall(message_id):
-                path = f"/_matrix/client/v3/rooms/{quote(room_id, safe='')}/redact/{quote(message_id, safe='')}/fm_{uuid.uuid4().hex}"
-                try:
-                    result = await asyncio.to_thread(self._api_sync, "PUT", path, {})
-                except (OSError, RuntimeError):
-                    return False
-                return bool(result.get("event_id"))
+                return await asyncio.to_thread(self.redact_sync, room_id, message_id)
 
             if admin_command is not None:
                 await dispatch_chat_command(admin_command, store=self.react.store, cfg=self.cfg, room=conv_key,
@@ -514,8 +520,8 @@ class MatrixClient:
                 return
 
             await dispatch_typing_quick(self.react.tools, typing_command, {
-                "source": "matrix", "chat_kind": "group", "chat_id": room_id,
-                "typing_group_id": self.cfg.matrix_qq_bridges.get(room_id, room_id),
+                "source": "matrix", "chat_kind": "private" if room_id in self.cfg.matrix_direct_rooms else "group",
+                "chat_id": room_id, "typing_group_id": self.cfg.matrix_qq_bridges.get(room_id, room_id),
                 "sender_id": sender, "sender_name": self._resolve_sender_name(sender),
                 "is_owner": is_owner, "conv_key": conv_key, "typing_quick": True, "message_id": reply_to,
             }, send, recall)
@@ -552,11 +558,11 @@ class MatrixClient:
                     conv_key,
                     is_owner,
                     "matrix",
-                    10,
+                    None,
                     "smart",
                     "",
                     False,
-                    "group",
+                    "private" if room_id in self.cfg.matrix_direct_rooms else "group",
                     room_id,
                     sender,
                     None,

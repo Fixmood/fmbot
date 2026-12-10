@@ -578,21 +578,22 @@ def test_matrix_qq_bridged_owner_identity_at_fm_and_no_owner_at(tmp_path):
     evt = {
         "type": "m.room.message",
         "event_id": "$evt_atfm",
-        "sender": "@qq_10001:bridge.local",
+        "sender": "@qq_10001:pfeiwu.com",
         "origin_server_ts": int(time.time() * 1000),
         "content": {"msgtype": "m.text", "body": "@FM GitHub上找elbot这个项目"},
     }
     ok, txt, is_owner, _ = mx._should_handle_event("!room:example.org", evt)
     assert ok is True
+    assert not mx._is_owner_sender("@qq_10001:other.example")
     assert is_owner is True
     assert txt == "GitHub上找elbot这个项目"
 
     # Prompt states owner identity explicitly
-    sys_prompt = react._build_system_prompt(True, "group", "!room:example.org", "@qq_10001:bridge.local", txt, False, platform="matrix", sender_name="主人 Fixmood(Fix哥)")
+    sys_prompt = react._build_system_prompt(True, "group", "!room:example.org", "@qq_10001:pfeiwu.com", txt, False, platform="matrix", sender_name="主人 Fixmood(Fix哥)")
     assert "主人 Fix哥" in sys_prompt
 
     # Mirror to QQ does NOT prepend [CQ:at,...] for bridged owner
-    asyncio.run(mx._mirror_to_qq("!room:example.org", "@qq_10001:bridge.local", "好的，我帮你去 GitHub 找找", False))
+    asyncio.run(mx._mirror_to_qq("!room:example.org", "@qq_10001:pfeiwu.com", "好的，我帮你去 GitHub 找找", False))
     assert len(sent_qq) == 1
     assert "[CQ:at," not in sent_qq[0][1]["message"]
 
@@ -646,7 +647,7 @@ def test_cjk_nospace_fm_trigger_and_bridged_onebot_priority(tmp_path):
     mx_qq_ok, _, _, _ = mx._should_handle_event("!room:example.org", {
         "type": "m.room.message",
         "event_id": "$qqshadow1",
-        "sender": "@qq_10001:bridge.local",
+        "sender": "@qq_10001:pfeiwu.com",
         "origin_server_ts": int(time.time() * 1000),
         "content": {"msgtype": "m.text", "body": "fm 对比一下"},
     })
@@ -1202,6 +1203,7 @@ def test_group_card_like_targets(tmp_path, monkeypatch, capsys):
 
 
 def test_typing_domain_session_contract(tmp_path, monkeypatch):
+    from types import SimpleNamespace
     from io import BytesIO
     from urllib.error import HTTPError
     from fmbot import tools as tools_module
@@ -1210,25 +1212,30 @@ def test_typing_domain_session_contract(tmp_path, monkeypatch):
     registry = ToolRegistry(cfg, CredentialVault(), StateStore(tmp_path / "state.db"), SkillForge(tmp_path / "skills", tmp_path / "ws"))
     context = {"source": "matrix", "chat_id": "!room:test", "sender_id": "@user:test", "sender_name": "读者"}
     seen = []
+    registry.mx_client = SimpleNamespace(send_literal_event_sync=lambda *_: "$out")
 
     def backend(url, body=None, **_):
         seen.append((url, body))
         if url.endswith("/continue"):
             raise HTTPError(url, 400, "Bad Request", None, BytesIO(b'{"message":"invalid length"}'))
-        return {"status": "segment"}
+        if url.endswith("/ai-contest/text"):
+            return {"status": "published", "text": {"body": body["body"]}}
+        return {"status": "segment", "message": "库文", "session_id": "s"}
 
     monkeypatch.setattr(tools_module, "_http_json", backend)
     start = {"action": "library_start", "length": 200, "difficulty": "普", "query": "风景"}
-    assert registry.execute("typing_domain", start, context)["status"] == "segment"
+    result = registry.execute("typing_domain", start, context)
+    assert result["ok"] and result["status"] == "segment" and result["message_id"] == "$out"
     result = registry.execute("typing_domain", {"action": "library_continue"}, context)
     assert result == {"ok": False, "http_status": 400, "error": "invalid length"}
     identity = {"platform": "matrix", "chat_id": "!room:test", "requester_id": "@user:test", "requester_name": "读者"}
     assert seen == [
         ("http://domain.test/library/session/start", {**identity, "query": "风景", "length": 200, "difficulty": "普"}),
+        ("http://domain.test/library/session/sent", {"session_id": "s", "message_id": "$out"}),
         ("http://domain.test/library/session/continue", {**identity, "query": ""}),
     ]
     assert not registry.execute("typing_domain", start, {})["ok"]
-    assert len(seen) == 2
+    assert len(seen) == 3
     registry.execute("typing_domain", {"action": "ai_contest_publish", "text": "赛文正文", "title": "新赛文"}, context)
     assert seen[-1] == ("http://domain.test/ai-contest/text", {"body": "赛文正文", "title": "新赛文"})
 
@@ -1286,6 +1293,7 @@ def test_group_typing_quick_commands(tmp_path, monkeypatch):
     identity = {"platform": "qq", "chat_id": "90001", "requester_id": "20001", "requester_name": "群名片", "query": ""}
     capability = "/group-capability?group_id=90001&capability=library"
     assert requests == [
+        ("/group-capability?group_id=90001&capability=ai_contest", None),
         ("/ai-contest/text", None),
         (capability, None),
         ("/library/session/start", {**identity, "length": 200}),

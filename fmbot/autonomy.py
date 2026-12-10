@@ -43,7 +43,6 @@ class AutonomyEngine:
             conv_key="autonomy_loop",
             is_owner=True,
             source="autonomy",
-            max_turns=8,
             tier="fast",
         )
         for g in due_goals:

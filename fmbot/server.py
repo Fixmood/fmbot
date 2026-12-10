@@ -203,12 +203,18 @@ def create_http_server(
                 if not txt:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "prompt required"})
                     return
+                raw_turns = body.get("max_turns")
+                try:
+                    max_turns = int(raw_turns) if raw_turns not in (None, "") else None
+                except (TypeError, ValueError, OverflowError):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "max_turns must be an integer"})
+                    return
                 res = react.run(
                     txt,
                     conv_key=str(body.get("conv_key") or "api_default"),
                     is_owner=bool(body.get("is_owner", True)),
                     source=str(body.get("platform") or body.get("source") or "qq"),
-                    max_turns=int(body.get("max_turns") or 10),
+                    max_turns=max_turns,
                     tier=str(body.get("tier") or "smart"),
                     chat_kind=str(body.get("chat_kind") or "private"),
                     chat_id=str(body.get("chat_id") or ""),
