@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import random
 import re
@@ -156,3 +157,40 @@ def to_cq_image(raw: bytes) -> str:
 
 def to_cq_record(raw: bytes) -> str:
     return "[CQ:record,file=base64://" + base64.b64encode(raw).decode("ascii") + "]"
+
+
+def archive_image(cfg: BotConfig, data: bytes) -> str:
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        mime = "image/png"
+    elif data.startswith(b"\xff\xd8\xff"):
+        mime = "image/jpeg"
+    elif data.startswith((b"GIF87a", b"GIF89a")):
+        mime = "image/gif"
+    elif data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+        mime = "image/webp"
+    else:
+        return ""
+    if len(data) > 8 * 1024 * 1024 or not Path(cfg.legacy_db_path).is_file():
+        return ""
+    digest = hashlib.sha256(data).hexdigest()
+    fid = "fm_archive_" + digest
+    relative = Path("media") / "fmbot_archive" / fid
+    target = Path(cfg.legacy_media_root) / relative
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if not target.is_file():
+        with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as temporary:
+            temp_path = Path(temporary.name)
+            try:
+                temporary.write(data)
+                temporary.close()
+                temp_path.replace(target)
+            finally:
+                temp_path.unlink(missing_ok=True)
+    now = int(time.time())
+    with sqlite3.connect(cfg.legacy_db_path, timeout=5) as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO media_files "
+            "(file_id,digest,mime_type,path,size_bytes,created_at_unix,last_used_at_unix) VALUES(?,?,?,?,?,?,?)",
+            (fid, digest, mime, str(relative), len(data), now, now),
+        )
+    return "media:" + fid

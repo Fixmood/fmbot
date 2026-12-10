@@ -87,6 +87,7 @@ class AdminQueryService:
         limit: int = 100,
         offset: int = 0,
         bot_only: bool = False,
+        has_images: bool = False,
     ) -> dict[str, Any]:
         lim = max(1, min(200, int(limit or 100)))
         off = max(0, int(offset or 0))
@@ -99,6 +100,8 @@ class AdminQueryService:
         if days > 0:
             clauses.append("created_at >= ?")
             params.append(time.time() - int(days) * 86400)
+        if has_images:
+            clauses.append("image_urls != '[]'")
         if bot_only:
             clauses.append("sender_name='FM'")
         if q:
@@ -108,7 +111,7 @@ class AdminQueryService:
         with self.store._lock, self.store._conn() as c:
             total = int(c.execute("SELECT COUNT(*) FROM room_logs" + where, tuple(params)).fetchone()[0])
             rows_raw = c.execute(
-                "SELECT id, conv_key, sender_id, sender_name, content, created_at FROM room_logs"
+                "SELECT id, conv_key, sender_id, sender_name, content, created_at, image_urls FROM room_logs"
                 + where
                 + " ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
                 tuple(params) + (lim, off),
@@ -118,6 +121,9 @@ class AdminQueryService:
             plat, kind, cid = parse_conv_key(str(r["conv_key"]))
             sname = str(r["sender_name"] or "")
             is_bot = 1 if sname == "FM" else 0
+            image_urls = str(r["image_urls"] or "[]")
+            images = [{"id": token[6:]} if token.startswith("media:") else {"src": token}
+                      for token in json.loads(image_urls) if token.startswith(("media:", "https://", "http://"))]
             rows.append({
                 "id": int(r["id"]),
                 "platform_key": plat,
@@ -128,8 +134,8 @@ class AdminQueryService:
                 "is_bot": is_bot,
                 "body_text": str(r["content"] or ""),
                 "recorded_at": _iso_utc(float(r["created_at"] or 0.0)),
-                "image_urls": "",
-                "images": [],
+                "image_urls": image_urls,
+                "images": images,
             })
         return {"rows": rows, "count": len(rows), "total": total, "limit": lim, "offset": off}
 

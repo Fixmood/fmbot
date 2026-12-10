@@ -152,6 +152,8 @@ class StateStore:
                 """
             )
 
+            if "image_urls" not in {row["name"] for row in c.execute("PRAGMA table_info(room_logs)")}:
+                c.execute("ALTER TABLE room_logs ADD COLUMN image_urls TEXT NOT NULL DEFAULT '[]'")
             columns = {row["name"] for row in c.execute("PRAGMA table_info(reminders)")}
             if "mode" not in columns:
                 c.execute("ALTER TABLE reminders ADD COLUMN mode TEXT NOT NULL DEFAULT 'reminder'")
@@ -658,16 +660,22 @@ class StateStore:
                 (key, value, time.time()),
             )
 
-    def add_room_log(self, conv_key: str, sender_id: str, sender_name: str, content: str, *, created_at: float | None = None) -> None:
+    def add_room_log(self, conv_key: str, sender_id: str, sender_name: str, content: str, *, created_at: float | None = None,
+                     image_urls: list[str] | None = None) -> int | None:
         txt = " ".join((content or "").split()).strip()[:600]
         if not txt or not conv_key:
             return
         with self._lock, self._conn() as c:
-            c.execute(
-                "INSERT INTO room_logs(conv_key, sender_id, sender_name, content, created_at) VALUES(?,?,?,?,?)",
+            cursor = c.execute(
+                "INSERT INTO room_logs(conv_key, sender_id, sender_name, content, created_at, image_urls) VALUES(?,?,?,?,?,?)",
                 (conv_key, str(sender_id or ""), str(sender_name or "")[:60], txt,
-                 time.time() if created_at is None else created_at),
+                 time.time() if created_at is None else created_at, json.dumps(image_urls or [])),
             )
+            return cursor.lastrowid
+
+    def set_room_log_images(self, log_id: int, images: list[str]) -> None:
+        with self._lock, self._conn() as c:
+            c.execute("UPDATE room_logs SET image_urls=? WHERE id=?", (json.dumps(images), log_id))
 
     def recent_room_logs(self, conv_key: str, limit: int = 25, keyword: str = "") -> list[dict]:
         lim = max(1, min(80, int(limit)))

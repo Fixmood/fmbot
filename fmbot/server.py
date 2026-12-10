@@ -154,6 +154,7 @@ def create_http_server(
                     days=qint("days", 0),
                     limit=qint("limit", 100),
                     offset=qint("offset", 0),
+                    has_images=qstr("has_images").lower() in ("1", "true", "yes"),
                     bot_only=qstr("bot").lower() in ("1", "true", "yes"),
                 ))
                 return

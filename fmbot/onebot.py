@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import json
 import re
+import sqlite3
 import time
 import uuid
 from contextlib import nullcontext
@@ -18,7 +20,7 @@ from .chat_commands import chat_command, dispatch_chat_command, halt_task, regis
 from .chat_control import decode_huma, deletion_match, fix_codes, guarded_bot, huma_annotation
 from .config import BotConfig, CredentialVault
 import threading
-from .media_bridge import report_domain_event, to_cq_image
+from .media_bridge import archive_image, report_domain_event, to_cq_image
 from .persona import format_qq_reply
 from .typing_quick import dispatch_typing_quick, is_typing_score, typing_quick_command
 
@@ -53,6 +55,9 @@ def _cq_image_fields(raw: str):
         fields = dict(part.split("=", 1) for part in match[1].split(",") if "=" in part)
         yield {key: value.replace("&#44;", ",").replace("&#91;", "[").replace("&#93;", "]")
                .replace("&amp;", "&") for key, value in fields.items()}
+
+
+_ARCHIVE_WORKERS = ThreadPoolExecutor(max_workers=4, thread_name_prefix="fm-image-archive")
 
 
 _LIKE_PHRASE_RE = re.compile(
@@ -285,7 +290,9 @@ class OneBotClient:
             if log_txt:
                 sender = evt.get("sender") if isinstance(evt.get("sender"), dict) else {}
                 sender_name = str(sender.get("card") or sender.get("nickname") or uid)
-                self.react.store.add_room_log(f"qq_group_{gid}", uid, sender_name, log_txt)
+                log_id = self.react.store.add_room_log(f"qq_group_{gid}", uid, sender_name, log_txt, image_urls=img_urls)
+                if img_urls and log_id:
+                    _ARCHIVE_WORKERS.submit(self._archive_room_images, log_id, img_urls)
                 if not online or not is_typing_score(clean_raw):
                     threading.Thread(
                         target=report_domain_event,
@@ -625,6 +632,18 @@ class OneBotClient:
             elif nimgs:
                 lines.append(f"{who}: [图片]")
         return "\n".join(lines), imgs
+
+    def _archive_room_images(self, log_id: int, urls: list[str]) -> None:
+        archived = []
+        for url in urls:
+            try:
+                uri = _download_image_data_uri(url)
+                ref = archive_image(self.cfg, base64.b64decode(uri.split(",", 1)[1])) if uri else ""
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                print(f"[fmbot-onebot] archive image failed: {type(exc).__name__}", flush=True)
+                ref = ""
+            archived.append(ref or url)
+        self.react.store.set_room_log_images(log_id, archived)
 
     async def _fetch_quoted_context(self, reply_id: str) -> tuple[str, list[str]]:
         if not reply_id:
