@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import re
 import sqlite3
+import subprocess
 import time
 import uuid
 from contextlib import nullcontext
@@ -642,8 +643,17 @@ class OneBotClient:
                     time.sleep(attempt)
                 try:
                     uri = _download_image_data_uri(url)
-                    ref = archive_image(self.cfg, base64.b64decode(uri.split(",", 1)[1])) if uri else ""
-                except (OSError, ValueError, sqlite3.Error) as exc:
+                    if uri:
+                        data = base64.b64decode(uri.split(",", 1)[1])
+                    else:
+                        result = subprocess.run(
+                            ["curl", "-4", "-fsSL", "--proto", "=https,http", "--proto-redir", "=https,http",
+                             "--connect-timeout", "4", "--max-time", "9", "--max-filesize", "8388608", "--", url],
+                            capture_output=True, timeout=10,
+                        )
+                        data = result.stdout if result.returncode == 0 else b""
+                    ref = archive_image(self.cfg, data)
+                except (OSError, ValueError, sqlite3.Error, subprocess.TimeoutExpired) as exc:
                     print(f"[fmbot-onebot] archive image failed: {type(exc).__name__}", flush=True)
                 if ref:
                     break
