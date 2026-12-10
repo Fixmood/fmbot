@@ -207,6 +207,8 @@ def create_http_server(
                     if "deepseek" in provider:
                         provider = "deepseek"
                     model = str(body.get("model_id") or "").strip()
+                    if provider == "codex":
+                        model = "fm-codex"
                     if not model and provider in ("agy", "codex", "deepseek"):
                         model = getattr(cfg, f"{provider}_model") or ("gemini-4-hydrogen-medium" if provider == "agy" else provider)
                         if provider == "codex":
