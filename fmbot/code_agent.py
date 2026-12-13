@@ -38,7 +38,6 @@ _FORBIDDEN_ROOTS = {
 }
 _SAFE_REGISTERED_EXTRAS = (
     Path("/opt/fmbot"),
-    Path("/opt/fm-cosmobot/source"),
 )
 _RESTART_ALLOWLIST = {"fmbot.service", "fm-admin"}
 
@@ -193,7 +192,7 @@ class CodeProjectManager:
                         "agy_conversation_id": "",
                     }
                     changed = True
-        for fixed_name, fixed_dir in (("fmbot", Path("/opt/fmbot")), ("fm-admin", Path("/opt/fm-cosmobot/source"))):
+        for fixed_name, fixed_dir in (("fmbot", Path("/opt/fmbot")),):
             if fixed_dir.is_dir() and fixed_name not in projs and is_safe_project_path(fixed_dir, self.projects_root):
                 projs[fixed_name] = {
                     "name": fixed_name,

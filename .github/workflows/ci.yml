@@ -8,6 +8,7 @@ on:
 
 jobs:
   verify:
+    name: FMBot Core
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -29,3 +30,38 @@ jobs:
           grep -E '^(FAILED |ERROR |E   )' /tmp/pytest.out | head -n 20 | while IFS= read -r line; do
             echo "::error title=pytest::${line:0:400}"
           done
+
+  fm-domain:
+    name: FM Domain
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install optional Pillow
+        run: |
+          sudo apt-get update
+          if ! sudo apt-get install --yes libjpeg-dev zlib1g-dev; then
+            echo "Pillow system dependencies unavailable; image tests will be skipped."
+          fi
+          if ! python -m pip install Pillow==11.3.0; then
+            echo "Pillow installation unavailable; image tests will be skipped."
+          fi
+      - name: Test fm-domain
+        run: python -m unittest discover -s fm-domain -p 'test_*.py' -v
+
+  fm-admin:
+    name: FM Studio Admin
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Syntax check
+        run: python -m py_compile admin/app.py admin/api_v2.py admin/api_v4.py admin/api_v5.py admin/api_behavior.py admin/test_app.py
+      - name: Test admin
+        run: python admin/test_app.py -v
+      - name: Build admin image
+        run: docker build --tag fm-admin:ci -f admin/Dockerfile admin

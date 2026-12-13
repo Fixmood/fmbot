@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>登录 · FM Control Center</title>
+<script>try{var t=localStorage.getItem("fm-v6-theme")||localStorage.getItem("fm-admin-theme");document.documentElement.dataset.theme=t||(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")}catch(e){}</script>
+<link rel="icon" type="image/png" href="/static/images/fm-avatar-128.png">
+<link rel="stylesheet" href="/static/styles.css?v=5">
+</head>
+<body>
+<div class="gate">
+
+  <button class="icon-btn gate-theme" id="theme" type="button" aria-label="切换主题" title="切换深浅色">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a9 9 0 109 9 7 7 0 01-9-9z"/></svg>
+  </button>
+
+  <main class="gate-card">
+    <div class="gate-logo"><img src="/static/images/fm-avatar-256.webp" alt="FM"></div>
+    <div class="gate-head">
+      <h1>Control Center</h1>
+      <p>FM 运营控制台</p>
+    </div>
+
+    <div class="tabs" id="gate-tabs" role="tablist"
+         style="display:grid;grid-template-columns:1fr 1fr;margin-bottom:20px">
+      <button id="pick-admin" type="button" role="tab" aria-selected="true">管理员登录</button>
+      <button id="pick-token" type="button" role="tab" aria-selected="false">令牌登录</button>
+    </div>
+
+    <form id="gate-form" novalidate>
+      <div id="box-admin">
+        <div class="field" style="margin-bottom:14px">
+          <label for="username">用户名</label>
+          <input class="in" id="username" name="username" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" enterkeyhint="next" autofocus required>
+        </div>
+        <div class="field" style="margin-bottom:14px">
+          <label for="password">密码</label>
+          <input class="in" id="password" name="password" type="password" autocomplete="current-password" enterkeyhint="go" required>
+          <label style="display:flex;gap:6px;align-items:center;margin-top:6px;font-size:12px"><input type="checkbox" id="show-pw"> 显示密码</label>
+          <small id="caps" hidden style="color:#d97706">大写锁定已开启</small>
+        </div>
+      </div>
+
+      <div id="box-token" hidden>
+        <div class="field" style="margin-bottom:14px">
+          <label for="token">访问令牌</label>
+          <input class="in" id="token" name="token" type="password" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" enterkeyhint="go">
+          <small>在「设置 → 访问令牌」生成，适合脚本调用。</small>
+        </div>
+      </div>
+
+      <div class="alert" id="gate-error" data-kind="bad" role="alert" aria-live="polite" hidden style="margin-bottom:14px"></div>
+
+      <button class="btn" id="gate-submit" data-kind="solid" type="submit"
+              style="width:100%;height:48px;font-size:15px">登录</button>
+    </form>
+
+    <p class="gate-foot">
+      登录会话持久保存（最长 30 天），后台重启后一般无需重新登录。
+    </p>
+  </main>
+</div>
+
+<script>
+(() => {
+  'use strict';
+  const THEME_KEY = 'fm-v6-theme';
+  const paint = (t) => {
+    document.documentElement.dataset.theme = t;
+    try { localStorage.setItem(THEME_KEY, t); localStorage.setItem('fm-admin-theme', t); } catch (_) { /* 隐私模式 */ }
+  };
+  let saved = null;
+  try { saved = localStorage.getItem(THEME_KEY) || localStorage.getItem('fm-admin-theme'); } catch (_) { /* ignore */ }
+  paint(saved || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'));
+  document.getElementById('theme').addEventListener('click', () =>
+    paint(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'));
+
+  const form = document.getElementById('gate-form');
+  const errorBox = document.getElementById('gate-error');
+  const submit = document.getElementById('gate-submit');
+  const boxAdmin = document.getElementById('box-admin');
+  const boxToken = document.getElementById('box-token');
+  const pickAdmin = document.getElementById('pick-admin');
+  const pickToken = document.getElementById('pick-token');
+  let mode = 'admin';
+
+  function setMode(next) {
+    mode = next;
+    const isAdmin = next === 'admin';
+    pickAdmin.setAttribute('aria-selected', String(isAdmin));
+    pickToken.setAttribute('aria-selected', String(!isAdmin));
+    boxAdmin.hidden = !isAdmin;
+    boxToken.hidden = isAdmin;
+    errorBox.hidden = true;
+    (isAdmin ? document.getElementById('username') : document.getElementById('token')).focus();
+  }
+  pickAdmin.addEventListener('click', () => setMode('admin'));
+  pickToken.addEventListener('click', () => setMode('token'));
+
+  const fail = (msg) => { errorBox.textContent = msg; errorBox.hidden = false; };
+  document.getElementById('show-pw').addEventListener('change', (e) => {
+    document.getElementById('password').type = e.target.checked ? 'text' : 'password';
+  });
+  document.getElementById('password').addEventListener('keyup', (e) => {
+    document.getElementById('caps').hidden = !(e.getModifierState && e.getModifierState('CapsLock'));
+  });
+
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    errorBox.hidden = true;
+
+    /* 后端要求显式 type：admin 走用户名密码，token 走令牌 */
+    const payload = mode === 'admin'
+      ? { type: 'admin',
+          username: document.getElementById('username').value.trim(),
+          password: document.getElementById('password').value }
+      : { type: 'token',
+          token: document.getElementById('token').value.trim() };
+
+    if (mode === 'admin' && (!payload.username || !payload.password)) return fail('请输入用户名和密码。');
+    if (mode === 'token' && !payload.token) return fail('请输入访问令牌。');
+
+    submit.disabled = true;
+    submit.textContent = '登录中…';
+
+    try {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 15000);
+      const res = await fetch('/api/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        body: JSON.stringify(payload),
+        signal: ctrl.signal,
+      }).finally(() => clearTimeout(timer));
+      let data = null;
+      try { data = await res.json(); } catch (_) { /* 非 JSON */ }
+      if (!res.ok || (data && data.ok === false)) {
+        throw new Error((data && (data.error || data.message)) || `登录失败（HTTP ${res.status}）`);
+      }
+      const ret = new URLSearchParams(location.search).get('return') || '';
+      const hash = /^#[A-Za-z0-9_\/-]*$/.test(ret) ? ret : (location.hash || '');
+      location.replace('/console' + hash);
+    } catch (err) {
+      fail(err.name === 'AbortError' ? '登录超时，请检查网络后重试。' : (err.message || '登录失败'));
+      submit.disabled = false;
+      submit.textContent = '登录';
+    }
+  });
+})();
+</script>
+</body>
+</html>

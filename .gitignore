@@ -6,3 +6,8 @@ data/
 runtime/
 *.db
 *.log
+.env
+**/.env
+node_modules/
+fm-shadcn-ui/dist/
+*.bak-*
