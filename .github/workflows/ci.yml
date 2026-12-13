@@ -17,4 +17,15 @@ jobs:
       - run: pip install websockets pytest typst
       - run: python3 ops/check_secrets.py
       - run: python3 -m py_compile $(find fmbot tests ops -name "*.py")
-      - run: PYTHONPATH=. pytest -v
+      - name: Run pytest
+        shell: bash
+        run: |
+          set -o pipefail
+          PYTHONPATH=. pytest -v --tb=short 2>&1 | tee /tmp/pytest.out
+      - name: Report failure annotations
+        if: failure()
+        shell: bash
+        run: |
+          grep -E '^(FAILED |ERROR |E   )' /tmp/pytest.out | head -n 20 | while IFS= read -r line; do
+            echo "::error title=pytest::${line:0:400}"
+          done

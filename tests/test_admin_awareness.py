@@ -1,7 +1,7 @@
 import json, time
 from pathlib import Path
 import sys
-sys.path.insert(0, "/opt/fmbot")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from fmbot.store import StateStore
 from fmbot import admin_awareness as aa
 
