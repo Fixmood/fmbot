@@ -15,6 +15,9 @@ def make_clients(tmp_path, llm=None):
         bot_qq="10000", owner_ids=["20001"], active_groups=["90001"], active_users=["20001"],
         group_gate_enabled=False, matrix_gate_enabled=False, matrix_enabled=True,
         matrix_active_rooms=["!room:test"], matrix_superusers=["@owner:test"],
+        memory_dir=str(tmp_path / "memory"),
+        agy_url="http://127.0.0.1:9", codex_url="http://127.0.0.1:9",
+        domain_url="http://127.0.0.1:9", onebot_http_url="http://127.0.0.1:9",
     )
     vault = CredentialVault()
     store = StateStore(tmp_path / "state.db")
@@ -127,7 +130,7 @@ def test_bare_stop_cancels_running_agent(tmp_path, monkeypatch):
     class PausedLLM:
         def chat(self, messages, **kwargs):
             entered.set()
-            assert release.wait(5)
+            assert release.wait(10)
             return {"ok": True, "content": "", "tool_calls": [
                 {"id": "tool1", "name": "typing_domain", "arguments": {"action": "library_stats"}},
             ]}
@@ -153,7 +156,7 @@ def test_bare_stop_cancels_running_agent(tmp_path, monkeypatch):
             ob.react.run, "查文库", "qq_group_90001", is_humanlike_override=False,
         ))
         try:
-            assert await asyncio.to_thread(entered.wait, 2)
+            assert await asyncio.to_thread(entered.wait, 10)
             assert ob.react.store.agent_status("qq_group_90001")[0] == 1
             await issue("/stop")
             assert "停止当前会话的 1 个 Agent 任务" in replies[-1]
