@@ -114,8 +114,12 @@ class ChatBackground:
                         continue
                     self.store.save_scheduled_answer(row, answer)
                     row.update(body=answer, mode="answer")
-                label = "定时任务" if row["mode"] == "answer" else "提醒"
-                result = await self.send(row["room"], f"{label}｜{row['body']}", f"fm-reminder-{row['id']}")
+                if row["mode"] == "admin_message":
+                    # 后台定时消息：正文原样发送，不加「提醒｜」前缀。
+                    result = await self.send(row["room"], row["body"], f"fm-admin-sched-{row['id']}-{int(row['due_at'])}")
+                else:
+                    label = "定时任务" if row["mode"] == "answer" else "提醒"
+                    result = await self.send(row["room"], f"{label}｜{row['body']}", f"fm-reminder-{row['id']}")
             except (OSError, RuntimeError, ValueError) as exc:
                 print(f"[fmbot-reminder] delivery failed id={row['id']}: {type(exc).__name__}", flush=True)
                 result = "failed"

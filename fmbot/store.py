@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import sqlite3
 import threading
 import time
@@ -13,6 +14,52 @@ from pathlib import Path
 
 from .ingress import ChatIngress
 from .legacy_chat import LegacyChat, RECENT_THREAD_SECONDS
+
+
+_TOOL_OK_STATUSES = {"ok", "segment", "stopped", "empty", "published", "existing", "success", "done"}
+_TOOL_FAIL_STATUSES = {"failed", "error", "timeout", "rate_limited"}
+
+def normalize_tool_ok(res) -> bool:
+    """统一工具成功判定：ok 字段优先，其次 status，最后 error。
+    typing/fanqie/qzone 正常返回不带 ok（带 status），不能记失败；
+    status=failed 即使没 ok 也必须记失败。"""
+    if not isinstance(res, dict):
+        return True
+    if res.get("ok") is True:
+        return True
+    if res.get("ok") is False:
+        return False
+    status = str(res.get("status") or "").strip().lower()
+    if status in _TOOL_OK_STATUSES:
+        return True
+    if status in _TOOL_FAIL_STATUSES:
+        return False
+    if str(res.get("error") or "").strip():
+        return False
+    return True
+
+
+def extract_tool_error(res) -> str:
+    """从工具返回里提取真实失败原因：error/detail/message/reason/status 依次兜底。
+    历史轨迹 steps 没有 error 字段、只有 preview 里的结果 JSON，也走这里解析，
+    避免后台只显示「无错误信息」。"""
+    if isinstance(res, str):
+        try:
+            res = json.loads(res)
+        except Exception:
+            return res.strip()[:300]
+    if not isinstance(res, dict):
+        return ""
+    for k in ("error", "detail", "message", "reason", "msg"):
+        v = res.get(k)
+        if isinstance(v, (dict, list)):
+            v = json.dumps(v, ensure_ascii=False)
+        if str(v or "").strip():
+            return str(v).strip()[:300]
+    status = str(res.get("status") or "").strip()
+    if status and status.lower() in _TOOL_FAIL_STATUSES:
+        return f"status={status}（工具未给出具体原因）"
+    return ""
 
 
 class StateStore:
@@ -27,6 +74,10 @@ class StateStore:
         self._thread = ContextVar("fmbot_thread", default=None)
         self.legacy = LegacyChat(legacy_db_path)
         self._init_db()
+        try:
+            self.backfill_trace_senders()
+        except Exception:
+            pass
 
     @asynccontextmanager
     async def group_run(self, conv_key: str):
@@ -50,10 +101,24 @@ class StateStore:
     def _conn(self) -> sqlite3.Connection:
         c = sqlite3.connect(str(self.db_path), timeout=10.0)
         c.row_factory = sqlite3.Row
+        c.execute("PRAGMA busy_timeout=5000")
+        c.execute("PRAGMA synchronous=NORMAL")
+        return c
+
+    def _conn_ro(self) -> sqlite3.Connection:
+        """Independent read-only connection: admin analytics must not hold
+        the global store lock across LIKE scans (2026-12-10 audit).
+        WAL lets these readers run beside the writer."""
+        c = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, timeout=10.0)
+        c.row_factory = sqlite3.Row
+        c.execute("PRAGMA busy_timeout=5000")
+        c.execute("PRAGMA query_only=ON")
         return c
 
     def _init_db(self) -> None:
         with self._lock, self._conn() as c:
+            # One-time journal migration; WAL persists in the DB header.
+            c.execute("PRAGMA journal_mode=WAL")
             c.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS messages (
@@ -149,14 +214,71 @@ class StateStore:
                     last_sent_at REAL NOT NULL, last_log_id INTEGER NOT NULL,
                     claim TEXT NOT NULL, lease_until REAL NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS saved_images (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    keyword TEXT NOT NULL,
+                    media_ref TEXT NOT NULL,
+                    sha256 TEXT NOT NULL,
+                    room TEXT NOT NULL DEFAULT '',
+                    sender_id TEXT NOT NULL DEFAULT '',
+                    source_message_id TEXT NOT NULL DEFAULT '',
+                    created_at REAL NOT NULL,
+                    UNIQUE(keyword, sha256)
+                );
+                CREATE INDEX IF NOT EXISTS idx_saved_images_keyword ON saved_images(keyword, id);
+                CREATE TABLE IF NOT EXISTS social_events (
+                    id TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    user_id TEXT DEFAULT '',
+                    user_name TEXT DEFAULT '',
+                    group_id TEXT DEFAULT '',
+                    group_name TEXT DEFAULT '',
+                    flag TEXT DEFAULT '',
+                    sub_type TEXT DEFAULT '',
+                    source TEXT DEFAULT '',
+                    detail TEXT DEFAULT '',
+                    payload_json TEXT DEFAULT '{}',
+                    simulated INTEGER NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL,
+                    decided_at REAL NOT NULL DEFAULT 0,
+                    decided_by TEXT DEFAULT ''
+                );
+                CREATE INDEX IF NOT EXISTS idx_social_status ON social_events(status, created_at);
+                CREATE INDEX IF NOT EXISTS idx_social_kind ON social_events(kind, created_at);
+                CREATE TABLE IF NOT EXISTS tool_calls (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    tool TEXT NOT NULL,
+                    ok INTEGER NOT NULL DEFAULT 1,
+                    duration_ms INTEGER NOT NULL DEFAULT 0,
+                    error TEXT DEFAULT '',
+                    source TEXT DEFAULT '',
+                    conv_key TEXT DEFAULT '',
+                    created_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_tool_calls_tool ON tool_calls(tool, created_at);
                 """
             )
 
             if "image_urls" not in {row["name"] for row in c.execute("PRAGMA table_info(room_logs)")}:
                 c.execute("ALTER TABLE room_logs ADD COLUMN image_urls TEXT NOT NULL DEFAULT '[]'")
+            _rlog_cols = {row["name"] for row in c.execute("PRAGMA table_info(room_logs)")}
+            if "message_id" not in _rlog_cols:
+                c.execute("ALTER TABLE room_logs ADD COLUMN message_id TEXT NOT NULL DEFAULT ''")
+            if "recalled_at" not in _rlog_cols:
+                c.execute("ALTER TABLE room_logs ADD COLUMN recalled_at REAL NOT NULL DEFAULT 0")
+            c.execute("CREATE INDEX IF NOT EXISTS idx_rlog_mid ON room_logs(message_id)")
+            c.execute("CREATE INDEX IF NOT EXISTS idx_rlog_recalled ON room_logs(recalled_at)")
             columns = {row["name"] for row in c.execute("PRAGMA table_info(reminders)")}
             if "mode" not in columns:
                 c.execute("ALTER TABLE reminders ADD COLUMN mode TEXT NOT NULL DEFAULT 'reminder'")
+            if "repeat" not in columns:
+                c.execute("ALTER TABLE reminders ADD COLUMN repeat TEXT NOT NULL DEFAULT ''")
+            trace_columns = {row["name"] for row in c.execute("PRAGMA table_info(traces)")}
+            for _col in ("sender_id", "sender_name", "message_id"):
+                if _col not in trace_columns:
+                    c.execute(f"ALTER TABLE traces ADD COLUMN {_col} TEXT NOT NULL DEFAULT ''")
+            c.execute("CREATE INDEX IF NOT EXISTS idx_traces_created ON traces(created_at DESC)")
 
     @contextmanager
     def agent_run(self, room: str, sender: str = "", message_id: str = ""):
@@ -473,7 +595,13 @@ class StateStore:
     def finish_reminder(self, reminder: dict, result: str, now: float) -> None:
         key = (reminder["id"], reminder["claim"])
         with self._lock, self._conn() as c:
-            if result == "sent":
+            if result == "sent" and reminder.get("repeat") == "daily":
+                nxt = reminder["due_at"] + 86400
+                while nxt <= now:
+                    nxt += 86400
+                c.execute("UPDATE reminders SET due_at=?,ready_at=?,attempts=0,lease_until=0,claim='' "
+                          "WHERE id=? AND claim=?", (nxt, nxt, *key))
+            elif result == "sent":
                 c.execute("DELETE FROM reminders WHERE id=? AND claim=?", key)
             elif result == "deferred":
                 c.execute("UPDATE reminders SET ready_at=?,lease_until=0,claim='' WHERE id=? AND claim=?",
@@ -616,27 +744,403 @@ class StateStore:
                 d["payload"] = {}
             return d
 
-    def record_trace(self, source: str, conv_key: str, prompt: str, steps: list[dict], final_answer: str, provider: str, duration_ms: int) -> str:
+    def record_trace(self, source: str, conv_key: str, prompt: str, steps: list[dict], final_answer: str, provider: str, duration_ms: int,
+                     sender_id: str = "", sender_name: str = "", message_id: str = "") -> str:
         tid = f"tr_{uuid.uuid4().hex[:12]}"
         with self._lock, self._conn() as c:
             c.execute(
-                "INSERT INTO traces(id, source, conv_key, prompt, steps_json, final_answer, provider, duration_ms, created_at) VALUES(?,?,?,?,?,?,?,?,?)",
-                (tid, source, conv_key, prompt[:1500], json.dumps(steps, ensure_ascii=False)[:16000], final_answer[:4000], provider, int(duration_ms), time.time()),
+                "INSERT INTO traces(id, source, conv_key, prompt, steps_json, final_answer, provider, duration_ms, created_at, sender_id, sender_name, message_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (tid, source, conv_key, prompt[:1500], json.dumps(steps, ensure_ascii=False)[:16000], final_answer[:4000], provider, int(duration_ms), time.time(),
+                 str(sender_id or "")[:80], str(sender_name or "")[:80], str(message_id or "")[:80]),
             )
         return tid
 
-    def list_traces(self, limit: int = 20) -> list[dict]:
+    @staticmethod
+    def _trace_norm(text: str) -> str:
+        s = re.sub(r"\[CQ:[^\]]*\]", "", str(text or ""))
+        s = re.sub(r"^\[引用[^\]]*\]\s*", "", s)
+        return re.sub(r"\s+", "", s).strip().lower()
+
+    def backfill_trace_senders(self) -> dict:
+        """旧轨迹回填发送者：优先 messages 精确匹配（conv+prompt+时间），
+        其次 room_logs 时间窗内文本包含匹配；匹配不到不编造。已回填的不重复处理。"""
+        filled = 0
         with self._lock, self._conn() as c:
-            rows = c.execute("SELECT * FROM traces ORDER BY created_at DESC LIMIT ?", (max(1, min(100, int(limit))),)).fetchall()
+            rows = c.execute(
+                "SELECT id, conv_key, prompt, duration_ms, created_at FROM traces WHERE sender_id='' ORDER BY created_at DESC"
+            ).fetchall()
+            total_missing = len(rows)
+            for t in rows:
+                sid = sname = ""
+                m = c.execute(
+                    "SELECT sender_id, sender_name, created_at FROM messages WHERE conv_key=? AND role='user' AND content=? "
+                    "ORDER BY ABS(created_at-?) LIMIT 1",
+                    (t["conv_key"], t["prompt"], t["created_at"]),
+                ).fetchone()
+                if m and abs(float(m["created_at"]) - float(t["created_at"])) < 3600 and str(m["sender_id"] or "") not in ("", "fmbot", "user"):
+                    if str(m["sender_id"]) == "owner":
+                        # 主人经后台/测试台触发：私聊会话可确定 QQ，其余只标主人不编造头像
+                        priv = re.fullmatch(r"qq_priv_(\d+)", str(t["conv_key"] or ""))
+                        sid, sname = (priv.group(1), "") if priv else ("owner", "主人")
+                    else:
+                        sid, sname = str(m["sender_id"]), str(m["sender_name"] or "")
+                if not sid:
+                    lo = float(t["created_at"]) - (int(t["duration_ms"] or 0) / 1000 + 600)
+                    cands = c.execute(
+                        "SELECT sender_id, sender_name, content FROM room_logs WHERE conv_key=? AND created_at BETWEEN ? AND ? "
+                        "AND sender_name!='FM' ORDER BY created_at DESC LIMIT 200",
+                        (t["conv_key"], lo, float(t["created_at"]) + 5),
+                    ).fetchall()
+                    nprompt = self._trace_norm(t["prompt"])
+                    for r in cands:
+                        nc = self._trace_norm(r["content"])
+                        if len(nc) >= 2 and (nc in nprompt or nprompt[:60] in nc):
+                            sid, sname = str(r["sender_id"] or ""), str(r["sender_name"] or "")
+                            break
+                if sid and not sname:
+                    r = c.execute(
+                        "SELECT sender_name FROM room_logs WHERE sender_id=? AND sender_name!='' AND sender_name!='FM' "
+                        "ORDER BY created_at DESC LIMIT 1", (sid,),
+                    ).fetchone()
+                    if r:
+                        sname = str(r["sender_name"] or "")
+                if sid:
+                    c.execute("UPDATE traces SET sender_id=?, sender_name=? WHERE id=? AND sender_id=''",
+                              (sid[:80], sname[:80], t["id"]))
+                    filled += 1
+            total = int(c.execute("SELECT COUNT(*) FROM traces").fetchone()[0])
+            with_sender = int(c.execute("SELECT COUNT(*) FROM traces WHERE sender_id!=''").fetchone()[0])
+        return {"filled": filled, "was_missing": total_missing, "total": total, "with_sender": with_sender}
+
+    def daily_work(self, start: float, end: float, group_id: str = "") -> dict:
+        """日报 FM 出工：sent_messages 的 qq_group_* 为真实发出条数。"""
+        room = f"qq_group_{group_id}" if group_id else None
+        with self._conn_ro() as c:
+            if room:
+                rows = c.execute("SELECT room,COUNT(*) n FROM sent_messages WHERE sent_at>=? AND sent_at<? AND room=? GROUP BY room",(start,end,room)).fetchall()
+            else:
+                rows = c.execute("SELECT room,COUNT(*) n FROM sent_messages WHERE sent_at>=? AND sent_at<? AND room LIKE 'qq_group_%' GROUP BY room",(start,end)).fetchall()
+            replies = sum(int(r[1] or 0) for r in rows)
+            if room:
+                ask = c.execute("SELECT sender_id,COALESCE(NULLIF(MAX(sender_name),''),sender_id),COUNT(*) FROM messages WHERE role='user' AND created_at>=? AND created_at<? AND conv_key=? GROUP BY sender_id ORDER BY 3 DESC LIMIT 5",(start,end,room)).fetchall()
+            else:
+                ask = c.execute("SELECT sender_id,COALESCE(NULLIF(MAX(sender_name),''),sender_id),COUNT(*) FROM messages WHERE role='user' AND created_at>=? AND created_at<? AND conv_key LIKE 'qq_group_%' GROUP BY sender_id ORDER BY 3 DESC LIMIT 5",(start,end)).fetchall()
+        return {"replies": replies, "active_groups": len(rows),
+                "top_askers": [{"sender_id": str(r[0]), "sender_name": str(r[1] or r[0]), "count": int(r[2] or 0)} for r in ask]}
+
+    def list_traces(self, limit: int = 20, offset: int = 0) -> list[dict]:
+        lim = max(1, min(200, int(limit or 20)))
+        off = max(0, int(offset or 0))
+        with self._conn_ro() as c:
+            rows = c.execute(
+                "SELECT * FROM traces ORDER BY created_at DESC LIMIT ? OFFSET ?", (lim, off)
+            ).fetchall()
         out = []
         for r in rows:
             d = dict(r)
             try:
-                d["steps"] = json.loads(d.pop("steps_json", "[]") or "[]")
+                d["steps"] = json.loads(d.get("steps_json") or "[]")
             except Exception:
                 d["steps"] = []
             out.append(d)
         return out
+
+    def traces_page(self, limit: int = 100, offset: int = 0) -> dict:
+        lim = max(1, min(200, int(limit or 100)))
+        off = max(0, int(offset or 0))
+        with self._conn_ro() as c:
+            total = int(c.execute("SELECT COUNT(*) FROM traces").fetchone()[0])
+        return {"traces": self.list_traces(lim, off), "total": total, "limit": lim, "offset": off,
+                "stats": self.trace_stats_today()}
+
+    def trace_stats_today(self) -> dict:
+        """今日统计：Asia/Shanghai 自然日 0 点起全量轨迹；失败=任一步 ok=false 或带 error；
+        P50/P90 为今日 duration_ms 分位数（线性插值，样本不足时为 0）。"""
+        import datetime as _dt
+        tz = _dt.timezone(_dt.timedelta(hours=8))
+        now = _dt.datetime.now(tz)
+        start = _dt.datetime(now.year, now.month, now.day, tzinfo=tz).timestamp()
+        with self._conn_ro() as c:
+            rows = c.execute(
+                "SELECT duration_ms, steps_json FROM traces WHERE created_at>=? ORDER BY duration_ms",
+                (start,),
+            ).fetchall()
+        durations = sorted(int(r["duration_ms"] or 0) for r in rows)
+        fail = 0
+        for r in rows:
+            try:
+                steps = json.loads(r["steps_json"] or "[]")
+            except Exception:
+                steps = []
+            if any(isinstance(st, dict) and (st.get("ok") is False or st.get("error")) for st in steps):
+                fail += 1
+        def pct(p: float) -> int:
+            if not durations:
+                return 0
+            if len(durations) == 1:
+                return durations[0]
+            k = (len(durations) - 1) * p
+            lo, hi = int(k), min(int(k) + 1, len(durations) - 1)
+            return int(round(durations[lo] + (durations[hi] - durations[lo]) * (k - lo)))
+        return {"day": now.strftime("%Y-%m-%d"), "tz": "Asia/Shanghai", "count": len(rows),
+                "fail": fail, "p50_ms": pct(0.5), "p90_ms": pct(0.9)}
+
+
+    # ── unified-fix: tool enable/disable + call stats ──
+    def tool_disabled(self) -> dict:
+        try:
+            v=json.loads(self.get_kv("tool_disabled","{}") or "{}")
+            return v if isinstance(v,dict) else {}
+        except Exception:
+            return {}
+    def set_tool_enabled(self, name: str, enabled: bool, actor: str="admin") -> dict:
+        name=str(name or "").strip()
+        if not name: return {"ok":False,"error":"missing tool name"}
+        d=self.tool_disabled()
+        if enabled: d.pop(name,None)
+        else: d[name]={"disabled_at":time.time(),"by":actor}
+        self.set_kv("tool_disabled",json.dumps(d,ensure_ascii=False))
+        return {"ok":True,"name":name,"enabled":bool(enabled)}
+    def record_tool_call(self, tool: str, ok: bool, duration_ms: int=0, error: str="", source: str="", conv_key: str="") -> None:
+        try:
+            with self._lock, self._conn() as c:
+                c.execute("INSERT INTO tool_calls(tool,ok,duration_ms,error,source,conv_key,created_at) VALUES(?,?,?,?,?,?,?)",
+                          (str(tool),1 if ok else 0,int(duration_ms or 0),str(error or "")[:300],str(source or ""),str(conv_key or ""),time.time()))
+        except Exception:
+            pass
+    def tool_stats(self) -> dict:
+        """Real stats: tool_calls table + historical traces steps (dedup by time window is imperfect;
+        traces before tool_calls existed are counted, recent traces may double-count only if both recorded.
+        To avoid double count, traces counted only when tool_calls empty for that tool? Simpler: merge with
+        trace steps older than first tool_call, or all traces if no tool_calls."""
+        out={}
+        try:
+            with self._conn_ro() as c:
+                first=c.execute("SELECT MIN(created_at) FROM tool_calls").fetchone()[0]
+                for r in c.execute("SELECT tool,COUNT(*) n,SUM(ok) ok_n,MAX(created_at) last_at,AVG(duration_ms) avg_ms FROM tool_calls GROUP BY tool"):
+                    out[r["tool"]]={"calls":int(r["n"]),"ok":int(r["ok_n"] or 0),"last_at":float(r["last_at"] or 0),"avg_ms":round(float(r["avg_ms"] or 0),1),"recent":[],"daily7":[0]*7}
+                for r in c.execute("SELECT tool,ok,duration_ms,error,source,created_at FROM tool_calls ORDER BY created_at DESC LIMIT 400"):
+                    e=out.setdefault(r["tool"],{"calls":0,"ok":0,"last_at":0,"avg_ms":0,"recent":[],"daily7":[0]*7})
+                    if len(e["recent"])<8:
+                        e["recent"].append({"ok":bool(r["ok"]),"duration_ms":int(r["duration_ms"] or 0),"error":r["error"] or "","source":r["source"] or "","created_at":float(r["created_at"] or 0)})
+                _today=time.localtime(); _day0=time.mktime((_today.tm_year,_today.tm_mon,_today.tm_mday,0,0,0,0,0,-1))
+                for r in c.execute("SELECT tool,created_at FROM tool_calls WHERE created_at>=?",(_day0-6*86400,)):
+                    _idx=int((float(r["created_at"])-(_day0-6*86400))//86400)
+                    if 0<=_idx<7:
+                        out.setdefault(r["tool"],{"calls":0,"ok":0,"last_at":0,"avg_ms":0,"recent":[],"daily7":[0]*7})["daily7"][_idx]+=1
+                # historical traces
+                q="SELECT steps_json,created_at,source FROM traces ORDER BY created_at DESC LIMIT 500"
+                for r in c.execute(q):
+                    ts=float(r["created_at"] or 0)
+                    if first and ts>=float(first):
+                        continue
+                    try: steps=json.loads(r["steps_json"] or "[]")
+                    except Exception: continue
+                    if not isinstance(steps,list): continue
+                    for st in steps:
+                        if not isinstance(st,dict): continue
+                        name=str(st.get("tool") or st.get("name") or "").strip()
+                        if not name: continue
+                        ok=st.get("ok")
+                        # 历史轨迹 ok 口径错误（无 ok 字段记失败）：按 preview 里的 status/ok 重判
+                        preview=str(st.get("preview") or "")
+                        if '"status": "failed"' in preview or '"status":"failed"' in preview:
+                            ok=False
+                        elif any(f'"status": "{x}"' in preview or f'"status":"{x}"' in preview for x in _TOOL_OK_STATUSES):
+                            ok=True
+                        elif '"ok": true' in preview or '"ok":true' in preview:
+                            ok=True
+                        if ok is None: ok=not bool(st.get("error"))
+                        e=out.setdefault(name,{"calls":0,"ok":0,"last_at":0,"avg_ms":0,"recent":[],"daily7":[0]*7})
+                        e["calls"]+=1; e["ok"]+=1 if ok else 0
+                        _idx=int((ts-(_day0-6*86400))//86400)
+                        if 0<=_idx<7: e["daily7"][_idx]+=1
+                        e["last_at"]=max(e["last_at"],ts)
+                        if len(e["recent"])<8:
+                            e["recent"].append({"ok":bool(ok),"duration_ms":int(st.get("duration_ms") or 0),"error":(str(st.get("error") or "") or ("" if ok else extract_tool_error(preview)))[:300],"source":r["source"] or "trace","created_at":ts})
+        except Exception:
+            pass
+        for e in out.values():
+            e.setdefault("daily7",[0]*7)
+            e["recent"]=sorted(e["recent"],key=lambda x:-x["created_at"])[:8]
+            e["fail"]=e["calls"]-e["ok"]
+            e["success_rate"]=round(e["ok"]/e["calls"]*100,1) if e["calls"] else None
+        return out
+    # ── goals CRUD ──
+    def delete_goal(self, goal_id: str) -> bool:
+        with self._lock, self._conn() as c:
+            return c.execute("DELETE FROM goals WHERE id=?",(goal_id,)).rowcount>0
+    def edit_goal(self, goal_id: str, title=None, instruction=None, interval_min=None, status=None) -> dict|None:
+        sets=[];vals=[]
+        if title is not None:
+            if not str(title).strip(): return None
+            sets.append("title=?");vals.append(str(title).strip()[:200])
+        if instruction is not None:
+            if not str(instruction).strip(): return None
+            sets.append("instruction=?");vals.append(str(instruction).strip()[:2000])
+        if interval_min is not None:
+            sets.append("interval_min=?");vals.append(max(5,min(10080,int(interval_min))))
+        if status is not None:
+            if status not in ("active","paused","completed"): return None
+            sets.append("status=?");vals.append(status)
+        if not sets: return None
+        vals.append(goal_id)
+        with self._lock, self._conn() as c:
+            if not c.execute(f"UPDATE goals SET {', '.join(sets)} WHERE id=?",vals).rowcount: return None
+            row=c.execute("SELECT * FROM goals WHERE id=?",(goal_id,)).fetchone()
+            return dict(row) if row else None
+    # ── social events ──
+    def add_social_event(self, kind: str, *, status: str="pending", user_id: str="", user_name: str="",
+                         group_id: str="", group_name: str="", flag: str="", sub_type: str="",
+                         source: str="", detail: str="", payload: dict|None=None, simulated: bool=False) -> dict:
+        # dedup pending same kind+flag/user/group within 7d
+        now=time.time()
+        with self._lock, self._conn() as c:
+            if status=="pending" and flag:
+                row=c.execute("SELECT * FROM social_events WHERE kind=? AND flag=? AND status='pending' ORDER BY created_at DESC LIMIT 1",(kind,flag)).fetchone()
+                if row: return dict(row)
+            eid=f"soc_{uuid.uuid4().hex[:12]}"
+            c.execute("INSERT INTO social_events(id,kind,status,user_id,user_name,group_id,group_name,flag,sub_type,source,detail,payload_json,simulated,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                      (eid,kind,status,str(user_id),str(user_name)[:80],str(group_id),str(group_name)[:120],str(flag),str(sub_type),str(source),str(detail)[:500],json.dumps(payload or {},ensure_ascii=False),1 if simulated else 0,now))
+            row=c.execute("SELECT * FROM social_events WHERE id=?",(eid,)).fetchone()
+            return dict(row)
+    def list_social_events(self, status: str="", limit: int=100) -> list[dict]:
+        with self._lock, self._conn() as c:
+            if status:
+                rows=c.execute("SELECT * FROM social_events WHERE status=? ORDER BY created_at DESC LIMIT ?",(status,max(1,min(300,int(limit))))).fetchall()
+            else:
+                rows=c.execute("SELECT * FROM social_events ORDER BY created_at DESC LIMIT ?",(max(1,min(300,int(limit))),)).fetchall()
+        out=[]
+        for r in rows:
+            d=dict(r)
+            try: d["payload"]=json.loads(d.pop("payload_json","{}") or "{}")
+            except Exception: d["payload"]={}
+            d["simulated"]=bool(d.get("simulated"))
+            out.append(d)
+        return out
+    def get_social_event(self, eid: str) -> dict|None:
+        with self._lock, self._conn() as c:
+            row=c.execute("SELECT * FROM social_events WHERE id=?",(eid,)).fetchone()
+        if not row: return None
+        d=dict(row)
+        try: d["payload"]=json.loads(d.pop("payload_json","{}") or "{}")
+        except Exception: d["payload"]={}
+        d["simulated"]=bool(d.get("simulated"))
+        return d
+    def decide_social_event(self, eid: str, status: str, decided_by: str="admin", detail: str="") -> dict|None:
+        with self._lock, self._conn() as c:
+            cur=c.execute("UPDATE social_events SET status=?,decided_at=?,decided_by=?,detail=CASE WHEN ?<>'' THEN ? ELSE detail END WHERE id=? AND status='pending'",
+                          (status,time.time(),decided_by,detail,detail,eid))
+            if not cur.rowcount: return None
+        return self.get_social_event(eid)
+    def social_pending_count(self) -> int:
+        try:
+            with self._conn_ro() as c:
+                return int(c.execute("SELECT COUNT(*) FROM social_events WHERE status='pending'").fetchone()[0])
+        except Exception:
+            return 0
+    def kv_prefix(self, prefix: str) -> dict:
+        out={}
+        try:
+            with self._conn_ro() as c:
+                for r in c.execute("SELECT key,value,updated_at FROM kv_state WHERE key LIKE ?",(prefix+"%",)):
+                    out[r["key"]]={"value":r["value"],"updated_at":float(r["updated_at"] or 0)}
+        except Exception:
+            pass
+        return out
+    def delete_kv(self, key: str) -> None:
+        with self._lock, self._conn() as c:
+            c.execute("DELETE FROM kv_state WHERE key=?",(key,))
+
+    def add_saved_image(self, keyword: str, media_ref: str, sha256: str, room: str,
+                        sender_id: str, source_message_id: str = "") -> bool:
+        """Register one image under a keyword; False when this exact image is already saved under it."""
+        with self._lock, self._conn() as c:
+            cur = c.execute(
+                "INSERT OR IGNORE INTO saved_images"
+                "(keyword,media_ref,sha256,room,sender_id,source_message_id,created_at) VALUES(?,?,?,?,?,?,?)",
+                (keyword, media_ref, sha256, room, sender_id, source_message_id, time.time()),
+            )
+            return cur.rowcount > 0
+
+    # ── 后台行为管理：定时消息（admin_message）与存图图库 ──
+    def admin_schedule_create(self, room: str, text: str, due_at: float, repeat: str = "") -> dict:
+        with self._lock, self._conn() as c:
+            row = c.execute(
+                "INSERT INTO reminders(room,sender_id,body,due_at,ready_at,mode,repeat) "
+                "VALUES(?,?,?,?,?,'admin_message',?)",
+                (room, "admin", text, due_at, due_at, repeat))
+            sid = row.lastrowid
+        return next(r for r in self.admin_schedules() if r["id"] == sid)
+
+    def admin_schedules(self) -> list[dict]:
+        with self._conn_ro() as c:
+            rows = c.execute(
+                "SELECT id,room,body,due_at,attempts,repeat,lease_until FROM reminders "
+                "WHERE mode='admin_message' ORDER BY due_at,id").fetchall()
+        return [{"id": r["id"], "room": r["room"],
+                 "group_id": r["room"].removeprefix("qq_group_"),
+                 "text": r["body"], "due_at": float(r["due_at"]),
+                 "repeat": r["repeat"] or "", "attempts": int(r["attempts"]),
+                 "failed": int(r["attempts"]) >= 5} for r in rows]
+
+    def admin_schedule_delete(self, schedule_id: int) -> bool:
+        with self._lock, self._conn() as c:
+            return bool(c.execute(
+                "DELETE FROM reminders WHERE id=? AND mode='admin_message' AND lease_until<=?",
+                (schedule_id, time.time())).rowcount)
+
+    def saved_images_admin(self, limit: int = 1000) -> list[dict]:
+        """按关键词分组的图库总览；src 走后台既有 /api/v2/media 缩略图。"""
+        with self._conn_ro() as c:
+            rows = c.execute(
+                "SELECT id,keyword,media_ref,sha256,room,sender_id,created_at "
+                "FROM saved_images ORDER BY keyword,id LIMIT ?", (int(limit),)).fetchall()
+        groups: dict[str, dict] = {}
+        for r in rows:
+            g = groups.setdefault(r["keyword"], {"keyword": r["keyword"], "count": 0, "images": []})
+            g["count"] += 1
+            g["images"].append({
+                "id": r["id"], "keyword": r["keyword"], "sha256": r["sha256"],
+                "src": "/api/v2/media?id=fm_archive_" + str(r["sha256"]),
+                "room": r["room"], "sender_id": r["sender_id"],
+                "created_at": float(r["created_at"])})
+        return sorted(groups.values(), key=lambda g: g["keyword"])
+
+    def saved_image_delete(self, image_id: int) -> dict | None:
+        """只删索引行，归档媒体文件保留（误删可凭 sha256 恢复登记）。"""
+        with self._lock, self._conn() as c:
+            row = c.execute("SELECT id,keyword,sha256 FROM saved_images WHERE id=?",
+                            (image_id,)).fetchone()
+            if row is None:
+                return None
+            c.execute("DELETE FROM saved_images WHERE id=?", (image_id,))
+            return dict(row)
+
+    def saved_images_delete_keyword(self, keyword: str) -> int:
+        with self._lock, self._conn() as c:
+            return c.execute("DELETE FROM saved_images WHERE keyword=?", (keyword,)).rowcount
+
+    def saved_images_rename_keyword(self, keyword: str, new_keyword: str) -> tuple[int, int]:
+        """改名；目标词已有同图时合并去重。返回 (改名数, 合并掉的重复数)。"""
+        with self._lock, self._conn() as c:
+            c.execute("BEGIN IMMEDIATE")
+            merged = c.execute(
+                "DELETE FROM saved_images WHERE keyword=? AND sha256 IN "
+                "(SELECT sha256 FROM saved_images WHERE keyword=?)",
+                (keyword, new_keyword)).rowcount
+            moved = c.execute("UPDATE saved_images SET keyword=? WHERE keyword=?",
+                              (new_keyword, keyword)).rowcount
+            return moved, merged
+
+    def saved_images(self, keyword: str) -> list[dict]:
+        with self._conn() as c:
+            rows = c.execute(
+                "SELECT id,keyword,media_ref,sha256,room,sender_id,source_message_id,created_at"
+                " FROM saved_images WHERE keyword=? ORDER BY id",
+                (keyword,),
+            ).fetchall()
+        return [dict(row) for row in rows]
 
     def get_kv(self, key: str, default: str = "") -> str:
         with self._lock, self._conn() as c:
@@ -660,22 +1164,108 @@ class StateStore:
                 (key, value, time.time()),
             )
 
+    def get_hot_config(self) -> dict:
+        cfg = {"reply_prefix": "", "trigger_sensitivity": "normal",
+               "reply_timeout_sec": 1800, "log_level": "info"}
+        try:
+            saved = json.loads(self.get_kv("hot_config") or "{}")
+            if isinstance(saved, dict):
+                cfg.update({k: saved[k] for k in cfg if k in saved})
+        except Exception:
+            pass
+        return cfg
+
+    def set_hot_config(self, patch: dict) -> dict:
+        cfg = self.get_hot_config()
+        if "reply_prefix" in patch:
+            cfg["reply_prefix"] = str(patch["reply_prefix"] or "")[:40]
+        if patch.get("trigger_sensitivity") in ("low", "normal", "high"):
+            cfg["trigger_sensitivity"] = patch["trigger_sensitivity"]
+        if "reply_timeout_sec" in patch:
+            try:
+                cfg["reply_timeout_sec"] = max(60, min(3600, int(patch["reply_timeout_sec"])))
+            except Exception:
+                pass
+        if patch.get("log_level") in ("debug", "info", "warning", "error"):
+            cfg["log_level"] = patch["log_level"]
+            import logging as _lg
+            _lg.getLogger().setLevel(getattr(_lg, cfg["log_level"].upper()))
+        self.set_kv("hot_config", json.dumps(cfg, ensure_ascii=False))
+        return cfg
+
     def add_room_log(self, conv_key: str, sender_id: str, sender_name: str, content: str, *, created_at: float | None = None,
-                     image_urls: list[str] | None = None) -> int | None:
+                     image_urls: list[str] | None = None, message_id: str = "") -> int | None:
         txt = " ".join((content or "").split()).strip()[:600]
+        if not txt and not image_urls:
+            txt = "[图片]"
         if not txt or not conv_key:
             return
         with self._lock, self._conn() as c:
             cursor = c.execute(
-                "INSERT INTO room_logs(conv_key, sender_id, sender_name, content, created_at, image_urls) VALUES(?,?,?,?,?,?)",
+                "INSERT INTO room_logs(conv_key, sender_id, sender_name, content, created_at, image_urls, message_id) VALUES(?,?,?,?,?,?,?)",
                 (conv_key, str(sender_id or ""), str(sender_name or "")[:60], txt,
-                 time.time() if created_at is None else created_at, json.dumps(image_urls or [])),
+                 time.time() if created_at is None else created_at, json.dumps(image_urls or []),
+                 str(message_id or "")),
             )
             return cursor.lastrowid
+
+    def mark_room_log_recalled(self, message_id: str, conv_key: str = "") -> dict | None:
+        """撤回事件落盘：按 message_id 标记原归档行，返回原行（含图片）供补归档。"""
+        if not message_id:
+            return None
+        with self._lock, self._conn() as c:
+            row = c.execute(
+                "SELECT id, conv_key, sender_id, sender_name, content, created_at, image_urls "
+                "FROM room_logs WHERE message_id=? ORDER BY id DESC LIMIT 1",
+                (str(message_id),)).fetchone()
+            if row is None:
+                return None
+            c.execute("UPDATE room_logs SET recalled_at=? WHERE id=? AND recalled_at=0",
+                      (time.time(), row[0]))
+            try:
+                images = json.loads(row[6] or "[]")
+            except (TypeError, ValueError):
+                images = []
+            return {"id": row[0], "conv_key": row[1], "sender_id": row[2],
+                    "sender_name": row[3], "content": row[4], "created_at": row[5],
+                    "image_urls": images}
 
     def set_room_log_images(self, log_id: int, images: list[str]) -> None:
         with self._lock, self._conn() as c:
             c.execute("UPDATE room_logs SET image_urls=? WHERE id=?", (json.dumps(images), log_id))
+
+    def room_log_image_refs(self, conv_key: str, sender_id: str = "",
+                            since: float = 0.0, until: float = 0.0) -> list[str]:
+        """Archived media refs from room logs near a point in time.
+
+        Lets 存图 reuse the copy the background archiver already downloaded
+        instead of re-fetching a short-lived QQ image URL.
+        """
+        sql = ("SELECT image_urls FROM room_logs WHERE conv_key=? "
+               "AND image_urls LIKE '%media:fm_archive_%'")
+        params: list = [conv_key]
+        if sender_id:
+            sql += " AND sender_id=?"
+            params.append(str(sender_id))
+        if since:
+            sql += " AND created_at>=?"
+            params.append(float(since))
+        if until:
+            sql += " AND created_at<=?"
+            params.append(float(until))
+        sql += " ORDER BY created_at DESC, id DESC LIMIT 5"
+        with self._lock, self._conn() as c:
+            rows = c.execute(sql, params).fetchall()
+        for row in rows:
+            try:
+                images = json.loads(row[0] or "[]")
+            except (TypeError, ValueError):
+                continue
+            refs = [str(x) for x in images
+                    if isinstance(x, str) and x.startswith("media:fm_archive_")]
+            if refs:
+                return refs[:4]
+        return []
 
     def recent_room_logs(self, conv_key: str, limit: int = 25, keyword: str = "") -> list[dict]:
         lim = max(1, min(80, int(limit)))
@@ -711,6 +1301,10 @@ class StateStore:
         if ck and ck != "all":
             where.append("conv_key=?")
             params.append(ck)
+        elif ck == "all":
+            # MX rooms archive bridged QQ messages for sync; the QQ group
+            # copy is canonical, so exclude the MX duplicate globally.
+            where.append("NOT (conv_key LIKE 'mx_room_%' AND sender_id LIKE '@qq_%')")
         kw = (keyword or "").strip()
         if kw:
             where.append("content LIKE ?")

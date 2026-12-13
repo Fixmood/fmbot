@@ -138,3 +138,72 @@ async def dispatch_chat_command(command, *, store, cfg, room, chat, is_owner, gr
     else:
         return
     await send(message)
+
+
+# --- 存图/取图（彼方格式，纯规则不走模型） ---
+# 存图：引用图片或同消息带图发「命名<关键词>」/「命名 <关键词>」，或先发图后命名。
+# 取图：「<关键词>.jpg」回一张，「<关键词>.jpg*N」逐张回 N 张（上限 10）。
+SAVED_IMAGE_MAX_KEYWORD = 30
+SAVED_IMAGE_MAX_FETCH = 10
+_SAVED_KEYWORD_BAD = re.compile(r"[\s\[\]*/\\]|[\x00-\x1f\x7f]")
+
+
+def valid_saved_keyword(keyword: str) -> bool:
+    keyword = (keyword or "").strip()
+    return bool(
+        keyword
+        and len(keyword) <= SAVED_IMAGE_MAX_KEYWORD
+        and ".jpg" not in keyword.casefold()
+        and not _SAVED_KEYWORD_BAD.search(keyword)
+    )
+
+
+def saved_image_command(text: str) -> tuple[str, str, int] | None:
+    """Parse a 存图/取图 command from the full message text.
+
+    Returns ("save", keyword, 1), ("fetch", keyword, count),
+    ("invalid", "", 0) for a malformed 命名 attempt, or None when the
+    message is not this command at all (normal chat flow continues).
+    Only an exact full-message match triggers; bare keywords never do.
+    """
+    s = (text or "").strip()
+    if not s:
+        return None
+    if s.startswith("命名"):
+        keyword = s[len("命名"):].strip()
+        if valid_saved_keyword(keyword):
+            return "save", keyword, 1
+        return "invalid", "", 0
+    match = re.fullmatch(r"([^\s\[\]*/\\]+)\.jpg(?:\*(\d{1,3}))?", s, re.IGNORECASE)
+    if match and valid_saved_keyword(match.group(1)):
+        count = int(match.group(2)) if match.group(2) else 1
+        return "fetch", match.group(1), max(1, count)
+    return None
+
+
+# --- 存图开关（按群，群友可控；彼方在线时关掉避免抢指令） ---
+# 格式沿用复读开关约定：「开启存图/存图开」开，「关闭存图/存图关」关，「存图状态」查询。
+_SAVED_IMAGE_SWITCH = {
+    "存图开": True, "存图开启": True, "开启存图": True, "打开存图": True,
+    "存图关": False, "存图关闭": False, "关闭存图": False, "关掉存图": False,
+}
+
+
+def saved_image_switch_command(text: str):
+    """Parse a 存图开关 command; returns True/False/"status"/None.
+
+    Exact full-message match only (optional @fm prefix, spaces ignored),
+    so normal chat mentioning 存图 never toggles anything.
+    """
+    compact = re.sub(r"\s+", "", text or "").casefold()
+    compact = re.sub(r"^@?fm[,，:：]?", "", compact)
+    if compact in _SAVED_IMAGE_SWITCH:
+        return _SAVED_IMAGE_SWITCH[compact]
+    if compact == "存图状态":
+        return "status"
+    return None
+
+
+def saved_image_enabled(store, room: str) -> bool:
+    """Per-group 存图 switch, default on; persisted in kv_state."""
+    return store.get_kv(f"saved_image:{room}", "1") != "0"

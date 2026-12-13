@@ -1,6 +1,7 @@
 """Read-only analytics & search queries against FMBot StateStore for FM Studio."""
 from __future__ import annotations
 
+import html
 import json
 import math
 import time
@@ -30,6 +31,13 @@ def chat_id_to_convs(chat_id: str) -> list[str]:
         return []
     return [f"qq_group_{cid}", f"qq_priv_{cid}", f"mx_room_{cid}", cid]
 
+
+def _decode(v: object) -> str:
+    out = html.unescape(str(v or ""))
+    return html.unescape(out) if "&amp;" in out else out
+
+def _like(q: str) -> str:
+    return "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
 
 def _iso_utc(ts: float) -> str:
     try:
@@ -62,9 +70,10 @@ class AdminQueryService:
         self.store = store
 
     def overview_stats(self) -> dict[str, Any]:
-        with self.store._lock, self.store._conn() as c:
-            total = c.execute("SELECT COUNT(*) FROM room_logs").fetchone()[0]
-            bot_msgs = c.execute("SELECT COUNT(*) FROM room_logs WHERE sender_name='FM'").fetchone()[0]
+        with self.store._conn_ro() as c:
+            dedupe = "NOT (conv_key LIKE 'mx_room_%' AND sender_id LIKE '@qq_%')"
+            total = c.execute(f"SELECT COUNT(*) FROM room_logs WHERE {dedupe}").fetchone()[0]
+            bot_msgs = c.execute(f"SELECT COUNT(*) FROM room_logs WHERE sender_name='FM' AND {dedupe}").fetchone()[0]
             last_row = c.execute("SELECT MAX(created_at) FROM room_logs").fetchone()
             last_ts = float(last_row[0] or 0.0) if last_row else 0.0
             since_7d = time.time() - 7 * 86400
@@ -105,10 +114,10 @@ class AdminQueryService:
         if bot_only:
             clauses.append("sender_name='FM'")
         if q:
-            clauses.append("content LIKE ?")
-            params.append(f"%{q}%")
+            clauses.append("(content LIKE ? ESCAPE '\\' OR sender_name LIKE ? ESCAPE '\\')")
+            params.extend([_like(q), _like(q)])
         where = " WHERE " + " AND ".join(clauses)
-        with self.store._lock, self.store._conn() as c:
+        with self.store._conn_ro() as c:
             total = int(c.execute("SELECT COUNT(*) FROM room_logs" + where, tuple(params)).fetchone()[0])
             rows_raw = c.execute(
                 "SELECT id, conv_key, sender_id, sender_name, content, created_at, image_urls FROM room_logs"
@@ -130,19 +139,102 @@ class AdminQueryService:
                 "kind_key": kind,
                 "chat_id": cid,
                 "sender_id": str(r["sender_id"] or ""),
-                "sender_username": sname,
+                "sender_username": _decode(sname) or str(r["sender_id"] or ""),
                 "is_bot": is_bot,
-                "body_text": str(r["content"] or ""),
+                "body_text": _decode(r["content"]),
                 "recorded_at": _iso_utc(float(r["created_at"] or 0.0)),
                 "image_urls": image_urls,
                 "images": images,
             })
         return {"rows": rows, "count": len(rows), "total": total, "limit": lim, "offset": off}
 
+    def context_messages(self, chat: str = "", ts: str = "", sender: str = "",
+                         prompt: str = "", span: int = 25, duration_ms: int = 0) -> dict[str, Any]:
+        """按轨迹触发时间定位原消息：ts 为轨迹完成时间（epoch 秒），
+        在 [ts-耗时-300s, ts+5s] 窗口内按发送者+文本包含+时间接近打分选目标，
+        返回目标前后各 span 条（与 query_messages 同行格式）+ target_id。"""
+        import re as _re
+        try:
+            trace_ts = float(ts or 0)
+        except (TypeError, ValueError):
+            trace_ts = 0.0
+        span_n = max(5, min(60, int(span or 25)))
+        convs = chat_id_to_convs(chat)
+        if not convs or trace_ts <= 0:
+            return {"rows": [], "count": 0, "total": 0, "context": True,
+                    "error": "缺少会话或轨迹时间，无法定位原消息"}
+        lo = trace_ts - (max(0, int(duration_ms or 0)) / 1000 + 300)
+        hi = trace_ts + 5
+        def norm(v: object) -> str:
+            t = _re.sub(r"\[CQ:[^\]]*\]", "", str(v or ""))
+            t = _re.sub(r"^\[引用[^\]]*\]\s*", "", t)
+            return _re.sub(r"\s+", "", t).strip().lower()
+        nprompt = norm(prompt)
+        placeholders = ",".join("?" for _ in convs)
+        with self.store._conn_ro() as c:
+            cands = c.execute(
+                f"SELECT id, conv_key, sender_id, sender_name, content, created_at, image_urls FROM room_logs "
+                f"WHERE conv_key IN ({placeholders}) AND created_at BETWEEN ? AND ? AND sender_name!='FM' "
+                f"ORDER BY created_at DESC LIMIT 300",
+                tuple(convs) + (lo, hi),
+            ).fetchall()
+            best = None
+            best_score = -1.0
+            trigger_ts = trace_ts - max(0, int(duration_ms or 0)) / 1000
+            for r in cands:
+                score = 0.0
+                if sender and str(r["sender_id"] or "") == str(sender):
+                    score += 3
+                nc = norm(r["content"])
+                if nprompt and len(nc) >= 2 and (nc in nprompt or nprompt[:60] in nc):
+                    score += 5
+                # 时间越接近触发时刻越好（窗口内归一化，最多 +1）
+                score += max(0.0, 1.0 - abs(float(r["created_at"]) - trigger_ts) / 600.0)
+                if score > best_score:
+                    best_score, best = score, r
+            if best is None or best_score < 1.0:
+                return {"rows": [], "count": 0, "total": 0, "context": True,
+                        "error": "未在归档中找到触发消息（可能已被清理或为后台测试）"}
+            conv_key = str(best["conv_key"])
+            before = c.execute(
+                "SELECT id, conv_key, sender_id, sender_name, content, created_at, image_urls FROM room_logs "
+                "WHERE conv_key=? AND id<? ORDER BY id DESC LIMIT ?",
+                (conv_key, int(best["id"]), span_n),
+            ).fetchall()
+            after = c.execute(
+                "SELECT id, conv_key, sender_id, sender_name, content, created_at, image_urls FROM room_logs "
+                "WHERE conv_key=? AND id>? ORDER BY id ASC LIMIT ?",
+                (conv_key, int(best["id"]), span_n),
+            ).fetchall()
+        raw = list(reversed(before)) + [best] + list(after)
+        rows: list[dict[str, Any]] = []
+        for r in raw:
+            plat, kind, cid = parse_conv_key(str(r["conv_key"]))
+            sname = str(r["sender_name"] or "")
+            image_urls = str(r["image_urls"] or "[]")
+            try:
+                images = [{"id": token[6:]} if token.startswith("media:") else {"src": token}
+                          for token in json.loads(image_urls) if token.startswith(("media:", "https://", "http://"))]
+            except Exception:
+                images = []
+            rows.append({
+                "id": int(r["id"]), "platform_key": plat, "kind_key": kind, "chat_id": cid,
+                "sender_id": str(r["sender_id"] or ""),
+                "sender_username": _decode(sname) or str(r["sender_id"] or ""),
+                "is_bot": 1 if sname == "FM" else 0,
+                "body_text": _decode(r["content"]),
+                "recorded_at": _iso_utc(float(r["created_at"] or 0.0)),
+                "image_urls": image_urls, "images": images,
+            })
+        return {"rows": rows, "count": len(rows), "total": len(rows), "context": True,
+                "target_id": int(best["id"])}
+
     def analytics_messages(self, days: int = 14, chat: str = "") -> dict[str, Any]:
         days_n, since_ts, dates = _day_window(days)
         clauses = ["created_at >= ?"]
         params: list[Any] = [since_ts]
+        if not chat:
+            clauses.append("NOT (conv_key LIKE 'mx_room_%' AND sender_id LIKE '@qq_%')")
         if chat:
             convs = chat_id_to_convs(chat)
             clauses.append(f"conv_key IN ({','.join('?' for _ in convs)})")
@@ -168,7 +260,7 @@ class AdminQueryService:
             "COUNT(DISTINCT CASE WHEN sender_name!='FM' AND sender_id!='' THEN sender_id END) AS active_senders "
             f"FROM room_logs {where}"
         )
-        with self.store._lock, self.store._conn() as c:
+        with self.store._conn_ro() as c:
             buckets = {str(r["day"] or ""): dict(r) for r in c.execute(daily_sql, tuple(params)).fetchall()}
             heat_rows = c.execute(heat_sql, tuple(params)).fetchall()
             tot_row = dict(c.execute(totals_sql, tuple(params)).fetchone() or {})
@@ -241,7 +333,7 @@ class AdminQueryService:
 
     def analytics_latency(self, days: int = 7) -> dict[str, Any]:
         days_n, since_ts, _ = _day_window(days)
-        with self.store._lock, self.store._conn() as c:
+        with self.store._conn_ro() as c:
             rows = c.execute(
                 "SELECT id, source, provider, duration_ms, created_at FROM traces WHERE created_at >= ? ORDER BY created_at DESC LIMIT 2000",
                 (since_ts,),
@@ -301,10 +393,12 @@ class AdminQueryService:
         }
 
     def groups_counts(self) -> dict[str, Any]:
-        with self.store._lock, self.store._conn() as c:
+        with self.store._conn_ro() as c:
             rows = c.execute(
                 "SELECT conv_key, COUNT(*) AS n, MAX(created_at) AS last_ts, "
-                "MAX(CASE WHEN sender_name!='FM' AND sender_name!='' THEN sender_name ELSE '' END) AS peer_name "
+                "MAX(CASE WHEN sender_name!='FM' AND sender_name!='' THEN sender_name ELSE '' END) AS peer_name, "
+                "(SELECT content FROM room_logs r2 WHERE r2.conv_key=room_logs.conv_key ORDER BY r2.created_at DESC, r2.id DESC LIMIT 1) AS last_text, "
+                "(SELECT sender_name FROM room_logs r3 WHERE r3.conv_key=room_logs.conv_key ORDER BY r3.created_at DESC, r3.id DESC LIMIT 1) AS last_sender "
                 "FROM room_logs GROUP BY conv_key"
             ).fetchall()
         counts: dict[str, int] = {}
@@ -329,15 +423,63 @@ class AdminQueryService:
                 "platform_key": plat,
                 "count": n,
                 "last_at": _iso_utc(float(r["last_ts"] or 0)),
-                "peer_name": str(r["peer_name"] or ""),
+                "peer_name": _decode(r["peer_name"]),
+                "preview": _decode(r["last_text"])[:120] if "last_text" in r.keys() else "",
+                "preview_sender": _decode(r["last_sender"]) if "last_sender" in r.keys() else "",
             })
+        # Registered groups (joined via invite / group_increase) must show in
+        # the backend even before the first archived message.
+        group_names: dict[str, str] = {}
+        try:
+            with self.store._conn_ro() as c:
+                reg_rows = c.execute(
+                    "SELECT key, value FROM kv_state WHERE key LIKE 'group_registry:%'"
+                ).fetchall()
+            for r in reg_rows:
+                try:
+                    rec = json.loads(str(r["value"] or "{}"))
+                except Exception:
+                    rec = {}
+                gid = str(rec.get("group_id") or str(r["key"]).split(":", 1)[-1])
+                if not gid:
+                    continue
+                if rec.get("name"):
+                    group_names[gid] = str(rec["name"])
+                if gid not in chat_groups:
+                    chat_groups.append(gid)
+                    counts.setdefault(gid, 0)
+                    chats.append({
+                        "chat_id": gid,
+                        "kind_key": "ChatGroup",
+                        "platform_key": "PlatformQQ",
+                        "count": 0,
+                        "last_at": _iso_utc(float(rec.get("registered_at") or 0)),
+                        "peer_name": str(rec.get("name") or ""),
+                    })
+        except Exception:
+            pass
+        friend_names: dict[str, str] = {}
+        try:
+            with self.store._conn_ro() as c:
+                for r in c.execute("SELECT key, value FROM kv_state WHERE key LIKE 'friend_registry:%'"):
+                    try:
+                        rec = json.loads(str(r["value"] or "{}"))
+                    except Exception:
+                        rec = {}
+                    uid = str(rec.get("user_id") or str(r["key"]).split(":", 1)[-1])
+                    nm = str(rec.get("remark") or rec.get("nickname") or "")
+                    if uid and nm:
+                        friend_names[uid] = nm
+        except Exception:
+            pass
         chats.sort(key=lambda x: x["last_at"], reverse=True)
-        return {"counts": counts, "chat_groups": chat_groups, "private_stats": private_stats, "chats": chats[:200]}
+        return {"counts": counts, "chat_groups": chat_groups, "private_stats": private_stats,
+                "chats": chats[:200], "group_names": group_names, "friend_names": friend_names}
 
     def group_detail(self, group_id: str) -> dict[str, Any]:
         convs = chat_id_to_convs(group_id)
         where = f"WHERE conv_key IN ({','.join('?' for _ in convs)})"
-        with self.store._lock, self.store._conn() as c:
+        with self.store._conn_ro() as c:
             total = int(c.execute(f"SELECT COUNT(*) FROM room_logs {where}", tuple(convs)).fetchone()[0])
             recent_raw = c.execute(
                 f"SELECT sender_name, content, created_at FROM room_logs {where} ORDER BY created_at DESC, id DESC LIMIT 30",
@@ -352,7 +494,7 @@ class AdminQueryService:
             "recent": [
                 {
                     "sender_username": str(r["sender_name"] or ""),
-                    "body_text": str(r["content"] or ""),
+                    "body_text": _decode(r["content"]),
                     "is_bot": 1 if str(r["sender_name"] or "") == "FM" else 0,
                     "recorded_at": _iso_utc(float(r["created_at"] or 0)),
                 }
@@ -364,7 +506,7 @@ class AdminQueryService:
     def analytics_groups(self, days: int = 30, limit: int = 15) -> dict[str, Any]:
         days_n, since_ts, _ = _day_window(days)
         lim = max(1, min(50, int(limit or 15)))
-        with self.store._lock, self.store._conn() as c:
+        with self.store._conn_ro() as c:
             rows = c.execute(
                 "SELECT conv_key, COUNT(*) AS total, SUM(CASE WHEN sender_name='FM' THEN 1 ELSE 0 END) AS bot, "
                 "COUNT(DISTINCT CASE WHEN sender_name!='FM' AND sender_id!='' THEN sender_id END) AS senders, MAX(created_at) AS last_ts "
@@ -391,7 +533,7 @@ class AdminQueryService:
     def tools_stats_and_audit(self, days: int = 7, tool: str = "", status: str = "", limit: int = 200) -> dict[str, Any]:
         days_n, since_ts, dates = _day_window(days)
         lim = max(1, min(1000, int(limit or 200)))
-        with self.store._lock, self.store._conn() as c:
+        with self.store._conn_ro() as c:
             rows = c.execute(
                 "SELECT steps_json, created_at FROM traces WHERE created_at >= ? ORDER BY created_at DESC LIMIT 2000",
                 (since_ts,),
@@ -445,7 +587,7 @@ class AdminQueryService:
     def search_members(self, q: str = "", limit: int = 500) -> dict[str, Any]:
         query = (q or "").strip()
         lim = max(1, min(1000, int(limit or 500)))
-        with self.store._lock, self.store._conn() as c:
+        with self.store._conn_ro() as c:
             if query:
                 rows = c.execute(
                     "SELECT sender_id, sender_name, created_at FROM room_logs "

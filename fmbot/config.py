@@ -37,10 +37,11 @@ class CredentialVault:
     matrix_password: str = ""
     matrix_access_token: str = ""
     fish_api_key: str = ""
+    apifuli_api_key: str = ""
 
     def redact(self, text: str) -> str:
         out = str(text or "")
-        for secret in [self.onebot_token, self.deepseek_api_key, self.codex_api_key, self.weilai_api_key, self.botcf_api_key, self.service_token, self.matrix_password, self.matrix_access_token, self.fish_api_key, *self.tavily_keys]:
+        for secret in [self.onebot_token, self.deepseek_api_key, self.codex_api_key, self.weilai_api_key, self.botcf_api_key, self.service_token, self.matrix_password, self.matrix_access_token, self.fish_api_key, self.apifuli_api_key, *self.tavily_keys]:
             s = (secret or "").strip()
             if len(s) >= 8 and s in out:
                 out = out.replace(s, s[:3] + "***" + s[-2:])
@@ -73,6 +74,8 @@ class BotConfig:
     deepseek_fast_model: str = ""
     codex_model: str = "gpt-6.2-sol"
     deepseek_model: str = "deepseek-chat"
+    apifuli_url: str = "https://apifuli.com/v1"
+    apifuli_model: str = ""
     reasoning_effort: str = ""
     agy_url: str = "http://172.20.0.1:18788"
     codex_url: str = "http://172.20.0.1:18787"
@@ -182,7 +185,7 @@ def load_runtime() -> tuple[BotConfig, CredentialVault]:
                     if fld in ov and ov[fld] is not None:
                         setattr(cfg, fld, ov[fld])
                 sec = ov.get("secrets") if isinstance(ov.get("secrets"), dict) else {}
-                for sf in ("onebot_token", "deepseek_api_key", "codex_api_key", "weilai_api_key", "botcf_api_key", "service_token", "matrix_password", "matrix_access_token", "fish_api_key"):
+                for sf in ("onebot_token", "deepseek_api_key", "codex_api_key", "weilai_api_key", "botcf_api_key", "service_token", "matrix_password", "matrix_access_token", "fish_api_key", "apifuli_api_key"):
                     if sec.get(sf):
                         setattr(vault, sf, str(sec[sf]))
                 if isinstance(sec.get("tavily_keys"), list) and sec["tavily_keys"]:

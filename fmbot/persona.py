@@ -62,11 +62,20 @@ class HumanlikeManager:
             return sorted(self._refresh_locked(force=force))
 
     def is_enabled(self, chat_kind: str, chat_id: str) -> bool:
+        return self.level(chat_kind, chat_id) != "off"
+
+    def level(self, chat_kind: str, chat_id: str) -> str:
+        """拟人强度：scope 原样=全拟人，scope#light=轻拟人，无=off。"""
         sc = self.scope_for(chat_kind, chat_id)
         if not sc:
-            return False
+            return "off"
         with self._lock:
-            return sc in self._refresh_locked(force=False)
+            scopes = self._refresh_locked(force=False)
+        if sc in scopes:
+            return "full"
+        if sc + "#light" in scopes:
+            return "light"
+        return "off"
 
     def set_enabled(self, chat_kind: str, chat_id: str, enabled: bool, scope_override: str = "") -> dict:
         sc = scope_override.strip() or self.scope_for(chat_kind, chat_id)
@@ -145,6 +154,7 @@ def build_persona_context(
     user_text: str,
     is_hl: bool,
     platform: str = "qq",
+    hl_level: str = "full",
 ) -> str:
     mem_root = Path(cfg.memory_dir)
     blocks: list[str] = []
@@ -181,11 +191,18 @@ def build_persona_context(
             if allow_md
             else "闲聊尽量精简自然，多句之间直接换行，句尾不要刻意加机械句号，绝对不要使用 `**加粗**`、AI 套话或长篇官腔；"
         )
-        blocks.append(
-            "[表达模式：拟人模式已开启]\n"
-            f"- 用偏甜灵动的真实女生口吻像熟人发消息一样聊天，{md_hint}\n"
-            "- 遇到合适氛围可顺手用 `meme_pick` 甩一张表情包或偶尔用 `audio_generate` 语音回复（控频不刷屏）；遇到正事与查资料依然严谨把真实结果交代清楚。"
-        )
+        if hl_level == "light":
+            blocks.append(
+                "[表达模式：轻拟人]\n"
+                "- 语气自然口语、像熟人说话，但保持清晰结构：要点多时正常分条，不刻意碎句化。\n"
+                "- 不主动甩表情包/语音，不抢话；正事严谨交代结果。"
+            )
+        else:
+            blocks.append(
+                "[表达模式：拟人模式已开启]\n"
+                f"- 用偏甜灵动的真实女生口吻像熟人发消息一样聊天，{md_hint}\n"
+                "- 遇到合适氛围可顺手用 `meme_pick` 甩一张表情包或偶尔用 `audio_generate` 语音回复（控频不刷屏）；遇到正事与查资料依然严谨把真实结果交代清楚。"
+            )
     else:
         forbids_list = bool(ms_txt and any(k in ms_txt for k in ("不列清单", "不列长清单", "不分条")))
         fmt_rule = "遵守该成员专属的简短/禁清单偏好；" if forbids_list else ""
@@ -195,9 +212,9 @@ def build_persona_context(
             else "在 QQ 聊天中避免输出无效的 `**` 加粗符号与 `#` 标题符号。"
         )
         blocks.append(
-            "[表达模式：Gemini 原生自然模式]\n"
+            "[表达模式：自然模式（仅风格，不代表底层模型）]\n"
             "- 保持偏甜温柔又聪明机灵的原生说话性格（对 Fix哥 最亲近偏心，对群友温柔可爱爱接梗），严禁死板客服模板；\n"
-            "- 排版规范：简单闲聊 1~2 句直接接话；只要内容超过两句或涉及多个要点/对比/步骤，**请按原生 Gemini 风格先简短破题，空一行后使用 `1.`、`2.`、`3.` 编号 + `- ` 符号分点清晰排版，段落与大点之间保持空行留白**；"
+            "- 排版规范：简单闲聊 1~2 句直接接话；只要内容超过两句或涉及多个要点/对比/步骤，**请先简短破题，空一行后使用 `1.`、`2.`、`3.` 编号 + `- ` 符号分点清晰排版，段落与大点之间保持空行留白**；"
             f"{fmt_rule}{md_rule}"
         )
 

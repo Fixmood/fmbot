@@ -194,3 +194,17 @@ def archive_image(cfg: BotConfig, data: bytes) -> str:
             (fid, digest, mime, str(relative), len(data), now, now),
         )
     return "media:" + fid
+
+
+def read_archived_image(cfg: BotConfig, media_ref: str) -> bytes:
+    """Read back bytes archived by archive_image() from its media:fm_archive_<sha256> ref."""
+    match = re.fullmatch(r"media:(fm_archive_[0-9a-f]{64})", (media_ref or "").strip())
+    if not match:
+        return b""
+    target = Path(cfg.legacy_media_root) / "media" / "fmbot_archive" / match.group(1)
+    try:
+        if not target.is_file() or target.stat().st_size > 8 * 1024 * 1024:
+            return b""
+        return target.read_bytes()
+    except OSError:
+        return b""

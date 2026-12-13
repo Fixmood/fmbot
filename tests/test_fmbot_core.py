@@ -23,7 +23,7 @@ class MockLLM:
         self.script = list(script)
         self.calls: list[dict] = []
 
-    def chat(self, messages, tools=None, tier="smart", timeout_s=75.0):
+    def chat(self, messages, tools=None, tier="smart", timeout_s=75.0, profile=None):
         self.calls.append({"messages": messages, "tools": tools, "tier": tier})
         if self.script:
             return self.script.pop(0)
@@ -670,7 +670,7 @@ def test_gemini_native_personality_and_paragraph_splitting(tmp_path):
 
     # 1. Standard mode preserves blank-line spacing & Gemini tone without checklist template
     ctx = build_persona_context(BotConfig(memory_dir=str(tmp_path)), "group", "90001", "10001", "在吗", False, platform="qq")
-    assert "Gemini 原生自然模式" in ctx
+    assert "自然模式（仅风格，不代表底层模型）" in ctx
     assert "空行" in ctx and "1." in ctx
     assert "短横线分条清晰列出" not in ctx
 
@@ -875,7 +875,7 @@ def test_react_preserves_four_quoted_images(tmp_path):
     captured = []
 
     class DummyLLM:
-        def chat(self, messages, tools=None, tier="smart", timeout_s=75.0):
+        def chat(self, messages, tools=None, tier="smart", timeout_s=75.0, profile=None):
             captured.append(messages)
             return {"ok": True, "provider": "agy:test", "content": "看清全部4张图了", "tool_calls": []}
 
@@ -1056,12 +1056,22 @@ def test_unaddressed_group_like_and_qzone_retry(tmp_path):
     assert sum(int(p["times"]) for p in like_calls) == 50
     assert any("50 个名片赞" in c for _, _, ch in replied for c in ch)
 
-    # 当日同人无 @ 再次发「赞我」不重复刷屏
+    # 成功回复不占用已点满提示限频：同人立刻再发先得到已点满提示，
+    # 之后 10 分钟内重复才限频不刷屏；已点满名单落盘。
+    assert "1234567" in store.get_kv(
+        "card_like_daily:" + __import__("datetime").datetime.now(
+            __import__("datetime").timezone(__import__("datetime").timedelta(hours=8))).strftime("%Y-%m-%d"))
     replied.clear()
     evt2 = dict(evt)
     ok2, txt2, _, _ = ob._should_handle(evt2)
     assert ok2 is True
     asyncio.run(ob._dispatch(evt2, txt2, False, []))
+    assert any("今天已经给你点满啦" in c for _, _, ch in replied for c in ch)
+    replied.clear()
+    evt3 = dict(evt)
+    ok3, txt3, _, _ = ob._should_handle(evt3)
+    assert ok3 is True
+    asyncio.run(ob._dispatch(evt3, txt3, False, []))
     assert replied == []
     assert [p for act, p in sent_actions if act == "send_like"] == like_calls
 
@@ -1157,24 +1167,44 @@ def test_group_card_like_targets(tmp_path, monkeypatch, capsys):
         assert likes[11:] == [(20002, 10)] * 5
 
         previous = likes.copy()
+        # 成功点赞由 20001 发起，换 20003 问同一已点满对象不能被限频吞掉。
+        await send("赞 [CQ:at,qq=30001]", user_id=20003)
+        assert likes == previous
+        assert replies[-1] == "今天已经帮 群名片 点满啦，明天再来～"
+        # 同一发送者短时间内重复才限频。
         reply_count = len(replies)
         await send("赞 [CQ:at,qq=30001]", user_id=20003)
         assert likes == previous and len(replies) == reply_count
         await send("[CQ:at,qq=10000] 赞 [CQ:at,qq=30001]", user_id=20003)
         assert likes == previous and "群名片" in replies[-1]
+        # 限频窗口过后，无 @ 再次求赞已点满对象也要明确回复，不沉默
+        client._like_notice_at.clear()
+        await send("赞 [CQ:at,qq=30001]", user_id=20003)
+        assert likes == previous and replies[-1] == "今天已经帮 群名片 点满啦，明天再来～"
         assert callers == ["20001", "20001", "20001", "20002"]
 
         reply_count = len(replies)
         client._liking.add("30003")
         await send("赞[CQ:at,qq=30003]", text_segments)
         assert likes == previous and len(replies) == reply_count
+        # 接口返回 0（已点满/没开陌生人点赞）无 @ 也要回复，不沉默
         await send("赞[CQ:at,qq=30004]", text_segments)
-        assert likes == previous + [(30004, 10)] and len(replies) == reply_count
+        assert likes == previous + [(30004, 10), (30004, 1)]
+        assert "没点上" in replies[-1] and "QQ 30004" in replies[-1]
+        # 同一发送者短时间内重复触发限频：不重复调接口、不刷屏
+        reply_count = len(replies)
+        await send("赞[CQ:at,qq=30004]", text_segments)
+        assert likes == previous + [(30004, 10), (30004, 1)] and len(replies) == reply_count
+        # 换发送者问同一对象不受前一人失败限频影响。
+        await send("赞[CQ:at,qq=30004]", text_segments, user_id=20004)
+        assert likes == previous + [(30004, 10), (30004, 1)] * 2
+        assert "没点上" in replies[-1] and "QQ 30004" in replies[-1]
         await send("[CQ:at,qq=10000] 赞[CQ:at,qq=30004]")
+        assert likes == previous + [(30004, 10), (30004, 1)] * 3
         assert replies[-1] == "给 QQ 30004 点名片赞失败了：点赞失败"
         await send("赞[CQ:at,qq=30005]")
         assert replies[-1] == "好哒，已帮 QQ 30005 把今天的 50 个名片赞点满啦～"
-        assert name_queries == [30001, 30002, 30001, 30004, 30005]
+        assert name_queries == [30001, 30002, 30001, 30001, 30001, 30004, 30004, 30004, 30005]
 
     for text in (
         "赞", "这首歌真赞 [CQ:at,qq=30001]", "赞 [CQ:at,qq=all]",
@@ -1203,7 +1233,62 @@ def test_group_card_like_targets(tmp_path, monkeypatch, capsys):
         ("20001", "30003", "request_in_progress"),
         ("20001", "30004", "qq_like_max_returned_zero"),
     ):
-        assert f"[fmbot-onebot] card_like group=90001 sender={sender} target={target} reason={reason}" in logged
+        assert any(line.startswith(f"[fmbot-onebot] card_like group=90001 sender={sender} target={target} reason={reason}") for line in logged)
+
+
+def test_owner_unaddressed_like_failure_replies_and_batch_fallback(tmp_path):
+    import asyncio
+    from fmbot.config import BotConfig, CredentialVault
+    from fmbot.llm import LLMRouter
+    from fmbot.onebot import OneBotClient
+    from fmbot.react import ReactEngine
+    from fmbot.skill_forge import SkillForge
+    from fmbot.store import StateStore
+    from fmbot.tools import ToolRegistry
+
+    cfg = BotConfig(active_groups=["90001"], owner_ids=["2822751355"], bot_qq="10000")
+    store = StateStore(tmp_path / "fmbot.db")
+    tools = ToolRegistry(cfg, CredentialVault(), store, SkillForge(tmp_path / "sk", tmp_path / "ws"))
+    calls = []
+    remaining = {"n": 3}  # only 3 of today's quota left: batch of 10 must fall back to singles
+
+    def fake_onebot(action, params):
+        calls.append((action, dict(params)))
+        if action == "get_friend_list":
+            return {"status": "ok", "retcode": 0, "data": [{"user_id": 2822751355}]}
+        if action == "send_like":
+            if params["times"] > remaining["n"]:
+                return {"status": "failed", "retcode": 100, "message": "点赞次数超过上限"}
+            remaining["n"] -= params["times"]
+            return {"status": "ok", "retcode": 0}
+        return {"status": "ok", "retcode": 0}
+
+    tools.ws_action = fake_onebot
+    ob = OneBotClient(cfg, CredentialVault(), ReactEngine(cfg, CredentialVault(), store, LLMRouter(cfg, CredentialVault()), tools))
+    replied = []
+
+    async def fake_send_chunks(mtype, tid, chunks):
+        replied.append((mtype, tid, chunks))
+
+    ob._send_reply_chunks = fake_send_chunks  # type: ignore[method-assign]
+    evt = {"post_type": "message", "message_type": "group", "group_id": 90001,
+           "user_id": 2822751355, "sender": {"nickname": "Fixmood"},
+           "raw_message": "赞我", "message": "赞我"}
+    ok, txt, is_owner, _ = ob._should_handle(evt)
+    assert ok is True and is_owner is True and evt["_fm_like_target"] == "2822751355"
+    asyncio.run(ob._dispatch(evt, txt, is_owner, []))
+    like_calls = [p for act, p in calls if act == "send_like"]
+    assert like_calls[0]["times"] == 10  # batch tried first
+    assert [p["times"] for p in like_calls[1:]] == [1, 1, 1, 1]  # singles fill 3, 4th hits quota
+    assert any("3 个名片赞" in c for _, _, ch in replied for c in ch)
+
+    # Quota exhausted: owner still gets an explicit reply, not silence.
+    replied.clear()
+    evt2 = dict(evt)
+    ok2, txt2, is_owner2, _ = ob._should_handle(evt2)
+    assert ok2 is True
+    asyncio.run(ob._dispatch(evt2, txt2, is_owner2, []))
+    assert any("点满" in c for _, _, ch in replied for c in ch)
 
 
 def test_typing_domain_session_contract(tmp_path, monkeypatch):
@@ -1282,6 +1367,10 @@ def test_group_typing_quick_commands(tmp_path, monkeypatch):
 
     async def exercise():
         for text in ("555", "文来200", "[CQ:at,qq=10000] 续段", "难1401", "发文"):
+            if text == "发文":
+                # Capability answers are cached for 60s; simulate expiry
+                # so the externally disabled switch is observed.
+                registry._capability_cache.clear()
             evt = event(text)
             accepted, cleaned, owner, images = client._should_handle(evt)
             assert accepted
@@ -1302,7 +1391,7 @@ def test_group_typing_quick_commands(tmp_path, monkeypatch):
         (capability, None),
         ("/library/session/start", {**identity, "length": 200}),
         ("/library/session/sent", {"session_id": "test-session", "message_id": "2"}),
-        (capability, None),
+        # 续段 reuses the 60s capability cache: no second GET here.
         ("/library/session/continue-same", identity),
         ("/library/session/sent", {"session_id": "test-session", "message_id": "3"}),
         (capability, None),
@@ -1388,9 +1477,10 @@ def test_typing_score_quick_continues_and_sends_555_feedback(tmp_path, monkeypat
     accepted, text, owner, imgs = client._should_handle(event)
     assert accepted
     asyncio.run(client._dispatch(event, text, owner, imgs))
-    assert [path for path, _ in calls if not path.startswith("/group-capability")] == [
-        "/events/message", "/library/session/score", "/library/session/sent",
-    ]
+    paths = [path for path, _ in calls if not path.startswith("/group-capability")]
+    # Archive and score now run concurrently; ack still follows the score.
+    assert sorted(paths) == ["/events/message", "/library/session/score", "/library/session/sent"]
+    assert paths.index("/library/session/sent") > paths.index("/library/session/score")
     assert len(media) == 1 and media[0][0] == "send_group_msg"
 
 
@@ -1552,3 +1642,38 @@ def test_all_typing_ranks_and_text_fallback():
         assert replies == ["虎杯前三"]
 
     asyncio.run(exercise())
+
+
+def test_bridged_qq_message_captured_in_mx_log_but_not_handled(tmp_path: Path):
+    """MX room archive must stay in sync with linked QQ group: bridged
+    @qq_ messages are logged, but handling stays with OneBot (no double reply)."""
+    from fmbot.matrix import MatrixClient
+
+    cfg = BotConfig(
+        bot_qq="999888777",
+        onebot_enabled=True,
+        matrix_enabled=True,
+        matrix_bot_id="@fm:example.org",
+        matrix_active_rooms=["!moran:example.org"],
+        matrix_qq_bridges={"!moran:example.org": "906230999"},
+        active_groups=["906230999"],
+    )
+    vault = CredentialVault()
+    store = StateStore(tmp_path / "mxsync.db")
+    forge = SkillForge(tmp_path / "skills", tmp_path / "ws")
+    tools = ToolRegistry(cfg, vault, store, forge)
+    react = ReactEngine(cfg, vault, store, None, tools)  # type: ignore[arg-type]
+    mx = MatrixClient(cfg, vault, react)
+    evt = {
+        "type": "m.room.message",
+        "event_id": "$bridged1",
+        "sender": "@qq_123456:pfeiwu.com",
+        "content": {"msgtype": "m.text", "body": "fm 群里刚聊了什么"},
+    }
+    mx._capture_room_log("!moran:example.org", evt)
+    rows = store.recent_room_logs("mx_room_!moran:example.org", limit=10)
+    assert len(rows) == 1 and "群里刚聊了什么" in rows[0]["content"]
+    assert mx._should_handle_event("!moran:example.org", dict(evt, event_id="$bridged2"))[0] is False
+    # Global search must not double-count the bridged copy
+    assert store.search_room_logs(keyword="群里刚聊了什么", conv_key="all")["total"] == 0
+    assert store.search_room_logs(keyword="群里刚聊了什么", conv_key="mx_room_!moran:example.org")["total"] == 1

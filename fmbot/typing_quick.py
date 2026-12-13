@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import time
 from datetime import date
 
 _ARTICLE = re.compile(r"(文来|发文|爆表|爆虐|淼|水|易|普|难|虐)([0-9]*)")
@@ -195,7 +196,7 @@ def ai_contest_message(contest):
             f"[字数{len(body)}]\n{body}\n-----第555段 {contest.get('competition_date') or contest.get('date') or ''}-FM赛文")
 
 
-async def deliver_typing_result(tools, action, result, ctx, send, recall, mark_recalled):
+async def deliver_typing_result(tools, action, result, ctx, send, recall, mark_recalled, defer_ack=False):
     """Apply the transport side of domain operations after the backend accepts them."""
     recalled, failures = [], []
     candidates = result.get("message_ids", []) if action == "library_recall_recent" else [
@@ -229,7 +230,11 @@ async def deliver_typing_result(tools, action, result, ctx, send, recall, mark_r
     answer.update(message_id=mid, ok=not failures and mark_ok)
     if not mark_ok:
         answer["error"] = "消息已撤回，但领域服务未登记撤回结果"
-    if result.get("status") == "segment" and result.get("session_id"):
+    if result.get("status") == "segment" and result.get("session_id") and defer_ack:
+        # Registered after the per-group lock is released (audit): the
+        # ack HTTP round-trip must not block a manual continuation.
+        answer["pending_ack"] = (result["session_id"], mid)
+    elif result.get("status") == "segment" and result.get("session_id"):
         try:
             ack = await asyncio.to_thread(tools.acknowledge_library_message, result["session_id"], mid)
             if isinstance(ack, dict) and ack.get("stored") is False:
@@ -248,18 +253,35 @@ async def dispatch_typing_quick(tools, command: dict, ctx: dict, send, recall=No
     changes_session = (action.startswith("library_") and action != "library_stats") or action in (
         "novel_start", "novel_continue", "novel_next", "novel_jump", "novel_stop",
     )
+    post = []
     if ctx.get("conv_key") and changes_session:
+        started = time.monotonic()
         async with tools.store.group_run(ctx["conv_key"]):
-            await _dispatch_typing_quick(tools, command, ctx, send, recall, forward)
-        return
-    await _dispatch_typing_quick(tools, command, ctx, send, recall, forward)
+            post = await _dispatch_typing_quick(tools, command, ctx, send, recall, forward) or []
+        if action == "library_score":
+            print(f"[fmbot-typing-timing] score lock_ms={int((time.monotonic()-started)*1000)} "
+                  f"chat={ctx.get('chat_id')}", flush=True)
+    else:
+        post = await _dispatch_typing_quick(tools, command, ctx, send, recall, forward) or []
+    # Ack registration, score-archive completion and the 555 rank image
+    # run here, outside group_run, so a manual 续段 is never queued
+    # behind them.
+    async def run_step(step):
+        try:
+            await step()
+        except Exception as exc:
+            print(f"[fmbot-typing] post-lock step failed chat={ctx.get('chat_id')}: {exc}", flush=True)
+
+    if post:
+        await asyncio.gather(*(run_step(step) for step in post))
 
 
-async def _dispatch_typing_quick(tools, command: dict, ctx: dict, send, recall, forward) -> None:
-    """Send a command response and acknowledge only successfully delivered segments."""
+async def _dispatch_typing_quick(tools, command: dict, ctx: dict, send, recall, forward):
+    """Send a command response; return post-lock steps (ack/archive/rank)."""
+    post = []
     if "error" in command:
         await send(command["error"])
-        return
+        return post
 
     async def execute(args):
         if args["action"].startswith("novel_"):
@@ -271,15 +293,36 @@ async def _dispatch_typing_quick(tools, command: dict, ctx: dict, send, recall, 
 
     async def send_result(result, action=""):
         if result.get("disabled"):
-            await send(result.get("message") or result.get("error") or "当前会话未开启此功能。")
+            await send(result.get("message") or "当前会话未开启此功能。")
         elif result.get("ok") is False:
-            await send(f"发文失败：{result.get('error') or '文库服务异常'}")
+            # Fixed wording only: raw backend/exception text never
+            # reaches the group (2026-12-10 audit).
+            await send("发文失败，请稍后再试。")
         elif forward and action == "novel_books" and result.get("book_lines") and await forward(
             [(line, "") for line in result["book_lines"]]
         ):
             return
         else:
-            await deliver_typing_result(tools, action, result, ctx, send, recall, mark_recalled)
+            answer = await deliver_typing_result(
+                tools, action, result, ctx, send, recall, mark_recalled, defer_ack=True)
+            pending = answer.get("pending_ack") if isinstance(answer, dict) else None
+            if pending:
+                session_id, mid = pending
+
+                async def do_ack(session_id=session_id, mid=mid):
+                    ack_started = time.monotonic()
+                    try:
+                        ack = await asyncio.to_thread(
+                            tools.acknowledge_library_message, session_id, mid)
+                        if isinstance(ack, dict) and ack.get("stored") is False:
+                            raise ValueError("领域服务未登记消息")
+                    except (OSError, ValueError) as exc:
+                        print(f"[fmbot-typing] delivery acknowledgement failed "
+                              f"chat={ctx['chat_id']}: {exc}", flush=True)
+                    print(f"[fmbot-typing-timing] ack_ms={int((time.monotonic()-ack_started)*1000)} "
+                          f"chat={ctx.get('chat_id')}", flush=True)
+
+                post.append(do_ack)
 
     async def rank(args):
         result = await execute(args)
@@ -289,7 +332,7 @@ async def _dispatch_typing_quick(tools, command: dict, ctx: dict, send, recall, 
                 if fallback.get("message"):
                     await send(fallback["message"])
                     return
-            await send(result.get("error") or "图表发送失败，请稍后再试。")
+            await send("图表发送失败，请稍后再试。")
 
     act = command["action"]
     if act == "all_ranks":
@@ -303,8 +346,8 @@ async def _dispatch_typing_quick(tools, command: dict, ctx: dict, send, recall, 
                 args["forward_image"] = True
             result = await execute(args)
             if result.get("disabled"):
-                await send(result["error"])
-                return
+                await send(result.get("message") or "当前会话未开启此功能。")
+                return post
             if forward and result.get("image_url"):
                 nodes.append((title + "排行榜", result["image_url"]))
             elif forward or not result.get("ok"):
@@ -314,25 +357,48 @@ async def _dispatch_typing_quick(tools, command: dict, ctx: dict, send, recall, 
             return
         if failures:
             await send(f"全部排行榜中有 {failures} 张发送失败。")
-        return
+        return post
     if act in ("rank_table_image", "contest_chart_image"):
         args = dict(command)
         if args.pop("self", False):
             args["user"] = ctx["sender_id"]
         await rank(args)
-        return
+        return post
     if act == "library_score":
-        archive = await execute({"action": "typing_score_archive", "text": command["text"]})
-        if archive.get("ok") is False:
-            await send("成绩收录失败，请稍后再试。")
+        started = time.monotonic()
+        # Archive runs concurrently with the score->next-segment call and
+        # is awaited after the group lock is released; it is never
+        # dropped, and the 555 rank image waits for it so the just
+        # archived score is included.
+        archive_task = asyncio.create_task(
+            execute({"action": "typing_score_archive", "text": command["text"]}))
         result = await execute(command)
+        score_ms = int((time.monotonic() - started) * 1000)
         if result.get("status") == "segment":
             await send_result(result)
         elif result.get("ok") is False:
             await send_result(result)
-        if archive.get("ai_contest_archived"):
-            await rank({"action": "rank_table_image", "query": "555", "score_feedback": True})
-        return
+        print(f"[fmbot-typing-timing] score_ms={score_ms} "
+              f"send_done_ms={int((time.monotonic()-started)*1000)} chat={ctx.get('chat_id')}",
+              flush=True)
+
+        async def finish_archive(archive_task=archive_task):
+            archive_started = time.monotonic()
+            archive = await archive_task
+            print(f"[fmbot-typing-timing] archive_wait_ms="
+                  f"{int((time.monotonic()-archive_started)*1000)} chat={ctx.get('chat_id')}",
+                  flush=True)
+            if archive.get("ok") is False:
+                await send("成绩收录失败，请稍后再试。")
+            if archive.get("ai_contest_archived"):
+                rank_started = time.monotonic()
+                await rank({"action": "rank_table_image", "query": "555", "score_feedback": True})
+                print(f"[fmbot-typing-timing] rank555_ms="
+                      f"{int((time.monotonic()-rank_started)*1000)} chat={ctx.get('chat_id')}",
+                      flush=True)
+
+        post.append(finish_archive)
+        return post
 
     result = await execute(command)
     if act == "ai_contest_text" and result.get("ok") and not ai_contest_message(result.get("text")):
@@ -346,3 +412,4 @@ async def _dispatch_typing_quick(tools, command: dict, ctx: dict, send, recall, 
                    f"单字库 {categories.get('fm_single_chars', 0)} 份、爆表文 {categories.get('fm_baobiao_texts', 0)} 份。")
     else:
         await send_result(result, act)
+    return post

@@ -12,8 +12,6 @@ from .model_management import selected_model
 
 def is_quota_error(text: str) -> bool:
     raw = text or ""
-    if "[[TOOL_CALL:" in raw or '"tool_calls"' in raw:
-        return False
     low = raw.lower()
     if re.search(
         r"(?:http|status|code|error|rate|too\s*many|resource|quota)[^\n]{0,24}\b429\b|\b429\s*(?:too\s*many|rate|limit|error|exhausted)",
@@ -21,6 +19,23 @@ def is_quota_error(text: str) -> bool:
     ):
         return True
     return any(k in low for k in ("quota reached", "resource_exhausted", "rate limit", "too many requests", "insufficient_quota"))
+
+
+_QUOTA_WARNING_LINE_RE = re.compile(
+    r"(?im)^[^\n]*(?:individual\s+quota\s+reached|please\s+upgrade\s+your\s+subscription"
+    r"|upgrade\s+your\s+subscription\s+to\s+increase\s+your\s+limits"
+    r"|quota\s+reached[^\n]*resets?\s+in\s+\d|resets?\s+in\s+\d+h\d+m\d+s)[^\n]*\n?"
+)
+
+
+def strip_quota_warning(text: str) -> tuple[str, bool]:
+    """Strip provider quota-warning lines; keep tool calls and real content."""
+    raw = text or ""
+    cleaned, n = _QUOTA_WARNING_LINE_RE.subn("", raw)
+    if not n:
+        return raw, False
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    return cleaned, True
 
 
 def _normalize_json_tool_calls(content: str) -> tuple[str, list[dict]]:
@@ -81,6 +96,20 @@ def _sanitize_messages_for_provider(messages: list[dict], pname: str) -> list[di
     return out
 
 
+def apifuli_settings(cfg=None, vault=None):
+    import os
+    key = (getattr(vault, "apifuli_api_key", "") or "").strip()
+    model = (getattr(cfg, "apifuli_model", "") or "").strip()
+    try:
+        obj = json.loads(open(os.environ.get("APIFULI_CFG_FILE", "/opt/fm-admin/data/apifuli.json"), encoding="utf-8").read())
+        if isinstance(obj, dict):
+            key = str(obj.get("api_key") or "").strip() or key
+            model = str(obj.get("model") or "").strip() or model
+    except Exception:
+        pass
+    return key, model
+
+
 class LLMRouter:
     def __init__(self, cfg: BotConfig, vault: CredentialVault, store=None):
         self.cfg = cfg
@@ -115,6 +144,15 @@ class LLMRouter:
             ],
         }
         chain = chain_map.get(self.cfg.primary_provider, chain_map["agy"])
+        _ak, _am = apifuli_settings(self.cfg, self.vault)
+        if _ak and _am:
+            entry = ("apifuli", self.cfg.apifuli_url.rstrip("/") + "/chat/completions", _ak, _am)
+            if self.cfg.primary_provider == "apifuli":
+                chain = [entry] + chain
+            else:
+                # 额度耗尽接力：apifuli 优先于 DeepSeek（免费且更强），排在 deepseek 之前
+                idx = next((i for i, r in enumerate(chain) if r[0] == "deepseek"), len(chain))
+                chain = chain[:idx] + [entry] + chain[idx:]
         if tier == "vision":
             chain = [entry for entry in chain if entry[0] in ("agy", "codex")]
         return [(n, u, k, m) for (n, u, k, m) in chain if n == "agy" or k]
@@ -155,7 +193,7 @@ class LLMRouter:
                 "stream": False,
             }
             effort = (chosen.get("effort") if chosen.get("provider") == pname else None) or (self.cfg.reasoning_effort or "").strip()
-            if pname == "codex" and effort:
+            if pname in ("codex", "apifuli") and effort:
                 payload["reasoning_effort"] = effort
             if tools:
                 payload["tools"] = tools
@@ -195,9 +233,24 @@ class LLMRouter:
                         names = {item["function"]["name"] for item in tools or ()}
                         content = clean_content
                         parsed_tcs = [call for call in inline_calls if call["name"] in names]
+                content, _qw = strip_quota_warning(content)
+                if _qw and not parsed_tcs and len(content) < 500:
+                    errors.append(f"{pname}: quota warning stripped; relaying")
+                    continue
+                meta = raw.get("fm_actual") if isinstance(raw.get("fm_actual"), dict) else {}
+                tier = str(meta.get("tier") or "")
+                actual_model = str(meta.get("actual_model") or raw.get("model") or model)
+                actual_provider = {"acc1": "agy", "acc2": "agy", "codex": "codex", "deepseek": "deepseek", "apifuli": "apifuli"}.get(tier, pname)
+                relay = bool(meta.get("relay")) or actual_provider != pname
+                provider = f"{actual_provider}:{actual_model}" + ("·接力" if relay else "")
                 return {
                     "ok": True,
-                    "provider": f"{pname}:{model}",
+                    "provider": provider,
+                    "actual_provider": actual_provider,
+                    "actual_model": actual_model,
+                    "requested_provider": pname,
+                    "requested_model": model,
+                    "relay": relay,
                     "content": content,
                     "tool_calls": parsed_tcs,
                 }

@@ -101,7 +101,7 @@ def test_failed_send_skips_ack_and_failed_ack_preserves_sent_id(typing):
 
 
 def test_ai_publish_reuses_original_date_and_obeys_capability(typing):
-    execute, _, calls, transport, responses, _ = typing
+    execute, registry, calls, transport, responses, _ = typing
     responses["/ai-contest/text"] = {
         "status": "existing", "text": {"body": "已保存正文", "title": "旧题", "date": "2026-09-01"},
     }
@@ -110,6 +110,7 @@ def test_ai_publish_reuses_original_date_and_obeys_capability(typing):
     assert calls[1][2] == {"body": "新正文", "date": "2026-09-01"}
     assert "已保存正文\n-----第555段 2026-09-01" in transport[0][1]["message"][0]["data"]["text"]
     responses["/group-capability"] = {"enabled": False}
+    registry._capability_cache.clear()  # simulate 60s cache expiry
     assert execute("ai_contest_publish")["disabled"]
     assert calls[-1][0] == "/group-capability" and len(transport) == 1
 

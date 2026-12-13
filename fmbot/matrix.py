@@ -16,6 +16,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from .chat_commands import chat_command, dispatch_chat_command, halt_task, registered_trigger, repeat_text, room_online, task_halt, progress_request, task_progress
+from .behavior_admin import behavior_block_reason
 from .chat_control import decode_huma, deletion_match, fix_codes, guarded_bot, huma_annotation
 from .config import BotConfig, CredentialVault
 from .persona import format_qq_reply, format_reply
@@ -150,7 +151,11 @@ class MatrixClient:
                 return json.loads(resp.read().decode("utf-8", errors="replace"))
         except HTTPError as exc:
             body_err = exc.read().decode("utf-8", errors="replace")
-            raise RuntimeError(f"HTTP {exc.code}: {body_err[:240]}") from exc
+            if "<html" in body_err.lower() or "<!doctype" in body_err.lower():
+                body_err = "非 Matrix JSON 响应（疑似代理/网关拦截 homeserver）"
+            else:
+                body_err = " ".join(body_err.split())[:160]
+            raise RuntimeError(f"HTTP {exc.code}: {body_err}") from exc
 
     def _ensure_login_sync(self) -> str:
         if self.vault.matrix_access_token:
@@ -391,8 +396,10 @@ class MatrixClient:
             return
         if self.cfg.bot_qq and sender.startswith(f"@qq_{self.cfg.bot_qq}:"):
             return
-        if sender.startswith("@qq_") and self._onebot_claims_room(room_id):
-            return
+        # Bridged QQ messages (@qq_ puppets) ARE captured so the MX room
+        # archive/context stays in sync with the linked QQ group.
+        # _should_handle_event still skips them to avoid double replies,
+        # since OneBot already handles the QQ side directly.
         content = evt.get("content") if isinstance(evt.get("content"), dict) else {}
         mtype = str(content.get("msgtype") or "")
         body = str(content.get("body") or "").strip()
@@ -453,6 +460,9 @@ class MatrixClient:
             return False, "", False, ""
 
         if guarded_bot(self.react.store, sender, matrix=True):
+            return False, "", False, ""
+        if behavior_block_reason(self.react.store, sender, body,
+                                 is_owner=self._is_owner_sender(sender), matrix=True):
             return False, "", False, ""
         if not is_direct and deletion_match(self.cfg, body):
             evt["_fm_delete_inbound"] = True

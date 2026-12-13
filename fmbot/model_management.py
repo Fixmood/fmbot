@@ -5,7 +5,7 @@ import json
 import re
 
 MODEL_STATE_KEY = "model_catalog:v1"
-MODEL_PROVIDERS = ("agy", "codex", "deepseek")
+MODEL_PROVIDERS = ("agy", "codex", "deepseek", "apifuli")
 MODEL_SLOTS = ("smart", "fast", "vision")
 _VISION_PROBE = (
     "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAF0lEQVR4nGP4"
@@ -43,7 +43,7 @@ def manage_models(cfg, vault, store, args, fetch=None):
         if action == "codex_bridge_set":
             model = str(args.get("model") or "").strip()
             effort = str(args.get("effort") or "").strip()
-            if not model or len(model) > 128 or not model.isprintable() or effort not in ("", "minimal", "low", "medium", "high", "xhigh"):
+            if not model or len(model) > 128 or not model.isprintable() or effort not in ("", "none", "minimal", "low", "medium", "high", "xhigh", "max"):
                 return {"ok": False, "error": "请输入有效的 Codex 模型与推理档位。"}
             payload = {"model": model, "effort": effort}
         try:
@@ -70,6 +70,7 @@ def manage_models(cfg, vault, store, args, fetch=None):
         return {"ok": False, "error": "请输入合法的模型名称。"}
 
     existing = profiles.get(name)
+    validation_warning = ""
     if action == "reset":
         if args.get("slot"):
             selected.pop(slot, None)
@@ -94,7 +95,7 @@ def manage_models(cfg, vault, store, args, fetch=None):
         vision = profile.get("vision", False)
         effort = profile.get("effort") or ""
         if (provider not in MODEL_PROVIDERS or not model or len(model) > 128 or not model.isprintable()
-                or type(vision) is not bool or effort not in ("", "minimal", "low", "medium", "high", "xhigh")):
+                or type(vision) is not bool or effort not in ("", "none", "minimal", "low", "medium", "high", "xhigh", "max")):
             return {"ok": False, "error": "模型 ID、供应商或选项无效。"}
         if (vision and provider == "deepseek") or (slot == "vision" and action in ("select", "switch") and not vision):
             return {"ok": False, "error": "该模型配置不支持视觉档位。"}
@@ -105,10 +106,12 @@ def manage_models(cfg, vault, store, args, fetch=None):
         if vision:
             parts = [{"type": "text", "text": "What is the dominant color in this image? Answer with one English color word."},
                      {"type": "image_url", "image_url": {"url": _VISION_PROBE}}]
-        result = router.chat([{"role": "user", "content": parts}], timeout_s=12, profile=profile)
+        result = router.chat([{"role": "user", "content": parts}], timeout_s=90 if provider == "apifuli" else 12, profile=profile)
         answer = str(result.get("content") or "").strip()
         if not result.get("ok") or not answer or (vision and answer.strip(" .!\n").casefold() != "red"):
-            return {"ok": False, "error": "目标模型验证失败，原设置仍在使用。"}
+            if action != "switch":
+                return {"ok": False, "error": "目标模型验证失败，原设置仍在使用。"}
+            validation_warning = "目标模型当前验证未通过（可能额度耗尽或上游暂时不可用），已保存选择，实际回复将走接力。"
         if action == "validate":
             return {"ok": True, "model": profile}
         if action in ("select", "switch"):
@@ -117,7 +120,10 @@ def manage_models(cfg, vault, store, args, fetch=None):
             profiles[name] = profile
     if not store.compare_and_set_kv(MODEL_STATE_KEY, raw, json.dumps(state, ensure_ascii=False)):
         return {"ok": False, "error": "模型设置已被另一请求更新，请重新查询后再试。"}
-    return {"ok": True, **state}
+    out = {"ok": True, **state}
+    if validation_warning:
+        out["validation_warning"] = validation_warning
+    return out
 
 
 def account_balance(cfg, vault, target, fetch):

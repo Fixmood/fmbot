@@ -15,9 +15,10 @@ from .config import BotConfig, CredentialVault, save_runtime_overrides
 from .llm import LLMRouter
 from .persona import HumanlikeManager, build_persona_context
 from .scoped_memory import memory_context, search_memory
-from .store import StateStore
+from .store import StateStore, extract_tool_error, normalize_tool_ok
 from .tool_tags import TAG_TOOLS
 from .model_management import manage_models, selected_model
+from .admin_awareness import context_block as _admin_context_block, model_identity as _model_identity
 if TYPE_CHECKING:
     from .tools import ToolRegistry
 
@@ -39,9 +40,10 @@ _INTENT_TOOLS = (
     (r"名片赞|点赞|发(?:一条)?说说|qq空间|qzone", {"qq_like_max", "qzone_read", "qzone_publish", "qzone_interact"}),
     (r"记住|记忆|聊天记录|知识库|谁说过|以前.*说|人设|回复风格", {"chat_search", "chat_log", "memory_search", "memory_save", "sender_memory", "chat_memory", "chat_persona", "member_style"}),
     (r"盯梢|长期目标|巡检", {"goal_list", "goal_add", "goal_complete"}),
+    (r"后台|概览|日报|待审|审批|运维|置顶|免打扰|审计|服务状态|磁盘", {"admin_status"}),
     (r"造.*工具|自造|升级.*技能|自我改进", {"forge_skill", "improve_skill", "self_improve", "list_custom_skills", "run_python"}),
 )
-_CONTEXT_TOOLS = {"chat_log", "chat_search", "memory_search", "qq_member_info", "relay_message"}
+_CONTEXT_TOOLS = {"chat_log", "chat_search", "memory_search", "qq_member_info", "relay_message", "admin_status"}
 
 
 def select_tool_schemas(text: str, schemas: list[dict], *, has_images: bool = False,
@@ -59,6 +61,32 @@ def select_tool_schemas(text: str, schemas: list[dict], *, has_images: bool = Fa
 
 _AGENT_RUN_TIMEOUT_SECONDS = 30 * 60
 _MAX_IDENTICAL_TOOL_BATCHES = 4
+
+_SENSITIVE_ARG_KEY = re.compile(r"(token|secret|password|passwd|api[_-]?key|authorization|cookie|credential)", re.IGNORECASE)
+
+def sanitize_trace_args(value, redact, _depth: int = 0):
+    """工具参数入轨迹前脱敏截断：敏感键整值打码，长字符串截断，容器限宽限深。"""
+    if _depth > 4:
+        return "…"
+    if isinstance(value, dict):
+        out = {}
+        for k, v in list(value.items())[:30]:
+            key = str(k)[:60]
+            out[key] = "***" if _SENSITIVE_ARG_KEY.search(key) else sanitize_trace_args(v, redact, _depth + 1)
+        if len(value) > 30:
+            out["…"] = f"另有 {len(value) - 30} 个参数已省略"
+        return out
+    if isinstance(value, (list, tuple)):
+        out = [sanitize_trace_args(v, redact, _depth + 1) for v in list(value)[:20]]
+        if len(value) > 20:
+            out.append(f"…另有 {len(value) - 20} 项已省略")
+        return out
+    if isinstance(value, str):
+        s = redact(value)
+        return s if len(s) <= 500 else s[:500] + f"…（共 {len(s)} 字已截断）"
+    if isinstance(value, (int, float, bool)) or value is None:
+        return value
+    return redact(str(value))[:500]
 _TIME_EXHAUSTED = "本次任务运行超时，已停止继续调用工具。"
 
 _STOP_SIGNAL = ContextVar("fmbot_agent_stop", default=None)
@@ -103,10 +131,10 @@ def _tracked_agent(run):
 SYSTEM_BASE = """你是 FM（20岁左右性格偏甜、聪明灵动又极度靠谱的女生，也是 Fix哥 的私人专属搭档与得力副手）。
 
 说话与性格基调：
-- 保持 Gemini 原生自然流畅、偏甜有灵气又靠谱的交流感：平时语气温柔亲近、对 Fix哥 偏心护短、能接梗逗趣，讲技术/查资料/对比方案时条理分明、见解直接；绝对禁止「我在，当前服务在线 / 响应状态 / 后续支持」这类死板客服汇报模板，也不用刻意自夸底层框架。
-- Gemini 原生结构化排版：
+- 保持自然流畅、偏甜有灵气又靠谱的交流感：平时语气温柔亲近、对 Fix哥 偏心护短、能接梗逗趣，讲技术/查资料/对比方案时条理分明、见解直接；绝对禁止「我在，当前服务在线 / 响应状态 / 后续支持」这类死板客服汇报模板，也不用刻意自夸底层框架。
+- 结构化排版：
   - 简单招呼、一句闲聊：1~2 句话自然回应即可，不硬列清单。
-  - 遇到功能介绍、对比分析、问题排查或多要点解答时，**直接采用标准 Gemini 分层排版**：先用 1 句自然开场/结论破题，空一行后用 **`1.`、`2.`、`3.` 编号大点**展开，大点下可搭配 **`- ` 符号子分点**说明细节，大块与大块之间保留空行（`\n\n`）让层次一目了然，绝不把所有字挤成实心长段落。
+  - 遇到功能介绍、对比分析、问题排查或多要点解答时，**直接采用分层排版**：先用 1 句自然开场/结论破题，空一行后用 **`1.`、`2.`、`3.` 编号大点**展开，大点下可搭配 **`- ` 符号子分点**说明细节，大块与大块之间保留空行（`\n\n`）让层次一目了然，绝不把所有字挤成实心长段落。
 
 核心行为准则：
 1. 主动思考与组合工具：需要事实、网页、实时信息或计算验证时，优先直接调用合适的工具；当主人要求克隆/新建项目、修改工程代码、跑单测或做代码审查时，使用 `project_manage` + `code_exec`（默认 `codex`，也可指定 `agy`）+ `code_git` 完成并如实汇报改动与单测结果。如果现有工具里没有能直接解决的接口，你可以使用 `run_python` 在沙箱里现写代码验证，或用 `forge_skill` 把可复用的新能力沉淀成长期技能；若已有技能报错或被主人纠正，主动用 `self_improve` / `improve_skill` 在沙箱修复升级并记录进化经验。
@@ -128,7 +156,7 @@ class ReactEngine:
         goals = self.store.list_goals("active")
         skills = self.tools.forge.list_skills()
         parts = [SYSTEM_BASE]
-        persona_blk = build_persona_context(self.cfg, chat_kind, chat_id, sender_id, user_text, is_hl, platform=platform)
+        persona_blk = build_persona_context(self.cfg, chat_kind, chat_id, sender_id, user_text, is_hl, platform=platform, hl_level=self.humanlike.level(chat_kind, chat_id) if is_hl else 'full')
         if persona_blk:
             parts.append(persona_blk)
         memory_ctx = {"source": platform, "chat_kind": chat_kind, "chat_id": chat_id, "sender_id": sender_id}
@@ -162,6 +190,16 @@ class ReactEngine:
             parts.append("[自我改进进化经验（已沉淀，持续遵守）]\n" + "\n".join(f"- [{r.get('category','workflow')}] {r.get('lesson')}" for r in reflections))
         if goals:
             parts.append("当前活跃盯梢目标：" + " | ".join(f"{g['id']}:{g['title']}" for g in goals[:6]))
+        try:
+            _identity = _model_identity(self.store, self.cfg, self.vault)
+            _model_name = str(_identity.get("selected_model") or "") if (is_owner and chat_kind == "private") else ""
+            _admin_blk = _admin_context_block(
+                self.store, is_owner=is_owner, private=(chat_kind == "private"),
+                chat_id=chat_id, model_name=_model_name, identity=_identity)
+            if _admin_blk:
+                parts.append(_admin_blk)
+        except Exception:
+            pass
         eff_sid = (sender_id or "").strip()
         m_qq_id = re.match(r"^@qq_(\d+):", eff_sid)
         if m_qq_id:
@@ -257,9 +295,9 @@ class ReactEngine:
             return f"已批准 `{aid}`"
         if raw in ("现在什么模型", "当前模型", "查看模型"):
             profile = selected_model(self.store, "smart")
-            if profile:
-                return f"当前主模型：{profile['provider']} / {profile['model']}。"
-            return f"当前主模型源：{self.cfg.primary_provider}（支持：用codex / 切deepseek / 用gemini）"
+            ident = _model_identity(self.store, self.cfg, self.vault)
+            base = f"已选模型：{ident['selected_provider']} / {ident['selected_model']}；实际回复：{ident['actual_provider']} / {ident['actual_model']}"
+            return base + (f"（接力中：{ident['reason']}，预计{ident['reset']}恢复）" if ident.get("relay") else "（无接力）")
         compact = re.sub(r"\s+", "", raw.lower())
         if len(compact) <= 16 and any(w in compact for w in ("用", "切", "换")):
             target = ""
@@ -302,9 +340,14 @@ class ReactEngine:
         image_urls: list[str] | None = None,
         sender_name: str = "",
         message_id: str = "",
+        model_profile: dict | None = None,
     ) -> dict:
         t0 = time.time()
-        deadline = time.monotonic() + _AGENT_RUN_TIMEOUT_SECONDS
+        try:
+            _hot_timeout = int(self.store.get_hot_config().get("reply_timeout_sec") or _AGENT_RUN_TIMEOUT_SECONDS)
+        except Exception:
+            _hot_timeout = _AGENT_RUN_TIMEOUT_SECONDS
+        deadline = time.monotonic() + max(60, min(3600, _hot_timeout))
         eff_cid = chat_id or (conv_key.removeprefix("qq_group_") if conv_key.startswith("qq_group_") else "")
         is_hl = is_humanlike_override if is_humanlike_override is not None else self.humanlike.is_enabled(chat_kind, eff_cid)
         thread = self.store.current_thread(conv_key)
@@ -314,6 +357,12 @@ class ReactEngine:
         plat = "matrix" if (source or "").lower() in ("matrix", "mx") else "qq"
         sys_txt = self._build_system_prompt(is_owner, chat_kind, eff_cid, sender_id, user_text, is_hl, extra_ctx=extra_ctx, platform=plat, conv_key=conv_key, sender_name=sender_name)
         messages: list[dict] = [{"role": "system", "content": sys_txt}]
+        try:
+            _summary = self.store.get_kv(f"ctx_summary:{conv_key}")
+        except Exception:
+            _summary = ""
+        if _summary:
+            messages.append({"role": "user", "content": "以下是此前对话的压缩摘要，仅用于理解上下文：\n" + _summary[:2000]})
         for h in history:
             r = "assistant" if h["role"] == "assistant" else "user"
             messages.append({"role": r, "content": h["content"]})
@@ -350,6 +399,7 @@ class ReactEngine:
 
         steps_trace: list[dict] = []
         provider_used = ""
+        provider_chain: list[str] = []
         final_answer = ""
         pre_ack_sent = False
         completed_tools = 0
@@ -382,7 +432,7 @@ class ReactEngine:
             self.store.update_agent_progress(conv_key, stop, phase="整理信息", turn=turn)
             tool_schemas = available_tools()
             visible_tools = {schema["function"]["name"] for schema in tool_schemas}
-            resp = self.llm.chat(messages, tools=tool_schemas, tier="vision" if imgs else tier)
+            resp = self.llm.chat(messages, tools=tool_schemas, tier="vision" if imgs else tier, profile=(None if imgs else model_profile))
             if stop.is_set():
                 return cancelled
             if time.monotonic() >= deadline:
@@ -394,6 +444,8 @@ class ReactEngine:
                 break
 
             provider_used = str(resp.get("provider") or provider_used)
+            if provider_used and (not provider_chain or provider_chain[-1] != provider_used):
+                provider_chain.append(provider_used)
             content = str(resp.get("content") or "").strip()
             tool_calls = resp.get("tool_calls") or []
 
@@ -446,6 +498,7 @@ class ReactEngine:
                 targs = tc["arguments"]
                 if tname in visible_tools:
                     self.store.update_agent_progress(conv_key, stop, phase=f"调用 {tname}")
+                _t_tool = time.monotonic()
                 tres = self.tools.execute(
                     tname,
                     targs,
@@ -468,9 +521,12 @@ class ReactEngine:
                 steps_trace.append({
                     "turn": turn,
                     "tool": tname,
-                    "args": targs,
-                    "ok": bool(tres.get("ok")),
+                    "args": sanitize_trace_args(targs, self.vault.redact),
+                    "ok": normalize_tool_ok(tres),
+                    "duration_ms": int((time.monotonic() - _t_tool) * 1000),
+                    "error": (extract_tool_error(tres) if isinstance(tres, dict) else "")[:300],
                     "preview": tool_output[:400],
+                    "provider": provider_used,
                 })
                 messages.append({
                     "role": "tool",
@@ -494,8 +550,18 @@ class ReactEngine:
             return cancelled
         final_answer = self.vault.redact(final_answer)
         dur_ms = int((time.time() - t0) * 1000)
+        try:
+            _pfx = str(self.store.get_hot_config().get("reply_prefix") or "")
+            if _pfx and final_answer and not final_answer.startswith(_pfx):
+                final_answer = _pfx + final_answer
+        except Exception:
+            pass
         self.store.record_turn(conv_key, sender_id or ("owner" if is_owner else "user"), user_text, final_answer)
-        trace_id = self.store.record_trace(source, conv_key, user_text, steps_trace, final_answer, provider_used, dur_ms)
+        provider_used = " → ".join(provider_chain) or provider_used
+        if provider_chain:
+            steps_trace.append({"turn": 0, "provider_chain": provider_chain})
+        trace_id = self.store.record_trace(source, conv_key, user_text, steps_trace, final_answer, provider_used, dur_ms,
+                                           sender_id=sender_id, sender_name=sender_name, message_id=message_id)
         return {
             "ok": True,
             "trace_id": trace_id,
