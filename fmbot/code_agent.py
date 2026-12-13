@@ -152,7 +152,10 @@ class CodeProjectManager:
         self.cfg = cfg
         self.store = store
         self.projects_root = Path(projects_root or PROJECTS_ROOT)
-        self.projects_root.mkdir(parents=True, exist_ok=True)
+        try:
+            self.projects_root.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
         self._proc_lock = threading.Lock()
         self._active_proc: subprocess.Popen[str] | None = None
         self._active_label: str = ""
