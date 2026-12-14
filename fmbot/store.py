@@ -226,6 +226,21 @@ class StateStore:
                     UNIQUE(keyword, sha256)
                 );
                 CREATE INDEX IF NOT EXISTS idx_saved_images_keyword ON saved_images(keyword, id);
+                CREATE TABLE IF NOT EXISTS auto_collect_log (
+                    sha256 TEXT PRIMARY KEY,
+                    saved_image_id INTEGER NOT NULL DEFAULT 0,
+                    room TEXT NOT NULL DEFAULT '',
+                    sender_id TEXT NOT NULL DEFAULT '',
+                    source_message_id TEXT NOT NULL DEFAULT '',
+                    width INTEGER NOT NULL DEFAULT 0,
+                    height INTEGER NOT NULL DEFAULT 0,
+                    size_bytes INTEGER NOT NULL DEFAULT 0,
+                    format TEXT NOT NULL DEFAULT '',
+                    tags_json TEXT NOT NULL DEFAULT '[]',
+                    created_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_auto_collect_room_time
+                    ON auto_collect_log(room, created_at);
                 CREATE TABLE IF NOT EXISTS social_events (
                     id TEXT PRIMARY KEY,
                     kind TEXT NOT NULL,
@@ -401,10 +416,22 @@ class StateStore:
                     (room, message_id, current[1], room),
                 )
 
-    def recent_sent(self, room: str, all_recent: bool) -> list[str]:
+    def recent_sent(self, room: str, all_recent: bool, sender: str = "") -> list[str]:
+        # sender="" means unrestricted (owner). Otherwise only FM replies
+        # recorded under that sender's conversation thread are eligible;
+        # unattributed sends (rules/system) stay owner-only.
         with self._lock, self._conn() as c:
-            rows = c.execute("SELECT message_id FROM sent_messages WHERE room=? AND sent_at>=? ORDER BY sent_at DESC LIMIT ?",
-                             (room, time.time() - 120, 50 if all_recent else 1)).fetchall()
+            if sender:
+                rows = c.execute(
+                    "SELECT s.message_id FROM sent_messages s "
+                    "JOIN sent_threads st ON st.room=s.room AND st.message_id=s.message_id "
+                    "JOIN chat_threads t ON t.thread_key=st.thread_key "
+                    "WHERE s.room=? AND s.sent_at>=? AND t.room=? AND t.sender=? "
+                    "ORDER BY s.sent_at DESC LIMIT ?",
+                    (room, time.time() - 120, room, str(sender), 50 if all_recent else 1)).fetchall()
+            else:
+                rows = c.execute("SELECT message_id FROM sent_messages WHERE room=? AND sent_at>=? ORDER BY sent_at DESC LIMIT ?",
+                                 (room, time.time() - 120, 50 if all_recent else 1)).fetchall()
         return [row[0] for row in rows]
 
     def forget_sent(self, room: str, message_id: str) -> None:
@@ -1063,6 +1090,84 @@ class StateStore:
             )
             return cur.rowcount > 0
 
+    def auto_collect_image(self, media_ref: str, sha256: str, room: str,
+                           sender_id: str, source_message_id: str,
+                           meta: dict) -> str:
+        """自动收集登记（原子）：去重 + 打标过滤 + 每群限额/限频。
+
+        返回 'collected' / 'duplicate' / 'tagged_screenshot' /
+        'hourly_limit' / 'daily_limit'。登记进 saved_images 关键词
+        「自动收集」并写 auto_collect_log（删登记后同 sha 不再收）。
+        """
+        from .auto_collect import (AUTO_COLLECT_DAILY_LIMIT,
+                                   AUTO_COLLECT_HOURLY_LIMIT,
+                                   AUTO_COLLECT_KEYWORD)
+        now = time.time()
+        with self._lock, self._conn() as c:
+            c.execute("BEGIN IMMEDIATE")
+            if c.execute("SELECT 1 FROM auto_collect_log WHERE sha256=?",
+                         (sha256,)).fetchone():
+                return "duplicate"
+            if c.execute("SELECT 1 FROM saved_images WHERE sha256=?",
+                         (sha256,)).fetchone():
+                return "duplicate"
+            has_tags = c.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' "
+                "AND name='saved_image_tags'").fetchone()
+            if has_tags:
+                tag = c.execute(
+                    "SELECT category FROM saved_image_tags WHERE sha256=?",
+                    (sha256,)).fetchone()
+                if tag and str(tag[0] or "") in ("文字截图", "表情包"):
+                    return "tagged_screenshot"
+            hour = c.execute(
+                "SELECT COUNT(*) FROM auto_collect_log "
+                "WHERE room=? AND created_at>=?", (room, now - 3600)).fetchone()[0]
+            if hour >= AUTO_COLLECT_HOURLY_LIMIT:
+                return "hourly_limit"
+            day = c.execute(
+                "SELECT COUNT(*) FROM auto_collect_log "
+                "WHERE room=? AND created_at>=?", (room, now - 86400)).fetchone()[0]
+            if day >= AUTO_COLLECT_DAILY_LIMIT:
+                return "daily_limit"
+            cur = c.execute(
+                "INSERT OR IGNORE INTO saved_images"
+                "(keyword,media_ref,sha256,room,sender_id,source_message_id,created_at) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (AUTO_COLLECT_KEYWORD, media_ref, sha256, room, sender_id,
+                 source_message_id, now))
+            if not cur.rowcount:
+                return "duplicate"
+            c.execute(
+                "INSERT INTO auto_collect_log"
+                "(sha256,saved_image_id,room,sender_id,source_message_id,"
+                "width,height,size_bytes,format,tags_json,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (sha256, cur.lastrowid, room, sender_id, source_message_id,
+                 int(meta.get("width") or 0), int(meta.get("height") or 0),
+                 int(meta.get("size") or 0), str(meta.get("format") or ""),
+                 json.dumps(meta.get("tags") or [], ensure_ascii=False), now))
+            return "collected"
+
+    def auto_collect_stats(self) -> dict:
+        """自动收集总览：总计/近24h/近1h + 按群计数（后台展示）。"""
+        now = time.time()
+        try:
+            with self._conn_ro() as c:
+                total = c.execute("SELECT COUNT(*) FROM auto_collect_log").fetchone()[0]
+                day = c.execute(
+                    "SELECT COUNT(*) FROM auto_collect_log WHERE created_at>=?",
+                    (now - 86400,)).fetchone()[0]
+                hour = c.execute(
+                    "SELECT COUNT(*) FROM auto_collect_log WHERE created_at>=?",
+                    (now - 3600,)).fetchone()[0]
+                by_room = {r[0]: int(r[1]) for r in c.execute(
+                    "SELECT room,COUNT(*) FROM auto_collect_log GROUP BY room")}
+        except Exception:
+            return {"total": 0, "last_24h": 0, "last_1h": 0, "by_room": {}}
+        return {"total": int(total), "last_24h": int(day),
+                "last_1h": int(hour), "by_room": by_room}
+
     # ── 后台行为管理：定时消息（admin_message）与存图图库 ──
     def admin_schedule_create(self, room: str, text: str, due_at: float, repeat: str = "") -> dict:
         with self._lock, self._conn() as c:
@@ -1091,20 +1196,61 @@ class StateStore:
                 (schedule_id, time.time())).rowcount)
 
     def saved_images_admin(self, limit: int = 1000) -> list[dict]:
-        """按关键词分组的图库总览；src 走后台既有 /api/v2/media 缩略图。"""
+        """按关键词分组的图库总览；src 走后台既有 /api/v2/media 缩略图。
+
+        自动收集的图带 auto 标记与来源群/尺寸/标签；视觉打标
+        （saved_image_tags，夜间任务维护，可能不存在）一并透出。
+        """
         with self._conn_ro() as c:
             rows = c.execute(
                 "SELECT id,keyword,media_ref,sha256,room,sender_id,created_at "
                 "FROM saved_images ORDER BY keyword,id LIMIT ?", (int(limit),)).fetchall()
+            auto = {}
+            try:
+                for r in c.execute(
+                        "SELECT sha256,room,width,height,size_bytes,format,"
+                        "tags_json,created_at FROM auto_collect_log"):
+                    auto[r[0]] = r
+            except Exception:
+                auto = {}
+            tags = {}
+            try:
+                for r in c.execute(
+                        "SELECT sha256,category,tags_json,description "
+                        "FROM saved_image_tags"):
+                    tags[r[0]] = r
+            except Exception:
+                tags = {}
         groups: dict[str, dict] = {}
         for r in rows:
             g = groups.setdefault(r["keyword"], {"keyword": r["keyword"], "count": 0, "images": []})
             g["count"] += 1
-            g["images"].append({
+            img = {
                 "id": r["id"], "keyword": r["keyword"], "sha256": r["sha256"],
                 "src": "/api/v2/media?id=fm_archive_" + str(r["sha256"]),
                 "room": r["room"], "sender_id": r["sender_id"],
-                "created_at": float(r["created_at"])})
+                "created_at": float(r["created_at"]), "auto": False, "tags": []}
+            a = auto.get(r["sha256"])
+            if a is not None:
+                try:
+                    auto_tags = json.loads(a[6] or "[]")
+                except ValueError:
+                    auto_tags = []
+                img.update(auto=True, room=a[1] or r["room"],
+                           width=int(a[2] or 0), height=int(a[3] or 0),
+                           size_bytes=int(a[4] or 0), format=a[5] or "",
+                           tags=[str(t) for t in auto_tags])
+            t = tags.get(r["sha256"])
+            if t is not None:
+                try:
+                    vision_tags = json.loads(t[2] or "[]")
+                except ValueError:
+                    vision_tags = []
+                img["category"] = str(t[1] or "")
+                img["description"] = str(t[3] or "")
+                img["tags"] = img["tags"] + [str(x) for x in vision_tags
+                                              if str(x) not in img["tags"]]
+            g["images"].append(img)
         return sorted(groups.values(), key=lambda g: g["keyword"])
 
     def saved_image_delete(self, image_id: int) -> dict | None:

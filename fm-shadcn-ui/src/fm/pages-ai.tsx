@@ -26,6 +26,59 @@ export function ModelsPage() {
   const [refreshingQuota, setRefreshingQuota] = useState(false)
   const [needRestart, setNeedRestart] = useState(false)
   const [partErr, setPartErr] = useState<Record<string, string>>({})
+  const [apifuli, setApifuli] = useState<any>(null)
+  const [apifuliKey, setApifuliKey] = useState('')
+  const [apifuliModel, setApifuliModel] = useState('')
+  const [apifuliBusy, setApifuliBusy] = useState('')
+  const [speedRes, setSpeedRes] = useState<any[]>([])
+  const [apifuliSettings, setApifuliSettings] = useState(false)
+  const [apifuliSearch, setApifuliSearch] = useState('')
+  const [nightly, setNightly] = useState<any>(null)
+  const loadNightly = async () => { try { setNightly(await fmGet('/api/v2/models/apifuli/nightly', 20000)) } catch {} }
+  useEffect(() => { void loadNightly() }, [])
+  const [speedBusyModel, setSpeedBusyModel] = useState('')
+  const [showSpeedHist, setShowSpeedHist] = useState(false)
+  const latCls = (ms: any) => ms == null ? 'text-muted-foreground' : ms < 1000 ? 'text-emerald-500' : ms < 2500 ? 'text-lime-500' : ms < 5000 ? 'text-amber-500' : 'text-rose-500'
+  const latLabel = (ms: any) => ms == null ? '' : ms < 1000 ? '快' : ms < 2500 ? '较快' : ms < 5000 ? '偏慢' : '慢'
+  const loadApifuli = useCallback(async (withModels = false) => {
+    try {
+      const r: any = await fmGet(`/api/v2/models/apifuli${withModels ? '?models=1' : ''}`, 30000)
+      setApifuli((prev: any) => ({ ...r, models: (r?.models?.length ? r.models : prev?.models) || [], balance: r?.balance ?? prev?.balance ?? null }))
+      if (r?.model) setApifuliModel(String(r.model))
+      if (withModels && r?.configured && r?.error) toast.error(r.error)
+      return r
+    } catch (e: any) { toast.error('apifuli 状态读取失败：' + (e?.message || e)); return null }
+  }, [])
+  useEffect(() => { void loadApifuli(true) }, [loadApifuli])
+  const saveApifuli = async () => {
+    if (!apifuliKey.trim() && !apifuli?.configured) return toast.warning('请先填写 apifuli API key')
+    setApifuliBusy('save')
+    try {
+      const r: any = await fmPost('/api/v2/models/apifuli', { api_key: apifuliKey.trim(), model: apifuliModel.trim() }, 30000)
+      setApifuli(r); setApifuliKey(''); toast.success('apifuli 已保存，正在拉取模型…')
+      await loadApifuli(true)
+    } catch (e: any) { toast.error(e?.message || '保存失败') } finally { setApifuliBusy('') }
+  }
+  const speedApifuli = async (models?: string[]) => {
+    if (!apifuli?.configured && !apifuliKey.trim()) return toast.warning('请先填写 apifuli API key')
+    const single = models?.length === 1 ? models[0] : ''
+    if (single) setSpeedBusyModel(single); else setApifuliBusy('speed')
+    try {
+      if (apifuliKey.trim()) await saveApifuli()
+      const r: any = await fmPost('/api/v2/models/apifuli/speedtest', models ? { models } : {}, 300000)
+      setSpeedRes((prev: any[]) => {
+        const m = new Map(prev.map((x: any) => [String(x.model), x]))
+        ;(r?.results || []).forEach((x: any) => m.set(String(x.model), x))
+        return Array.from(m.values())
+      })
+      toast.success(`测速完成 ${r?.tested || 0} 个模型`)
+      void loadApifuli(false)
+    } catch (e: any) { toast.error(e?.message || '测速失败') } finally { setApifuliBusy(''); setSpeedBusyModel('') }
+  }
+  const refreshBalance = async () => {
+    setApifuliBusy('balance')
+    try { await loadApifuli(false); toast.success('余额已刷新') } finally { setApifuliBusy('') }
+  }
   const loadQuota = useCallback(async (force = false) => {
     const qs = force ? '?force=1' : ''
     const errs: Record<string, string> = {}
@@ -100,7 +153,7 @@ export function ModelsPage() {
     setBusy(key)
     const tid = toast.loading(`正在切换为 ${label}…`)
     try {
-      const r: any = await fmPost('/api/v2/models/switch', { provider, model_id: modelId, effort }, 50000)
+      const r: any = await fmPost('/api/v2/models/switch', { provider, model_id: modelId, effort }, 150000)
       toast.success(r.note || `已切换至 ${label}`, { id: tid })
       if (r.restart_required) setNeedRestart(true)
       else setNeedRestart(false)
@@ -111,6 +164,16 @@ export function ModelsPage() {
       void loadQuota(false)
     } catch (e: any) { toast.error('切换失败：' + (e?.message || String(e)), { id: tid }) }
     finally { setBusy('') }
+  }
+
+  const selectApifuli = async (model: string, effort: string) => {
+    if (busy || apifuliBusy) return
+    if (!apifuli?.configured) { setApifuliSettings(true); return toast.warning('请先填写 apifuli API key') }
+    const active = curProvider === 'apifuli' && String(data.current_model || '') === model
+    setApifuliModel(model)
+    await fmPost('/api/v2/models/apifuli', { model }, 20000).catch(() => null)
+    await onSelect('apifuli', model, model, effort, active && String(data.current_effort || '') === effort)
+    void loadApifuli(false)
   }
 
   const onSelectPoolCard = async (cardId: string) => {
@@ -444,6 +507,246 @@ export function ModelsPage() {
       )})}
       <section className='space-y-3'>
         <div className='flex flex-wrap items-center justify-between gap-2 border-b pb-2'>
+          <div className='flex flex-wrap items-center gap-2'>
+            <span className='size-2 rounded-full bg-amber-500' />
+            <h2 className='text-base font-semibold'>apifuli 中转站</h2>
+            <Badge variant='secondary' className='text-[11px]'>热切换 · OpenAI 兼容</Badge>
+            {curProvider === 'apifuli' && <Badge className='text-[11px]'>使用中</Badge>}
+          </div>
+          <div className='flex flex-wrap items-center gap-1.5'>
+            <span className='mr-1 font-mono text-xs text-muted-foreground'>{(apifuli?.models?.length || 0)} 个模型</span>
+            <Button size='sm' variant='outline' className='h-7 text-xs' disabled={!!apifuliBusy} onClick={() => loadApifuli(true)}>
+              <RefreshCw className={`mr-1 size-3.5 ${apifuliBusy === 'load' ? 'animate-spin' : ''}`} />拉取模型
+            </Button>
+            <Button size='sm' variant='outline' className='h-7 text-xs' disabled={!!apifuliBusy} onClick={() => void speedApifuli()}>
+              <Zap className='mr-1 size-3.5' />{apifuliBusy === 'speed' ? '测速中…' : '测速全部'}
+            </Button>
+            <Button size='sm' variant={apifuliSettings ? 'default' : 'outline'} className='h-7 text-xs' onClick={() => setApifuliSettings((v) => !v)}>
+              <SlidersHorizontal className='mr-1 size-3.5' />设置
+            </Button>
+          </div>
+        </div>
+        {apifuliSettings && (
+          <Card>
+            <CardContent className='space-y-2 pt-4'>
+              <div className='flex flex-wrap items-center gap-2'>
+                <Input type='password' autoComplete='new-password' value={apifuliKey} onChange={(e) => setApifuliKey(e.target.value)}
+                  placeholder={apifuli?.configured ? '留空不修改 Key' : '填 apifuli API key（sk-...）'} className='h-9 min-w-56 flex-1 font-mono text-xs' />
+                <Button size='sm' disabled={!!apifuliBusy} onClick={saveApifuli}>{apifuliBusy === 'save' ? '保存中…' : '保存并拉模型'}</Button>
+              </div>
+              <p className='text-xs text-muted-foreground'>
+                https://apifuli.com/v1 · {apifuli?.configured ? `Key ${apifuli.api_key_masked || '已配置'}` : '未配置 Key'} · 当前选定 <span className='font-mono'>{apifuli?.model || apifuliModel || '未选'}</span>，Key 只存服务器，不回显明文。
+              </p>
+            </CardContent>
+          </Card>
+        )}
+        {apifuli?.configured && (
+          <Card className='fm-card-elevated'>
+            <CardHeader className='flex flex-row items-start justify-between gap-2 pb-2'>
+              <div className='min-w-0 space-y-0.5'>
+                <CardTitle className='truncate text-sm font-semibold'>apifuli 余额池</CardTitle>
+                <p className='truncate text-[11px] text-muted-foreground'>{apifuli.balance?.plan || '钱包余额'} · https://apifuli.com/v1/usage</p>
+              </div>
+              <div className='flex shrink-0 items-center gap-1.5'>
+                <Badge variant='secondary' className='font-mono text-[10px] px-1.5 py-0'>{apifuli.balance ? (apifuli.balance.valid ? '有效' : '失效') : '查不到'}</Badge>
+                <Button size='sm' variant='outline' className='h-6 px-2 text-[11px]' disabled={!!apifuliBusy} onClick={() => void refreshBalance()}>
+                  <RefreshCw className={`mr-1 size-3 ${apifuliBusy === 'balance' ? 'animate-spin' : ''}`} />刷新余额
+                </Button>
+              </div>
+            </CardHeader>
+            <CardContent className='pt-0'>
+              {apifuli.balance ? (
+                <div className='grid grid-cols-2 gap-2.5 rounded-lg bg-muted/40 p-2.5 md:grid-cols-4'>
+                  {[
+                    ['剩余余额', `${Number(apifuli.balance.remaining ?? 0).toFixed(4)} ${apifuli.balance.unit || 'USD'}`],
+                    ['今日已用', apifuli.balance.today_cost == null ? '—' : `${Number(apifuli.balance.today_cost).toFixed(6)} ${apifuli.balance.unit || 'USD'}`],
+                    ['累计已用', apifuli.balance.total_cost == null ? '—' : `${Number(apifuli.balance.total_cost).toFixed(6)} ${apifuli.balance.unit || 'USD'}`],
+                    ['今日请求', `${apifuli.balance.today_requests ?? '—'} 次 · ${apifuli.balance.today_tokens ?? '—'} tokens`],
+                  ].map(([label, val]) => (
+                    <div key={label} className='rounded-md p-1.5'>
+                      <div className='text-[11px] font-medium text-muted-foreground'>{label}</div>
+                      <div className='mt-0.5 truncate font-mono text-sm font-bold'>{val}</div>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <p className='text-xs text-muted-foreground'>{apifuli.balance_error || '供应商余额接口暂未返回数据（不编数字），点「刷新余额」重试。'}</p>
+              )}
+              {(() => {
+                const trend: any[] = apifuli.balance_trend || []
+                if (trend.length < 2) return <p className='mt-2 text-[11px] text-muted-foreground'>今日花费趋势：数据积累中（每次刷新余额记一个点）</p>
+                const vals = trend.map((t: any) => Number(t.today_cost) || 0)
+                const max = Math.max(...vals, 1e-9)
+                return (
+                  <div className='mt-2.5'>
+                    <div className='mb-1 flex items-center justify-between text-[11px] text-muted-foreground'>
+                      <span>今日花费趋势（{trend.length} 个采样点）</span>
+                      <span className='font-mono'>{vals[0].toFixed(6)} → {vals[vals.length - 1].toFixed(6)} {apifuli.balance?.unit || 'USD'}</span>
+                    </div>
+                    <div className='flex h-8 items-end gap-[2px]'>
+                      {trend.map((t: any, i: number) => (
+                        <div key={i} title={`${new Date(Number(t.ts) * 1000).toLocaleTimeString()} · ${Number(t.today_cost).toFixed(6)}`}
+                          className='min-w-[3px] flex-1 rounded-sm bg-primary/60' style={{ height: `${Math.max(8, (Number(t.today_cost) / max) * 100)}%` }} />
+                      ))}
+                    </div>
+                  </div>
+                )
+              })()}
+            </CardContent>
+          </Card>
+        )}
+        {apifuli?.configured && (
+          <Card className='fm-card-elevated'>
+            <CardHeader className='flex flex-row items-start justify-between gap-2 pb-2'>
+              <div className='min-w-0 space-y-0.5'>
+                <CardTitle className='truncate text-sm font-semibold'>免费算力夜间任务</CardTitle>
+                <p className='truncate text-[11px] text-muted-foreground'>每天 03:40 · 记忆/压缩/诊断/质检/代码夜审/存图打标/打字生成/Scout审计 · 日报文案与搜索压缩实时走 apifuli · 额度耗尽接力优先于 DeepSeek</p>
+              </div>
+              <Button size='sm' variant='outline' className='h-6 shrink-0 px-2 text-[11px]' onClick={async () => { await fmPost('/api/v2/models/apifuli/nightly', { run_now: true }, 20000).catch(() => null); toast.success('已排队，约 1 分钟内开始，稍后刷新看结果') }}>立即运行</Button>
+            </CardHeader>
+            <CardContent className='space-y-2 pt-0'>
+              <div className='flex flex-wrap gap-1.5'>
+                {([['memory','记忆整理'],['compress','上下文压缩'],['diagnose','失败诊断'],['qc','回复质检'],['code_review','代码夜审'],['image_tag','存图打标'],['typing_gen','打字生成'],['scout_audit','Scout审计'],['daily_copy','日报/说说文案'],['search_compress','搜索压缩']] as const).map(([k, label]) => (
+                  <Button key={k} size='sm' variant={nightly?.switches?.[k] === false ? 'outline' : 'default'} className='h-7 text-xs'
+                    onClick={async () => { const r: any = await fmPost('/api/v2/models/apifuli/nightly', { switches: { ...(nightly?.switches || {}), [k]: nightly?.switches?.[k] === false } }, 20000).catch(() => null); if (r) setNightly(r) }}>
+                    {label}{nightly?.switches?.[k] === false ? ' · 关' : ' · 开'}
+                  </Button>
+                ))}
+                <Button size='sm' variant='ghost' className='h-7 text-xs' onClick={() => void loadNightly()}>刷新结果</Button>
+              </div>
+              {nightly?.latest ? (
+                <div className='space-y-1.5 text-xs text-muted-foreground'>
+                  <p>上次运行 {String(nightly.latest.ran_at || '').replace('T', ' ')}</p>
+                  {Object.entries(nightly.latest.tasks || {}).map(([k, v]: any) => (
+                    <div key={k} className='rounded-md bg-muted/40 p-2'>
+                      <span className='font-medium text-foreground'>{{ memory: '记忆整理', compress: '上下文压缩', diagnose: '失败诊断', qc: '回复质检', code_review: '代码夜审', image_tag: '存图打标', typing_gen: '打字生成', scout_audit: 'Scout审计', daily_copy: '日报/说说文案', search_compress: '搜索压缩' }[k as string] || k}</span>
+                      {' '}{v.skipped ? '已关闭' : v.ok ? `完成 · ${v.secs}s` : `失败：${v.error || ''}`}
+                      {v.report && <pre className='mt-1 max-h-40 overflow-auto whitespace-pre-wrap font-sans text-[11px]'>{v.report}</pre>}
+                      {v.groups && <span> · {v.groups.length} 个群已写入记忆</span>}
+                      {v.convs && <span> · {v.convs.length} 个会话已压缩</span>}
+                      {v.sampled != null && <span> · 抽样 {v.sampled} 条</span>}
+                    </div>
+                  ))}
+                </div>
+              ) : <p className='text-xs text-muted-foreground'>还没跑过，点「立即运行」或等今晚 03:40。</p>}
+            </CardContent>
+          </Card>
+        )}
+        {!!(apifuli?.speed_history?.length) && (
+          <div className='rounded-lg border px-3 py-2'>
+            <button type='button' className='flex w-full items-center justify-between text-xs text-muted-foreground' onClick={() => setShowSpeedHist((v) => !v)}>
+              <span>测速历史（最近 {apifuli.speed_history.length} 次）· 上次 {relTime(new Date(Number(apifuli.speed_history[apifuli.speed_history.length - 1].ts) * 1000).toISOString())}</span>
+              <span>{showSpeedHist ? '收起' : '展开'}</span>
+            </button>
+            {showSpeedHist && (
+              <div className='mt-2 space-y-1.5'>
+                {[...apifuli.speed_history].reverse().slice(0, 10).map((h: any, i: number) => (
+                  <div key={i} className='flex flex-wrap gap-x-3 gap-y-0.5 font-mono text-[11px] text-muted-foreground'>
+                    <span>{new Date(Number(h.ts) * 1000).toLocaleString()}</span>
+                    {(h.results || []).map((r: any) => (
+                      <span key={r.model} className={r.ok ? latCls(r.ttft_ms) : 'text-rose-500'}>{r.model} {r.ok ? `${r.ttft_ms}ms` : '失败'}</span>
+                    ))}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+        {(() => {
+          const all: string[] = Array.from(new Set([...(apifuli?.model ? [String(apifuli.model)] : []), ...((apifuli?.models || []) as string[])]))
+          const q = apifuliSearch.trim().toLowerCase()
+          const list = q ? all.filter((m) => m.toLowerCase().includes(q)) : all
+          const speedMap = new Map<string, any>()
+          ;(apifuli?.speed_history || []).forEach((h: any) => (h.results || []).forEach((r: any) => speedMap.set(String(r.model), r)))
+          speedRes.forEach((r: any) => speedMap.set(String(r.model), r))
+          if (!apifuli?.configured) return (
+            <Card className='cursor-pointer transition hover:border-primary/60' onClick={() => setApifuliSettings(true)}>
+              <CardContent className='py-6 text-center text-sm text-muted-foreground'>还没填 Key，点这里打开设置填写，保存后模型会像上面一样排成卡片。</CardContent>
+            </Card>
+          )
+          if (!all.length) return (
+            <Card><CardContent className='py-6 text-center text-sm text-muted-foreground'>模型还没拉到，点右上角「拉取模型」。</CardContent></Card>
+          )
+          return (
+            <>
+              {all.length > 8 && (
+                <div className='relative max-w-sm'>
+                  <Search className='pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground' />
+                  <Input value={apifuliSearch} onChange={(e) => setApifuliSearch(e.target.value)} placeholder={`搜索 ${all.length} 个模型…`} className='h-8 pl-8 text-xs' />
+                </div>
+              )}
+              <div className='grid gap-4 md:grid-cols-2'>
+                {list.map((mid) => {
+                  const active = curProvider === 'apifuli' && String(data.current_model || '') === mid
+                  const selected = !active && (apifuli?.model === mid || apifuliModel === mid)
+                  const curEffort = active ? String(data.current_effort || 'low') : 'low'
+                  const cardBusy = busy.startsWith(`apifuli:${mid}:`)
+                  const sp: any = speedMap.get(mid)
+                  return (
+                    <Card key={mid} onClick={() => void selectApifuli(mid, curEffort)}
+                      className={cn('fm-card-elevated cursor-pointer transition hover:border-primary/60',
+                        active && 'border-primary/75 bg-primary/[0.03] ring-1 ring-primary/40',
+                        selected && 'border-amber-500/50',
+                        busy && !cardBusy && 'opacity-75')}>
+                      <CardHeader className='flex flex-row items-start justify-between pb-3'>
+                        <div className='flex items-center gap-3 min-w-0'>
+                          <div className={cn('flex size-9 shrink-0 items-center justify-center rounded-lg border', active ? 'bg-primary text-primary-foreground' : 'bg-muted')}>
+                            <Cpu className='size-4' />
+                          </div>
+                          <div className='min-w-0'>
+                            <CardTitle className='truncate text-base font-mono'>{mid}</CardTitle>
+                            <CardDescription className='truncate font-mono text-xs'>apifuli · OpenAI 兼容中转</CardDescription>
+                          </div>
+                        </div>
+                        <div className='flex shrink-0 flex-col items-end gap-1'>
+                          {cardBusy ? <Badge className='shrink-0'>切换中…</Badge>
+                            : active ? <Badge className='shrink-0'><Check className='mr-1 size-3' />使用中 · {curEffort}</Badge>
+                            : selected ? <Badge variant='secondary' className='shrink-0'>已选定 · 点击切换</Badge>
+                            : <Badge variant='outline' className='shrink-0 text-muted-foreground'>点击切换 (low)</Badge>}
+                          {sp && (sp.ok
+                            ? <span className={`font-mono text-[11px] ${latCls(sp.ttft_ms)}`}>首字 {sp.ttft_ms ?? '—'}ms（{latLabel(sp.ttft_ms)}）· 总 {sp.total_ms}ms{sp.tested_at ? ` · ${relTime(new Date(Number(sp.tested_at) * 1000).toISOString())}` : ''}</span>
+                            : <span className='max-w-40 truncate text-[11px] text-rose-500' title={sp.error || '失败'}>{sp.error || '测速失败'}</span>)}
+                          {sp?.routed_model && sp.routed_model !== mid && (
+                            <span className='font-mono text-[11px] text-amber-500' title='供应商实际路由到的模型与卡片名不一致'>实际路由 → {sp.routed_model}</span>
+                          )}
+                        </div>
+                      </CardHeader>
+                      <CardContent className='pt-0'>
+                        <div className='flex flex-wrap items-center justify-between gap-2 border-t pt-3'>
+                          <div className='flex items-center gap-2'>
+                            <span className='text-xs text-muted-foreground'>可用强度（点击直切）</span>
+                            <Button type='button' size='sm' variant='outline' className='h-6 px-2 text-[11px]'
+                              disabled={!!apifuliBusy || speedBusyModel === mid}
+                              onClick={(e) => { e.stopPropagation(); void speedApifuli([mid]) }}>
+                              <Zap className='mr-0.5 size-3' />{speedBusyModel === mid ? '测速中…' : '测速'}
+                            </Button>
+                          </div>
+                          <div className='flex flex-wrap items-center gap-1.5'>
+                            {(((apifuli?.model_efforts || {})[mid] as string[]) || apifuli?.default_efforts || ['low', 'medium', 'high', 'xhigh', 'max']).map((ef: string) => {
+                              const picked = active && curEffort === ef
+                              const isBusy = busy === `apifuli:${mid}:${ef}`
+                              return (
+                                <Button key={ef} type='button' size='sm' variant={picked ? 'default' : 'outline'}
+                                  disabled={!!busy || !!apifuliBusy} className='h-7 px-2.5 font-mono text-xs'
+                                  onClick={(e) => { e.stopPropagation(); void selectApifuli(mid, ef) }}>
+                                  {isBusy ? '切换中…' : ef}
+                                </Button>
+                              )
+                            })}
+                          </div>
+                        </div>
+                      </CardContent>
+                    </Card>
+                  )
+                })}
+              </div>
+              {q && !list.length && <p className='text-xs text-muted-foreground'>没有匹配「{apifuliSearch}」的模型。</p>}
+            </>
+          )
+        })()}
+      </section>
+      <section className='space-y-3'>
+        <div className='flex flex-wrap items-center justify-between gap-2 border-b pb-2'>
           <div className='flex items-center gap-2'>
             <h2 className='text-base font-semibold'>生图模型管理</h2>
             <Badge variant='secondary' className='text-[11px]'>主生图：{imgData?.current || '—'}{imgData?.fallback ? ` · 备用：${imgData.fallback}` : ''}</Badge>
@@ -557,7 +860,7 @@ export function ModelsPage() {
 
 /* ── 6. 拟人模式 ── */
 type HlFilter = 'all' | 'enabled' | 'group' | 'private'
-type HlChatItem = { chat_id: string; name: string; kind: 'group' | 'private'; scope: string; memPath: string }
+type HlChatItem = { chat_id: string; name: string; kind: 'group' | 'private'; scope: string; memPath: string; last_at?: string }
 
 export function HumanlikePage() {
   const [chats, setChats] = useState<HlChatItem[]>([])
@@ -568,6 +871,22 @@ export function HumanlikePage() {
   const [busyScope, setBusyScope] = useState('')
   const [loaded, setLoaded] = useState(false)
   const [editor, setEditor] = useState<{ title: string; path: string; content: string; loading: boolean; saving: boolean } | null>(null)
+  const [nightly, setNightly] = useState<any>(null)
+  useEffect(() => { fmGet('/api/v2/models/apifuli/nightly', 20000).then(setNightly).catch(() => {}) }, [])
+  const levelOf = (c: HlChatItem) => scopes.has(c.scope) ? 'full' : scopes.has(c.scope + '#light') ? 'light' : 'off'
+  const setLevel = async (item: HlChatItem, level: 'off' | 'light' | 'full') => {
+    const prev = new Set(scopes); const next = new Set(scopes)
+    next.delete(item.scope); next.delete(item.scope + '#light')
+    if (level === 'full') next.add(item.scope)
+    if (level === 'light') next.add(item.scope + '#light')
+    setScopes(next); setBusyScope(item.scope)
+    try {
+      const r: any = await fmPost('/api/v2/actions/run', { name: 'humanlike_set', scopes: Array.from(next) })
+      if (r?.ok === false) throw new Error(r.error || '保存失败')
+      toast.success(`${item.name}：${level === 'off' ? '已关闭拟人' : level === 'light' ? '轻拟人' : '全拟人'}`)
+    } catch (e: any) { setScopes(prev); toast.error('保存失败：' + e.message) }
+    finally { setBusyScope('') }
+  }
 
   const load = useCallback(async () => {
     const [hl, ch] = await Promise.all([
@@ -591,6 +910,7 @@ export function HumanlikePage() {
           kind,
           scope: `qq:${kind}:${cid}`,
           memPath: `qq/humanlike/${kind}-${cid}.md`,
+          last_at: c.last_at || c.last_message_at || '',
         }
       })
     setChats(items)
@@ -645,20 +965,20 @@ export function HumanlikePage() {
 
   if (!loaded) return <PageSkeleton variant='cards' />
 
-  const enabledCount = chats.filter((c) => scopes.has(c.scope)).length
+  const enabledCount = chats.filter((c) => levelOf(c) !== 'off').length
   const groupCount = chats.filter((c) => c.kind === 'group').length
   const privateCount = chats.filter((c) => c.kind === 'private').length
 
   const visible = chats
     .filter((c) => {
-      if (filter === 'enabled' && !scopes.has(c.scope)) return false
+      if (filter === 'enabled' && levelOf(c) === 'off') return false
       if (filter === 'group' && c.kind !== 'group') return false
       if (filter === 'private' && c.kind !== 'private') return false
       if (!q.trim()) return true
       const kw = q.toLowerCase()
       return c.name.toLowerCase().includes(kw) || c.chat_id.includes(kw) || c.scope.toLowerCase().includes(kw)
     })
-    .sort((a, b) => Number(scopes.has(b.scope)) - Number(scopes.has(a.scope)))
+    .sort((a, b) => Number(levelOf(b) !== 'off') - Number(levelOf(a) !== 'off') || String(b.last_at || '').localeCompare(String(a.last_at || '')))
 
   const filters: { id: HlFilter; label: string; count: number }[] = [
     { id: 'all', label: '全部', count: chats.length },
@@ -668,7 +988,7 @@ export function HumanlikePage() {
   ]
 
   return (
-    <div className='space-y-6'>
+    <div className='space-y-4'>
       <PageHeader
         title='拟人模式'
         desc='开关实时生效（读取 runtime/humanlike/scopes.txt）：开启后启用短句（保留逗号、短句末尾不加句号）、口癖防重、成员风格轻量点缀与主动发言；关闭的群/私聊自动切回清爽分组分条标准助手排版'
@@ -698,40 +1018,44 @@ export function HumanlikePage() {
         </div>
       </div>
 
-      <div className='grid gap-4 md:grid-cols-2'>
-        {visible.map((c) => {
-          const on = scopes.has(c.scope)
-          const pro = proactiveMap[c.scope]
-          return (
-            <Card key={c.scope} className={cn('transition-all', on && 'border-primary ring-1 ring-primary')}>
-              <CardHeader className='flex flex-row items-start justify-between gap-3 pb-3'>
-                <div className='flex items-center gap-3 min-w-0'>
-                  <QQAvatar id={c.chat_id} name={c.name} group={c.kind === 'group'} className='size-10' />
-                  <div className='min-w-0'>
-                    <div className='flex items-center gap-2'>
-                      <CardTitle className='truncate text-base'>{c.name}</CardTitle>
-                      <Badge variant='outline' className='shrink-0 text-[10px] font-normal'>{c.kind === 'private' ? '私聊' : 'QQ 群'}</Badge>
-                    </div>
-                    <CardDescription className='mt-0.5 truncate font-mono text-xs'>{c.scope}</CardDescription>
+      <Card>
+        <CardContent className='divide-y pt-2'>
+          {visible.map((c) => {
+            const level = levelOf(c)
+            const pro = proactiveMap[c.scope]
+            return (
+              <div key={c.scope} className='flex items-center gap-2.5 py-2'>
+                <QQAvatar id={c.chat_id} name={c.name} group={c.kind === 'group'} className='size-8 shrink-0' />
+                <div className='min-w-0 flex-1'>
+                  <div className='flex items-center gap-1.5'>
+                    <span className='truncate text-sm font-medium'>{c.name}</span>
+                    <Badge variant='outline' className='shrink-0 text-[10px] font-normal'>{c.kind === 'private' ? '私聊' : '群'}</Badge>
+                    {level !== 'off' && <Badge className='shrink-0 text-[10px]'>{level === 'light' ? '轻拟人' : '全拟人'}</Badge>}
+                  </div>
+                  <div className='truncate text-[11px] text-muted-foreground'>
+                    {c.last_at ? `最近活跃 ${relTime(c.last_at)}` : c.scope}
+                    {level !== 'off' && pro ? ` · 今日主动配额 ${pro.limit || 20} 条` : ''}
                   </div>
                 </div>
-                <Switch checked={on} disabled={busyScope === c.scope} onCheckedChange={(v) => onToggle(c, v)} />
-              </CardHeader>
-              <CardContent className='pt-0'>
-                <div className='flex items-center justify-between gap-2 border-t pt-3 text-xs'>
-                  <span className='text-muted-foreground'>
-                    {on ? (pro ? `今日主动发言配额 ${pro.limit || 20} 条` : '已开启 · 真人短句与口癖防重') : '未开启（保持标准助手模式）'}
+                {level !== 'off' && (
+                  <span className='inline-flex shrink-0 rounded-md bg-muted p-0.5 text-[11px]'>
+                    {([['light', '轻'], ['full', '全']] as const).map(([lv, label]) => (
+                      <button key={lv} type='button' disabled={busyScope === c.scope} onClick={() => setLevel(c, lv)}
+                        className={cn('rounded px-2 py-1 font-medium', level === lv ? 'bg-background shadow-xs' : 'text-muted-foreground')}>{label}</button>
+                    ))}
                   </span>
-                  <Button variant='ghost' size='sm' className='h-7 px-2 text-xs'
-                    onClick={() => openEditor(`${c.name} · 拟人档案`, c.memPath, `# 拟人档案\n\n## 我手写（模型不覆盖）\n\n`)}>
-                    <FileText className='mr-1 size-3.5' />拟人档案
-                  </Button>
-                </div>
-              </CardContent>
-            </Card>
-          )
-        })}
-      </div>
+                )}
+                <Button variant='ghost' size='sm' className='h-8 shrink-0 px-2 text-xs'
+                  onClick={() => openEditor(`${c.name} · 拟人档案`, c.memPath, `# 拟人档案\n\n## 我手写（模型不覆盖）\n\n`)}>
+                  <FileText className='mr-1 size-3.5' />档案
+                </Button>
+                <Switch checked={level !== 'off'} disabled={busyScope === c.scope}
+                  onCheckedChange={(v) => setLevel(c, v ? 'full' : 'off')} />
+              </div>
+            )
+          })}
+        </CardContent>
+      </Card>
       {!visible.length && <Card><CardContent><Empty>没有匹配的会话</Empty></CardContent></Card>}
 
       <Sheet open={!!editor} onOpenChange={(o) => { if (!o) setEditor(null) }}>
@@ -741,6 +1065,14 @@ export function HumanlikePage() {
             <SheetDescription className='font-mono text-xs'>{editor?.path}</SheetDescription>
           </SheetHeader>
           <div className='mt-4 flex flex-1 flex-col gap-3 overflow-hidden px-4 pb-6'>
+            {nightly?.latest && (
+              <div className='rounded-lg border bg-muted/20 px-3 py-2 text-xs text-muted-foreground'>
+                记忆夜整理：上次 {String(nightly.latest.ran_at || '').replace('T', ' ').slice(0, 16)}
+                {nightly.latest.tasks?.memory
+                  ? ` · 整理 ${nightly.latest.tasks.memory.groups?.length ?? 0} 个群${nightly.latest.tasks.memory.report ? ' · ' + String(nightly.latest.tasks.memory.report).slice(0, 120) : ''}`
+                  : ' · 暂无记忆整理结果'}
+              </div>
+            )}
             {editor?.loading ? <Empty>读取文件中…</Empty> : (
               <Tabs defaultValue='edit' className='flex flex-1 flex-col overflow-hidden'>
                 <div className='flex items-center justify-between gap-2 pb-2'>

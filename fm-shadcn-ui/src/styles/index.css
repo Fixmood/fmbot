@@ -145,7 +145,7 @@ mark.fm-hit { background: color-mix(in oklab, var(--primary) 28%, transparent); 
     overscroll-behavior: contain;
   }
   [data-slot='sheet-content'] {
-    max-width: calc(100vw - 3rem);
+    max-width: calc(100vw - 0.75rem);
   }
   /* 表格横向滚动更顺滑，且不带动整页 */
   [data-slot='table-container'] {
@@ -470,3 +470,33 @@ mark.fm-hit { background: color-mix(in oklab, var(--primary) 28%, transparent); 
   .fm-page-body:not([data-fm-page='models']) input.pr-7 { padding-right: 1.75rem !important; }
   .fm-page-body:not([data-fm-page='models']) input.pr-8 { padding-right: 2rem !important; }
 }
+
+/* fm-testspace: 对话测试台空间利用率（2026-12-12）
+   仅 .fm-skills-play（技能页 playground tab）作用域：压过上方全局
+   卡片 padding-block / tabs 换行 / 页头 actions 整行规则，
+   让聊天区吃满视口；其它 tab 与页面不受影响。 */
+.fm-page-body:not([data-fm-page='models']) .fm-skills-play [data-slot='card'][data-fm-play-status],
+.fm-page-body:not([data-fm-page='models']) .fm-skills-play [data-slot='card'][data-fm-play-controls],
+.fm-page-body:not([data-fm-page='models']) .fm-skills-play [data-slot='card'][data-fm-play-chat] { padding-block: 0; gap: 0; }
+.fm-skills-play [data-slot='card'][data-fm-play-controls] [data-slot='card-header'],
+.fm-skills-play [data-slot='card'][data-fm-play-controls] [data-slot='card-content'],
+.fm-skills-play [data-slot='card'][data-fm-play-chat] [data-slot='card-header'],
+.fm-skills-play [data-slot='card'][data-fm-play-chat] [data-slot='card-content'] { padding-inline: 14px; }
+.fm-page-body:not([data-fm-page='models']) .fm-skills-play [data-slot='badge'] {
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+@media (max-width: 767px) {
+  /* 手机：页头与顶栏重复且只剩刷新按钮，测试台直接隐藏 */
+  .fm-page-body .fm-skills-play .fm-page-header { display: none; }
+  .fm-page-body .fm-skills-play [data-slot='tabs-list'] {
+    flex-wrap: nowrap; overflow-x: auto; height: auto; padding: 2px; gap: 2px;
+  }
+  .fm-page-body .fm-skills-play [data-slot='tabs-trigger'] {
+    flex: 0 0 auto; min-height: 34px; padding: 6px 10px;
+  }
+  .fm-page-body .fm-skills-play [data-slot='card'][data-fm-play-controls] [data-slot='card-content'],
+  .fm-page-body .fm-skills-play [data-slot='card'][data-fm-play-chat] [data-slot='card-header'],
+  .fm-page-body .fm-skills-play [data-slot='card'][data-fm-play-chat] [data-slot='card-content'] { padding-inline: 12px; }
+}
+.fm-page-body .fm-skills-play [data-fm-playground] { align-items: stretch; }
+.fm-page-body:not([data-fm-page='models']) .fm-skills-play [data-fm-play-status] [data-slot='badge'] { max-width: 52vw; justify-content: flex-start; }

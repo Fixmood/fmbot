@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import time
 from urllib.parse import urlencode
 
 from .tools import _http_json
@@ -90,9 +91,10 @@ def repeat_text(cfg, store, room, group, sender, text) -> str:
     return str(result.get("text") or "") if result.get("repeat") else ""
 
 
-async def dispatch_chat_command(command, *, store, cfg, room, chat, is_owner, group, send, recall):
+async def dispatch_chat_command(command, *, store, cfg, room, chat, is_owner, group, send, recall, sender=""):
     action, arg = command
-    if not is_owner:
+    # 「撤回」(single, latest only) is open to everyone; 撤回全部/online/repeat stay owner-only.
+    if not is_owner and not (action == "recall" and arg != "all"):
         await send("此指令仅主人可用。")
         return
     if action in ("online", "repeat") and not group:
@@ -125,9 +127,12 @@ async def dispatch_chat_command(command, *, store, cfg, room, chat, is_owner, gr
         if store.get_kv(f"capability:{room}:recall", "1") == "0":
             await send("当前会话未启用撤回功能。")
             return
-        ids = store.recent_sent(room, arg == "all")
+        # Non-owners may only recall FM replies from their own conversation
+        # thread; the owner is unrestricted. No rate limit.
+        ids = store.recent_sent(room, arg == "all", sender="" if is_owner else str(sender or ""))
         if not ids:
-            message = "最近两分钟内没有可撤回的消息。"
+            message = ("最近两分钟内没有可撤回的消息。" if is_owner
+                       else "最近两分钟内没有你对话里可撤回的消息。")
         else:
             count = 0
             for message_id in ids:

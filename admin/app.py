@@ -15,7 +15,7 @@ import time
 import subprocess
 import tomllib
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -43,7 +43,14 @@ def _fmbot_service_token() -> str:
 
 
 
+_COUNTS_CACHE={}
+
 def _fmbot_req(method: str, path: str, payload: dict | None = None, timeout: float = 15.0) -> dict:
+    import time as _t
+    if method=="GET" and path.split("?")[0] in ("/v1/admin/groups/counts","/v1/admin/overview","/v1/config","/v1/admin/members"):
+        _ent=_COUNTS_CACHE.get(path)
+        if _ent and _t.time()-_ent[0]<(15.0 if "counts" in path or "overview" in path else 60.0):
+            return _ent[1]
     url = FMBOT_URL + path
     hdrs = {"Accept": "application/json"}
     _tok = _fmbot_service_token()
@@ -56,7 +63,10 @@ def _fmbot_req(method: str, path: str, payload: dict | None = None, timeout: flo
     req = Request(url, data=data, headers=hdrs, method=method)
     try:
         with urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8", errors="replace"))
+            _parsed=json.loads(resp.read().decode("utf-8", errors="replace"))
+            if method=="GET" and isinstance(_parsed,dict):
+                _COUNTS_CACHE[path]=(_t.time(),_parsed)
+            return _parsed
     except HTTPError as exc:
         body = exc.read().decode("utf-8", errors="replace")
         try:
@@ -388,7 +398,7 @@ def _onebot_ws_call(action: str, params: dict | None = None, timeout: float = 6.
 
 def _onebot_group_map(force: bool = False) -> dict[str, dict]:
     now = time.time()
-    if not force and _ONEBOT_GROUPS_CACHE["data"] and now - _ONEBOT_GROUPS_CACHE["ts"] < 15.0:
+    if not force and _ONEBOT_GROUPS_CACHE["data"] and now - _ONEBOT_GROUPS_CACHE["ts"] < 300.0:
         return _ONEBOT_GROUPS_CACHE["data"]
     try:
         res = _onebot_ws_call("get_group_list", {}, timeout=5.0)
@@ -434,7 +444,7 @@ def _matrix_leave_room(room_id: str) -> tuple[bool, str]:
 
 def _onebot_friend_map(force: bool = False) -> dict[str, dict]:
     now = time.time()
-    if not force and _ONEBOT_FRIENDS_CACHE["data"] and now - _ONEBOT_FRIENDS_CACHE["ts"] < 15.0:
+    if not force and _ONEBOT_FRIENDS_CACHE["data"] and now - _ONEBOT_FRIENDS_CACHE["ts"] < 300.0:
         return _ONEBOT_FRIENDS_CACHE["data"]
     try:
         res = _onebot_ws_call("get_friend_list", {}, timeout=5.0)
@@ -535,6 +545,11 @@ def record_error(component: str, error: object, actor: str = "system", path: str
         if path:
             item["path"] = path
         state["recent_errors"].append(item)
+        if component == "slow":
+            _slow = [x for x in state["recent_errors"] if x.get("component") == "slow"]
+            if len(_slow) > 50:
+                _drop = set(id(x) for x in _slow[:len(_slow)-50])
+                state["recent_errors"] = [x for x in state["recent_errors"] if id(x) not in _drop]
         state["recent_errors"] = state["recent_errors"][-ERROR_LIMIT:]
         write_state(state)
 
@@ -978,7 +993,7 @@ def _messages_triggered(query, chat, sender, date_from, date_to, kind, has_image
     now = time.time()
     with _TRIGGER_CFG_LOCK:
         hit = _TRIGGER_RESULT_CACHE.get(cache_key)
-        if hit and now - hit[0] < 4:
+        if hit and now - hit[0] < 120:
             all_rows = hit[1]
             page = [dict(r) for r in all_rows[offset:offset + limit]]
             return {"rows": page, "count": len(page), "total": len(all_rows),
@@ -1009,7 +1024,45 @@ def _messages_triggered(query, chat, sender, date_from, date_to, kind, has_image
     w = " WHERE " + " AND ".join(where)
     cols = ("id, platform_key, kind_key, chat_id, sender_id, sender_username, message_id, "
             "reply_to_message_id, mentions, is_bot, body_text, recorded_at, image_urls")
-    rows = v2._query(f"SELECT {cols} FROM chat_log" + w + " ORDER BY id DESC", tuple(params))
+    rows = []
+    if chat and not (query or sender or date_from or date_to):
+        # 直查的旧归档库停在 12-08（新群/新消息全缺，只看触发恒 0）；
+        # 改查 fmbot 实时归档 room_logs（只读挂载 /fmbot-data），分页拉取太慢不用。
+        try:
+            import sqlite3 as _sq
+            conv_keys = [f"qq_group_{chat}", f"qq_priv_{chat}", f"mx_room_{chat}", str(chat)]
+            conn = _sq.connect("file:/fmbot-data/fmbot.db?mode=ro&immutable=1", uri=True, timeout=5)
+            conn.row_factory = _sq.Row
+            try:
+                marks = ",".join("?" * len(conv_keys))
+                sql = (f"SELECT id, conv_key, sender_id, sender_name, content, created_at, image_urls "
+                       f"FROM room_logs WHERE conv_key IN ({marks})")
+                params_live: list = list(conv_keys)
+                if has_images:
+                    sql += " AND image_urls IS NOT NULL AND image_urls != '' AND image_urls != '[]'"
+                sql += " ORDER BY id DESC"
+                for r in conn.execute(sql, params_live):
+                    ck = str(r["conv_key"] or "")
+                    is_priv = ck.startswith("qq_priv_")
+                    rows.append({
+                        "id": r["id"], "platform_key": "PlatformQQ",
+                        "kind_key": "ChatPrivate" if is_priv else "ChatGroup",
+                        "chat_id": str(chat), "sender_id": str(r["sender_id"] or ""),
+                        "sender_username": r["sender_name"] or "",
+                        "message_id": "", "reply_to_message_id": "", "mentions": "",
+                        "is_bot": 1 if str(r["sender_id"] or "") == FM_SELF_ID else 0,
+                        "body_text": r["content"] or "",
+                        "recorded_at": datetime.fromtimestamp(
+                            float(r["created_at"] or 0),
+                            tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S+0000"),
+                        "image_urls": r["image_urls"] or "[]",
+                    })
+            finally:
+                conn.close()
+        except Exception:
+            rows = []
+    if not rows:
+        rows = v2._query(f"SELECT {cols} FROM chat_log" + w + " ORDER BY id DESC", tuple(params))
     # 引用回复 FM：该会话（或全量）FM 自己消息的 message_id 集合
     bot_where = "(is_bot = 1 OR sender_id = ?)"
     bot_params: list = [FM_SELF_ID]
@@ -1021,7 +1074,11 @@ def _messages_triggered(query, chat, sender, date_from, date_to, kind, has_image
         bot_ids.setdefault(str(r.get("chat_id")), set()).add(str(r.get("message_id")))
     cfg_cache: dict[str, tuple[list, bool]] = {}
     triggered_rows = []
+    _markers = ("fm", "赞", "文", "赛", "555", "命名", ".jpg", "@", "fix", "速度", "停止", "存图", "开启", "关闭")
     for row in rows:
+        _body_l = str(row.get("body_text") or "").lower()
+        if str(row.get("kind_key") or "") not in ("ChatPrivate", "ChatDirect") and not any(m in _body_l for m in _markers):
+            continue
         cid = str(row.get("chat_id") or "")
         if str(row.get("kind_key") or "") in ("ChatPrivate", "ChatDirect"):
             words, saved_enabled = [], True
@@ -1048,47 +1105,67 @@ def _messages_triggered(query, chat, sender, date_from, date_to, kind, has_image
 
 
 def _messages_filtered(query, chat, sender, date_from, date_to, kind, has_images, limit, offset, at_fm=False):
-    """组合筛选直查 chat_log（fmbot 接口不支持 sender/日期/类型组合时用）。"""
-    import api_v2 as v2
+    """组合筛选直查 fmbot 实时归档 room_logs（旧 chat_log 停在 12-08 且全表扫描慢）。"""
+    import sqlite3 as _sq
     limit = max(1, min(200, int(limit or 30))); offset = max(0, int(offset or 0))
     where = ["1=1"]; params: list = []
     if query:
-        where.append("(body_text LIKE ? OR sender_username LIKE ? OR sender_id LIKE ?)")
+        where.append("(content LIKE ? OR sender_name LIKE ? OR sender_id LIKE ?)")
         params += [f"%{query}%"] * 3
     if chat:
-        where.append("chat_id = ?"); params.append(str(chat))
+        where.append("conv_key IN (?, ?, ?, ?)")
+        params += [f"qq_group_{chat}", f"qq_priv_{chat}", f"mx_room_{chat}", str(chat)]
     if sender:
-        where.append("(sender_id = ? OR sender_username LIKE ?)")
+        where.append("(sender_id = ? OR sender_name LIKE ?)")
         params += [str(sender), f"%{sender}%"]
     if kind == "private":
-        where.append("kind_key IN ('ChatPrivate','ChatDirect')")
+        where.append("conv_key LIKE 'qq_priv_%'")
     elif kind == "group":
-        where.append("kind_key NOT IN ('ChatPrivate','ChatDirect')")
-    # recorded_at 为 UTC 文本；前端日期按北京时间，换算为 UTC 区间
+        where.append("conv_key NOT LIKE 'qq_priv_%'")
     for val, op, add_day in ((date_from, ">=", 0), (date_to, "<", 1)):
         if val and re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(val)):
             try:
                 dt = datetime.strptime(str(val), "%Y-%m-%d") + timedelta(days=add_day, hours=-8)
-                where.append(f"recorded_at {op} ?")
-                params.append(dt.strftime("%Y-%m-%d %H:%M:%S"))
+                where.append(f"created_at {op} ?")
+                params.append(dt.replace(tzinfo=timezone.utc).timestamp())
             except ValueError:
                 pass
     if has_images:
         where.append("image_urls IS NOT NULL AND image_urls != '' AND image_urls != '[]'")
     if at_fm:
-        where.append("(mentions LIKE ? OR body_text LIKE ? OR body_text LIKE ?)")
-        params += [f"%{FM_SELF_ID}%", f"%[CQ:at,qq={FM_SELF_ID}%", "%@FM%"]
+        where.append("(content LIKE ? OR content LIKE ?)")
+        params += [f"%[CQ:at,qq={FM_SELF_ID}%", "%@FM%"]
     w = " WHERE " + " AND ".join(where)
-    total_rows = v2._query("SELECT COUNT(*) n FROM chat_log" + w, tuple(params))
-    total = int(total_rows[0]["n"]) if total_rows else 0
-    rows = v2._query(
-        "SELECT id, platform_key, kind_key, chat_id, sender_id, sender_username, message_id, reply_to_message_id, mentions, is_bot, body_text, recorded_at, image_urls "
-        "FROM chat_log" + w + " ORDER BY id DESC LIMIT ? OFFSET ?", tuple(params) + (limit, offset))
-    for row in rows:
+    conn = _sq.connect("file:/fmbot-data/fmbot.db?mode=ro&immutable=1", uri=True, timeout=5)
+    conn.row_factory = _sq.Row
+    try:
+        total = int(conn.execute("SELECT COUNT(*) FROM room_logs" + w, tuple(params)).fetchone()[0])
+        raw = conn.execute(
+            "SELECT id, conv_key, sender_id, sender_name, content, created_at, image_urls, message_id "
+            "FROM room_logs" + w + " ORDER BY id DESC LIMIT ? OFFSET ?",
+            tuple(params) + (limit, offset)).fetchall()
+    finally:
+        conn.close()
+    import api_v2 as v2
+    rows = []
+    for r in raw:
+        ck = str(r["conv_key"] or "")
+        is_priv = ck.startswith("qq_priv_")
+        chat_id = ck.rsplit("_", 1)[-1] if ck.startswith(("qq_group_", "qq_priv_")) else ck.removeprefix("mx_room_")
+        row = {"id": r["id"], "platform_key": "PlatformQQ",
+               "kind_key": "ChatPrivate" if is_priv else "ChatGroup",
+               "chat_id": chat_id, "sender_id": str(r["sender_id"] or ""),
+               "sender_username": r["sender_name"] or "",
+               "message_id": str(r["message_id"] or ""), "reply_to_message_id": "", "mentions": "",
+               "is_bot": 1 if str(r["sender_id"] or "") == FM_SELF_ID else 0,
+               "body_text": r["content"] or "",
+               "recorded_at": datetime.fromtimestamp(float(r["created_at"] or 0), tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S+0000"),
+               "image_urls": r["image_urls"] or "[]"}
         try:
             row["images"] = v2._parse_image_urls(row.get("image_urls"))
         except Exception:
             row["images"] = []
+        rows.append(row)
     return {"rows": rows, "count": len(rows), "total": total, "limit": limit, "offset": offset}
 
 
@@ -1196,11 +1273,41 @@ def _recall_archive_load() -> list[dict]:
         return []
 
 
+def _live_recalls() -> list[dict]:
+    """fmbot 实时归档里被标记撤回的行（room_logs.recalled_at>0），原文+归档图片都在。"""
+    import sqlite3
+    try:
+        conn = sqlite3.connect("file:/fmbot-data/fmbot.db?mode=ro&immutable=1", uri=True, timeout=3)
+        try:
+            rows = conn.execute(
+                "SELECT conv_key, sender_id, sender_name, content, created_at, image_urls, message_id, recalled_at "
+                "FROM room_logs WHERE recalled_at>0 ORDER BY recalled_at DESC LIMIT 2000").fetchall()
+        finally:
+            conn.close()
+    except Exception:
+        return []
+    out = []
+    for conv, sid, sname, content, _ts, imgs, mid, rts in rows:
+        try:
+            images = json.loads(imgs or "[]")
+        except Exception:
+            images = []
+        gid = str(conv or "").rsplit("_", 1)[-1]
+        out.append({"message_id": str(mid or ""), "group_id": gid,
+                    "sender_id": str(sid or ""), "sender_name": str(sname or ""),
+                    "text": str(content or ""), "image_urls": images if isinstance(images, list) else [],
+                    "recalled_ts": float(rts or 0), "live": True})
+    return out
+
+
 def _recalls_all() -> list[dict]:
     now = time.time()
     if now - _RECALL_CACHE["ts"] < 15 and _RECALL_CACHE["data"]:
         return _RECALL_CACHE["data"]
     archived = {str(r.get("message_id")): r for r in _recall_archive_load() if r.get("message_id")}
+    for r in _live_recalls():
+        if r.get("message_id"):
+            archived[str(r["message_id"])] = r
     try:
         raw = fetch_domain("/recalls")
         items = raw.get("data") if isinstance(raw, dict) else None
@@ -1294,7 +1401,7 @@ def _recalls_filtered(chat, sender, query, date_from, date_to, limit, offset):
     total = len(rows)
     return {"rows": rows[offset:offset + limit], "count": len(rows[offset:offset + limit]),
             "total": total, "limit": limit, "offset": offset, "recalls_only": True,
-            "note": "撤回归档来自 domain /recalls（上游只保留最近 30 条），后台已落盘累积，越用越全"}
+            "note": "撤回原文来自实时归档标记（新撤回自动落盘，图片已归档可看）；旧记录为历史累积"}
 
 
 # ── 链接标题预览（SSRF 防护 + 缓存）──
@@ -1736,7 +1843,13 @@ def error_stats() -> dict:
     errors = list(read_state().get("recent_errors", []))
     by_component = {}
     daily = {}
+    slow_daily = {}
     for item in errors:
+        if str(item.get("component") or "") == "slow":
+            stamp = float(item.get("at", 0) or 0)
+            day = time.strftime("%Y-%m-%d", time.localtime(stamp)) if stamp else "x"
+            slow_daily[day] = slow_daily.get(day, 0) + 1
+            continue
         component = str(item.get("component") or "system")
         by_component[component] = by_component.get(component, 0) + 1
         stamp = float(item.get("at", 0) or 0)
@@ -1744,7 +1857,7 @@ def error_stats() -> dict:
         daily[day] = daily.get(day, 0) + 1
     now = time.time()
     trend = [{"date": time.strftime("%Y-%m-%d", time.localtime(now - 86400 * i)), "count": daily.get(time.strftime("%Y-%m-%d", time.localtime(now - 86400 * i)), 0)} for i in range(6, -1, -1)]
-    return {"ok": True, "data": {"by_component": [{"name": k, "count": v} for k, v in sorted(by_component.items())], "trend": trend, "items": list(reversed(errors))[:100]}}
+    return {"ok": True, "data": {"by_component": [{"name": k, "count": v} for k, v in sorted(by_component.items())], "trend": trend, "slow_today": slow_daily.get(time.strftime(chr(37)+"Y-"+chr(37)+"m-"+chr(37)+"d"), 0), "items": list(reversed(errors))[:100]}}
 
 
 def model_stats() -> dict:
@@ -2392,7 +2505,7 @@ def _collect_models_quota_uncached(force: bool = False) -> dict:
         pass
     cfg_txt = ""
     try:
-        cfg_txt = Path("/opt/fm-cosmobot/runtime/config.toml").read_text(encoding="utf-8", errors="ignore") if Path("/opt/fm-cosmobot/runtime/config.toml").exists() else ""
+        cfg_txt = Path("/opt/fmbot/legacy-runtime/config.toml").read_text(encoding="utf-8", errors="ignore") if Path("/opt/fmbot/legacy-runtime/config.toml").exists() else ""
         if not cfg_txt and Path("/runtime/config.toml").exists():
             cfg_txt = Path("/runtime/config.toml").read_text(encoding="utf-8", errors="ignore")
     except Exception:
@@ -2614,7 +2727,7 @@ def _collect_image_providers_quota() -> dict:
 def _collect_image_providers_quota_uncached() -> dict:
     import tomllib as _tomllib
 
-    rt_dir = Path("/runtime") if Path("/runtime/config.toml").exists() else Path("/opt/fm-cosmobot/runtime")
+    rt_dir = Path("/runtime") if Path("/runtime/config.toml").exists() else Path("/opt/fmbot/legacy-runtime")
     cfg_p = rt_dir / "config.toml"
     parsed = _tomllib.loads(cfg_p.read_text(encoding="utf-8", errors="ignore")) if cfg_p.exists() else {}
     llm_sec = parsed.get("llm") if isinstance(parsed.get("llm"), dict) else {}
@@ -2720,7 +2833,7 @@ def _collect_tavily_quota(force: bool = False) -> list[dict]:
             return list(fresh_disk)
 
     keys: list[str] = []
-    for p_str in ("/runtime/tavily-keys.json", "/opt/fm-cosmobot/runtime/tavily-keys.json"):
+    for p_str in ("/runtime/tavily-keys.json", "/opt/fmbot/legacy-runtime/tavily-keys.json"):
         p = Path(p_str)
         if p.exists():
             try:
@@ -2732,7 +2845,7 @@ def _collect_tavily_quota(force: bool = False) -> list[dict]:
             except Exception:
                 pass
     if not keys:
-        for p_str in ("/runtime/config.toml", "/opt/fm-cosmobot/runtime/config.toml"):
+        for p_str in ("/runtime/config.toml", "/opt/fmbot/legacy-runtime/config.toml"):
             p = Path(p_str)
             if p.exists():
                 m = _re.search(r'tavily_api_key\s*=\s*"([^"]+)"', p.read_text(encoding="utf-8", errors="ignore"))
@@ -2905,7 +3018,7 @@ def list_admin_sessions(current: dict | None = None) -> dict:
             "from_token": bool(session.get("token_id")),
             "current": bool(current_id and session_id == current_id),
         })
-    items.sort(key=lambda item: item.get("login_at") or 0, reverse=True)
+    items.sort(key=lambda item: (bool(item.get("current")), item.get("login_at") or 0), reverse=True)
     return {
         "sessions": items,
         "count": len(items),
@@ -2919,6 +3032,13 @@ def list_admin_tokens() -> dict:
     """GET /api/v2/tokens：脱敏后的 token 列表（含 is_admin / 过期 / 禁用状态）。"""
     auth = read_auth()
     now = time.time()
+    last_used_by_token: dict[str, float] = {}
+    with LOCK:
+        for sess in SESSIONS.values():
+            tid = str(sess.get("token_id") or "")
+            lt = float(sess.get("login_time") or 0)
+            if tid and lt > last_used_by_token.get(tid, 0):
+                last_used_by_token[tid] = lt
     items = []
     for token in auth.get("tokens", []) or []:
         masked = masked_token(token)
@@ -2940,6 +3060,8 @@ def list_admin_tokens() -> dict:
             "expires_at": expires_value,
             "expires_at_text": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(expires_value)) if expires_value else "",
             "revoked_at_text": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(revoked_value)) if revoked_value else "",
+            "last_used_at": max(float(token.get("last_used_at") or 0), last_used_by_token.get(str(token.get("id")), 0)) or None,
+            "last_used_text": time.strftime("%Y-%m-%d %H:%M", time.localtime(max(float(token.get("last_used_at") or 0), last_used_by_token.get(str(token.get("id")), 0)))) if max(float(token.get("last_used_at") or 0), last_used_by_token.get(str(token.get("id")), 0)) else "",
         })
     items.sort(key=lambda item: float(item.get("created_at") or 0), reverse=True)
     return {
@@ -3182,7 +3304,16 @@ SELFTEST_READONLY_DENY_PROBES: list[tuple[str, str, str]] = [
 
 class Api(BaseHTTPRequestHandler):
     server_version = "FMControl/0.1"
-    timeout = 25
+    protocol_version = "HTTP/1.1"
+    timeout = 30
+
+    def setup(self) -> None:
+        super().setup()
+        try:
+            import socket as _socket
+            self.connection.setsockopt(_socket.IPPROTO_TCP, _socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
 
     def log_message(self, _format: str, *_args: object) -> None:
         return
@@ -3201,6 +3332,7 @@ class Api(BaseHTTPRequestHandler):
         else:
             self.send_response(HTTPStatus.FOUND)
             self.send_header("Location", "/login")
+            self.send_header("Content-Length", "0")
             self.end_headers()
         return False
 
@@ -3282,6 +3414,11 @@ class Api(BaseHTTPRequestHandler):
                     # v3: token 记录可选 is_admin（默认 false，保持既有 token 只读语义）。
                     # 只有 admin 会话创建 token 时才能显式指定；用于夜间自动化写操作。
                     is_admin = bool(token.get("is_admin", False))
+                    token["last_used_at"] = time.time()
+                    try:
+                        write_auth(auth)
+                    except Exception:
+                        pass
                     break
         else:
             self.send_error_json(HTTPStatus.BAD_REQUEST, "不支持的登录方式。")
@@ -3384,19 +3521,34 @@ class Api(BaseHTTPRequestHandler):
         record_audit("change_password", "auth", session["username"], session["username"])
         self.send_json(HTTPStatus.OK, {"ok": True})
 
+    def _maybe_gzip(self, body: bytes, content_type: str) -> tuple[bytes, str]:
+        if len(body) >= 1024 and "gzip" in str(self.headers.get("Accept-Encoding") or "").lower() and (
+            content_type.startswith(("application/json", "text/", "application/javascript", "image/svg"))
+        ):
+            return gzip.compress(body, 6), "gzip"
+        return body, ""
+
     def send_json(self, status: int, payload: object) -> None:
         encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        encoded, encoding = self._maybe_gzip(encoded, "application/json")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
+        if encoding:
+            self.send_header("Content-Encoding", encoding)
+            self.send_header("Vary", "Accept-Encoding")
         self.send_header("Content-Length", str(len(encoded)))
         self.end_headers()
         self.wfile.write(encoded)
 
     def send_bytes(self, status: int, payload: bytes, content_type: str) -> None:
+        payload, encoding = self._maybe_gzip(payload, content_type)
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Cache-Control", "no-store")
+        if encoding:
+            self.send_header("Content-Encoding", encoding)
+            self.send_header("Vary", "Accept-Encoding")
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)
@@ -3721,6 +3873,15 @@ class Api(BaseHTTPRequestHandler):
                     arg("limit", "50"), arg("offset", "0"), arg("chat"), arg("sender"), arg("q"),
                     arg("future").lower() in {"1", "true", "yes", "on"},
                 )
+                if isinstance(data, dict):
+                    data["system_timers"] = [
+                        {"name": "群日报 AI 话题总结", "cron": "每天 23:59", "note": "自动生成存档，打开日报页直接看"},
+                        {"name": "赛文同步", "cron": "每天 00:05", "note": "文库服务同步当日赛文"},
+                        {"name": "群日报数据汇总", "cron": "每天 00:30", "note": "汇总昨日数据"},
+                        {"name": "记忆蒸馏", "cron": "每天 03:30", "note": "夜间整理记忆"},
+                        {"name": "免费算力夜间任务", "cron": "每天 03:40", "note": "记忆/诊断/质检/代码审查等"},
+                        {"name": "QQ 空间自动说说", "cron": "早起/午饭/傍晚/睡前各 1 条", "note": "每天硬上限 4 条"},
+                    ]
             elif route == "scheduled/cancel":
                 if self.command != "POST":
                     method_not_allowed("POST")
@@ -3779,11 +3940,17 @@ class Api(BaseHTTPRequestHandler):
                             "goals": (f_g.result().get("goals") or []),
                             "approvals": (f_a.result().get("approvals") or []),
                             "traces": (f_t.result().get("traces") or []),
+                            "traces_total": (f_t.result().get("total") or 0),
+                            "trace_stats": (f_t.result().get("stats") or {}),
                             "humanlike_scopes": (f_hl.result().get("scopes") or []),
                             "reflections": (f_rf.result().get("reflections") or []),
                             "social_events": (f_soc.result().get("events") or []),
                             "social_pending": (f_soc.result().get("pending") or 0),
                         }
+                elif sub == "traces" and self.command == "GET":
+                    _lim = max(1, min(200, _int_arg(arg("limit", "100"), 100)))
+                    _off = max(0, _int_arg(arg("offset", "0"), 0))
+                    data = _fmbot_req("GET", f"/v1/traces?limit={_lim}&offset={_off}", None, 6.0)
                 elif sub == "social" and self.command == "GET":
                     data = _fmbot_req("GET", "/v1/social?limit=" + (arg("limit", "100") or "100") + ("&status=" + arg("status") if arg("status") else ""), None, 6.0)
                 else:
@@ -3843,6 +4010,15 @@ class Api(BaseHTTPRequestHandler):
                     data = _enrich_message_rows(v5.decode_message_rows(_recalls_filtered(
                         arg("chat"), arg("sender"), arg("q"), arg("date_from"), arg("date_to"),
                         _msg_limit, _msg_offset)))
+                elif arg("around_ts"):
+                    _ctx_q = urlencode({
+                        "chat": arg("chat"), "ts": arg("around_ts"),
+                        "sender": arg("sender"), "prompt": arg("prompt")[:200],
+                        "span": _int_arg(arg("span", "25"), 25),
+                        "duration_ms": _int_arg(arg("duration_ms", "0"), 0),
+                    })
+                    data = _enrich_message_rows(v5.decode_message_rows(
+                        _fmbot_req("GET", "/v1/admin/messages/context?" + _ctx_q, None, 6.0)))
                 elif arg("around"):
                     data = _enrich_message_rows(v5.decode_message_rows(
                         _messages_context(arg("around"), _int_arg(arg("span", "25"), 25))))
@@ -3986,6 +4162,31 @@ class Api(BaseHTTPRequestHandler):
                                 "whitelist": {"enabled": _g2 in _act2, "writable": True},
                                 "image_stash": {"enabled": bool(_stash2.get(_g2, True)), "writable": True},
                             }
+                # 今日消息/最近活跃/FM今日回复（实时归档 room_logs）
+                try:
+                    import sqlite3 as _sq3
+                    _conn = _sq3.connect("file:/fmbot-data/fmbot.db?mode=ro&immutable=1", uri=True, timeout=3)
+                    _day_start = datetime.now(timezone(timedelta(hours=8))).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+                    _stats = {}
+                    for _conv, _today, _last, _fm in _conn.execute(
+                            "SELECT conv_key, SUM(CASE WHEN created_at>=? THEN 1 ELSE 0 END), MAX(created_at), "
+                            "SUM(CASE WHEN created_at>=? AND sender_name='FM' THEN 1 ELSE 0 END) "
+                            "FROM room_logs GROUP BY conv_key", (_day_start, _day_start)):
+                        _stats[str(_conv)] = (int(_today or 0), float(_last or 0), int(_fm or 0))
+                    _conn.close()
+                except Exception:
+                    _stats = {}
+                for _it in enriched:
+                    _gid = str(_it.get("group_id") or "")
+                    _keys = [f"qq_group_{_gid}", f"qq_priv_{_gid}", f"mx_room_{_gid}", _gid]
+                    _hit = next((_stats[k] for k in _keys if k in _stats), None)
+                    if _hit:
+                        _it["today_messages"], _last_ts, _it["fm_replies_today"] = _hit
+                        _it["last_at"] = datetime.fromtimestamp(_last_ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if _last_ts else ""
+                    if _it.get("platform") == "matrix" and (not _it.get("name") or _it.get("name") == _gid):
+                        _it["name"] = "MX魔然" if _gid.startswith("!juVz") else f"Matrix 房间 ·{_gid[-6:]}"
+                        _it["group_name"] = _it["name"]
+                enriched.sort(key=lambda x: (str(x.get("last_at") or ""), int(x.get("today_messages") or 0)), reverse=True)
                 data = {
                     **raw,
                     "items": enriched,
@@ -4390,6 +4591,40 @@ class Api(BaseHTTPRequestHandler):
             # ── v3: 模型（C）────────────────────────────────────────────
             elif route == "models":
                 data = v2.models_overview(fetch_rpc)
+            elif route == "models/apifuli":
+                if self.command == "POST":
+                    if not self.require_admin():
+                        return
+                    payload = self.read_json()
+                    if not isinstance(payload, dict):
+                        raise v2.ApiError("请求体必须是 JSON 对象")
+                    data = v2.apifuli_save(payload.get("api_key"), payload.get("model"))
+                    record_audit("save", "model", "apifuli", actor)
+                elif self.command == "GET":
+                    data = v2.apifuli_status(fetch_models=arg("models").lower() in {"1", "true", "yes"})
+                else:
+                    method_not_allowed("GET, POST")
+                    return
+            elif route == "models/apifuli/speedtest":
+                if self.command != "POST":
+                    method_not_allowed("POST")
+                    return
+                if not self.require_admin():
+                    return
+                payload = self.read_json()
+                data = v2.apifuli_speedtest((payload or {}).get("models") if isinstance(payload, dict) else None)
+            elif route == "models/apifuli/nightly":
+                if self.command == "POST":
+                    if not self.require_admin():
+                        return
+                    payload = self.read_json()
+                    data = v2.apifuli_nightly_update(payload if isinstance(payload, dict) else {})
+                    record_audit("update", "model", "apifuli-nightly", actor)
+                elif self.command == "GET":
+                    data = v2.apifuli_nightly_status()
+                else:
+                    method_not_allowed("GET, POST")
+                    return
             elif route == "models/switch":
                 if self.command != "POST":
                     method_not_allowed("POST")
@@ -4501,8 +4736,10 @@ class Api(BaseHTTPRequestHandler):
                     data = v2.backup_create_bot(actor)
                 elif database == "domain":
                     data = v2.backup_create_domain(actor)
+                elif database == "all":
+                    data = v2.backup_create_all(actor)
                 else:
-                    raise v2.ApiError("db 只支持 bot / domain", 400)
+                    raise v2.ApiError("db 只支持 bot / domain / all", 400)
                 record_audit("backup", database, str(data.get("file") or ""), actor)
             # ── v3: 日志流 SSE（H）─────────────────────────────────────
             elif route == "logs/stream":
@@ -4852,7 +5089,7 @@ class Api(BaseHTTPRequestHandler):
             # ══ v4: B. 内容管理（代理 fm-domain + TTL 缓存）════════════════
             elif route == "library":
                 data = v4.library_list(fetch_domain, arg("limit", "20"), arg("offset", "0"),
-                                       arg("q"), arg("difficulty"), arg("group_id"))
+                                       arg("q"), arg("difficulty"), arg("group_id"), arg("category"))
             elif route == "library/text":
                 data = v4.library_text(fetch_domain, arg("id"))
             elif route == "contests":
@@ -5184,6 +5421,28 @@ class Api(BaseHTTPRequestHandler):
                 record_audit("restart", "qq",
                              "%s%s" % (payload.get("target") or "-",
                                        ":dry-run" if data.get("dry_run") else ""), actor)
+            elif route == "config/hot":
+                if self.command == "POST":
+                    payload = self.read_json()
+                    if not isinstance(payload, dict):
+                        raise v2.ApiError("请求体必须是 JSON 对象")
+                    patch = {k: payload[k] for k in ("reply_prefix", "trigger_sensitivity", "reply_timeout_sec", "log_level") if k in payload}
+                    data = _fmbot_req("POST", "/v1/hot-config", patch, 8.0)
+                    if "nightly_enabled" in payload:
+                        on = bool(payload["nightly_enabled"])
+                        sw = {k: on for k in ("memory", "compress", "diagnose", "qc", "code_review", "image_tag", "scout_audit", "daily_copy", "search_compress")}
+                        sw["typing_gen"] = False
+                        v2.apifuli_nightly_update({"switches": sw})
+                    record_audit("set", "hot-config", ",".join(sorted(payload.keys())), actor)
+                    data = {"ok": True, "config": (data or {}).get("config") or {},
+                            "nightly_enabled": any(v for k, v in v2.apifuli_nightly_status().get("switches", {}).items() if k != "typing_gen")}
+                elif self.command == "GET":
+                    fb = _fmbot_req("GET", "/v1/hot-config", None, 8.0)
+                    data = {"ok": True, "config": (fb or {}).get("config") or {},
+                            "nightly_enabled": any(v for k, v in v2.apifuli_nightly_status().get("switches", {}).items() if k != "typing_gen")}
+                else:
+                    method_not_allowed("GET, POST")
+                    return
             # ══ v4.2: 回复前缀开关（/runtime/reply-prefix.txt）══════════════
             elif route == "prefix":
                 if self.command == "POST":
@@ -5341,7 +5600,7 @@ class Api(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Accel-Buffering", "no")
-        self.send_header("Connection", "keep-alive")
+        self.send_header("Connection", "close")
         self.end_headers()
         deadline = time.time() + duration
         first = True
@@ -6030,6 +6289,15 @@ class Api(BaseHTTPRequestHandler):
         if (candidate != static_root and static_root not in candidate.parents) or not candidate.is_file():
             self.send_error_json(HTTPStatus.NOT_FOUND, "页面不存在。")
             return
+        _stat = candidate.stat()
+        _etag = '"%x-%x"' % (_stat.st_mtime_ns, _stat.st_size)
+        if str(self.headers.get("If-None-Match") or "") == _etag and candidate.suffix.lower() != ".html" and candidate.name != "version.json":
+            self.send_response(HTTPStatus.NOT_MODIFIED)
+            self.send_header("ETag", _etag)
+            self.send_header("Cache-Control", "public, max-age=31536000, immutable" if candidate.parent.name == "fm-assets" else "public, max-age=86400")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         body = candidate.read_bytes()
         content_types = {
             ".html": "text/html; charset=utf-8",
@@ -6072,8 +6340,12 @@ class Api(BaseHTTPRequestHandler):
             self.send_header("Expires", "0")
         elif candidate.parent.name == "fm-assets":
             self.send_header("Cache-Control", "public, max-age=31536000, immutable")
+        elif candidate.parent.name == "images":
+            self.send_header("Cache-Control", "public, max-age=604800")
         else:
-            self.send_header("Cache-Control", "no-store")
+            self.send_header("Cache-Control", "public, max-age=86400")
+        if candidate.suffix.lower() != ".html" and candidate.name != "version.json":
+            self.send_header("ETag", _etag)
         if encoding:
             self.send_header("Content-Encoding", encoding)
             self.send_header("Vary", "Accept-Encoding")
@@ -6106,10 +6378,97 @@ class Api(BaseHTTPRequestHandler):
             self.send_error(HTTPStatus.NOT_FOUND)
 
 
+def _digest_auto_loop() -> None:
+    """每天 23:59（Asia/Shanghai）自动生成当日 AI 话题存档，打开日报直接看。"""
+    state_path = STATE_PATH.parent / "digest-auto.json"
+    while True:
+        try:
+            now = datetime.now(timezone(timedelta(hours=8)))
+            done = {}
+            try:
+                done = json.loads(state_path.read_text(encoding="utf-8"))
+            except Exception:
+                done = {}
+            target = None
+            if (now.hour, now.minute) >= (23, 59):
+                target = now.strftime("%Y-%m-%d")
+            elif now.hour == 0 and now.minute <= 30:
+                target = (now - timedelta(days=1)).strftime("%Y-%m-%d")
+            if target and done.get("date") != target:
+                data = proxy_domain_post("/reports/daily/digest", {"date": target}, timeout=120)
+                if not (isinstance(data, dict) and data.get("ok") is False):
+                    done = {"date": target, "at": now.isoformat()}
+                    tmp = state_path.with_suffix(".json.tmp")
+                    tmp.write_text(json.dumps(done, ensure_ascii=False), encoding="utf-8")
+                    tmp.replace(state_path)
+                    print(f"[digest-auto] generated {target}", flush=True)
+        except Exception as exc:
+            print(f"[digest-auto] {type(exc).__name__}: {exc}", flush=True)
+        try:
+            _feed_nightly_experience()
+        except Exception as exc:
+            print(f"[forge-feed] {type(exc).__name__}: {exc}", flush=True)
+        time.sleep(45)
+
+
+def _feed_nightly_experience() -> None:
+    """自诊断/质检夜间报告自动喂经验池（按 ran_at 去重，只喂新一轮）。"""
+    nightly_path = STATE_PATH.parent / "apifuli-nightly.json"
+    fed_path = STATE_PATH.parent / "forge-fed.json"
+    try:
+        nightly = json.loads(nightly_path.read_text(encoding="utf-8"))
+    except Exception:
+        return
+    latest = nightly.get("latest") or {}
+    ran_at = str(latest.get("ran_at") or "")
+    if not ran_at:
+        return
+    try:
+        fed = json.loads(fed_path.read_text(encoding="utf-8"))
+    except Exception:
+        fed = {}
+    if fed.get("ran_at") == ran_at:
+        return
+    tasks = latest.get("tasks") or {}
+    lessons = []
+    def _extract(key: str, report: str) -> str:
+        # Feed the actionable tail, not the scoring rubric / table head.
+        if key == "qc":
+            for marker in ("最该改", "平均分", "主要问题"):
+                idx = report.rfind(marker)
+                if idx >= 0:
+                    return report[idx:idx + 420]
+            return report[-420:]
+        lines = [ln.strip("- ").strip() for ln in report.splitlines()
+                 if any(k in ln for k in ("检查", "优先", "设置", "排查", "失败", "慢"))]
+        return "；".join(lines[:3])[:420] or report[:420]
+    for key, cat, label in (("diagnose", "auto_diag", "夜间自诊断"), ("qc", "auto_qc", "回复质检"),
+                            ("code_review", "code_review", "代码夜审")):
+        report = str((tasks.get(key) or {}).get("report") or "").strip()
+        if report and "无明显问题" not in report and "跳过夜审" not in report:
+            lessons.append((cat, f"{label}（{ran_at[:10]}）：{_extract(key, report)}"))
+    if not lessons:
+        return
+    ok = True
+    for cat, lesson in lessons:
+        try:
+            res = _fmbot_req("POST", "/v1/reflections", {"lesson": lesson, "category": cat}, 10.0)
+            if isinstance(res, dict) and res.get("ok") is False:
+                ok = False
+        except Exception:
+            ok = False
+    if ok:
+        tmp = fed_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps({"ran_at": ran_at, "count": len(lessons)}, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(fed_path)
+        print(f"[forge-feed] fed {len(lessons)} lessons from {ran_at}", flush=True)
+
+
 def main() -> None:
     host = os.environ.get("FM_ADMIN_HOST", "127.0.0.1")
     port = int(os.environ.get("FM_ADMIN_PORT", "8090"))
     read_auth()
+    threading.Thread(target=_digest_auto_loop, daemon=True, name="digest-auto").start()
     print(f"FM Control Center listening on http://{host}:{port}", flush=True)
     srv = ThreadingHTTPServer((host, port), Api)
     srv.daemon_threads = True

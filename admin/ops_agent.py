@@ -73,7 +73,7 @@ HEALTH_FILE = BASE / "health.jsonl"
 CONTAINER_NAME = os.environ.get("FM_OPS_CONTAINER", "fm-cosmobot")
 IMAGE_REPO = "fm-cosmobot"
 DOMAIN_DB = os.environ.get("FM_OPS_DOMAIN_DB", "/opt/fm-domain/data/fm-domain.sqlite3")
-CONFIG_PATH = os.environ.get("FM_OPS_CONFIG", "/opt/fm-cosmobot/runtime/config.toml")
+CONFIG_PATH = os.environ.get("FM_OPS_CONFIG", "/opt/fmbot/legacy-runtime/config.toml")
 # ── QQ 登录链路（snowluma 桌面 QQ → OneBot WS 3001 → bot）──
 SNOWLUMA_CONTAINER = os.environ.get("FM_OPS_SNOWLUMA", "fm-snowluma")
 QQ_DATA_DIR = BASE / "qq"
@@ -93,9 +93,9 @@ SNOWLUMA_SCREEN_SIZE = os.environ.get("FM_OPS_SNOWLUMA_SCREEN", "1920x1080")
 # v2：运维监控页一次看这三个容器
 STATS_CONTAINERS = tuple(
     name.strip() for name in os.environ.get("FM_OPS_STATS_CONTAINERS",
-                                            "fm-cosmobot,fm-domain,fm-admin").split(",")
+                                            "fm-admin,fm-domain,fm-https,fm-mihomo,fm-snowluma").split(",")
     if name.strip())
-HEALTH_CONTAINERS = tuple(dict.fromkeys(("fm-cosmobot", "fm-domain", "fm-admin") + STATS_CONTAINERS))
+HEALTH_CONTAINERS = tuple(dict.fromkeys(("fm-admin", "fm-domain", "fm-https", "fm-mihomo", "fm-snowluma") + STATS_CONTAINERS))
 MAX_QUEUE_FILES = 50
 REQUEST_MAX_AGE_SECONDS = 600
 LOG_TAIL_MAX = 2000

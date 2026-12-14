@@ -3808,7 +3808,10 @@ def library_stats(db: sqlite3.Connection) -> dict:
     }
     totals = db.execute("SELECT COUNT(*) AS texts,COALESCE(SUM(char_count),0) AS chars FROM library_texts").fetchone()
     active = sum(
-        db.execute(f"SELECT COUNT(*) FROM {table} WHERE status='active'").fetchone()[0]
+        db.execute(
+            f"SELECT COUNT(*) FROM {table} WHERE status='active' AND updated_at>=?",
+            (time.time() - 2 * 3600,),
+        ).fetchone()[0]
         for table in ("library_sessions", "single_sessions")
     )
     ranked = sum(difficulties.values())
@@ -7461,6 +7464,75 @@ def _extract_json_block(raw_text: str) -> dict:
     return json.loads(txt)
 
 
+
+# ── apifuli daily_copy：群日报文案优先走 apifuli，失败回退原 agy 链 ──
+# 开关：apifuli-nightly-switches.json 的 daily_copy 键，缺文件/缺键默认开。
+# 容器内经只读挂载 /fm-admin-data 读 fm-admin 的 apifuli.json 与开关文件（单一数据源）。
+_APIFULI_DAILY_CFG_CANDIDATES = [
+    os.environ.get("APIFULI_CFG_FILE", ""),
+    "/fm-admin-data/apifuli.json",
+    "/opt/fm-admin/data/apifuli.json",
+    "/data/apifuli.json",
+]
+_APIFULI_DAILY_SW_CANDIDATES = [
+    os.environ.get("APIFULI_NIGHTLY_SWITCHES_FILE", ""),
+    "/fm-admin-data/apifuli-nightly-switches.json",
+    "/opt/fm-admin/data/apifuli-nightly-switches.json",
+    "/data/apifuli-nightly-switches.json",
+]
+_APIFULI_DAILY_BASE = os.environ.get("FM_APIFULI_BASE", "https://apifuli.com/v1").rstrip("/")
+_APIFULI_DAILY_MODEL = "gpt-6.3-astra"
+
+
+def _apifuli_daily_copy_enabled() -> bool:
+    for cand in _APIFULI_DAILY_SW_CANDIDATES:
+        if not cand:
+            continue
+        try:
+            sw = json.loads(Path(cand).read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if isinstance(sw, dict) and "daily_copy" in sw:
+            return bool(sw["daily_copy"])
+        return True
+    return True
+
+
+def _apifuli_daily_copy_chat(prompt: str, timeout_s: float = 35.0) -> str:
+    if not _apifuli_daily_copy_enabled():
+        raise RuntimeError("daily_copy switch off")
+    key = ""
+    for cand in _APIFULI_DAILY_CFG_CANDIDATES:
+        if not cand:
+            continue
+        try:
+            cfg = json.loads(Path(cand).read_text(encoding="utf-8"))
+            key = str((cfg or {}).get("api_key") or "").strip()
+        except Exception:
+            key = ""
+        if key:
+            break
+    if not key:
+        raise RuntimeError("apifuli api_key missing")
+    body = json.dumps({
+        "model": _APIFULI_DAILY_MODEL,
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": 0.2,
+        "reasoning_effort": "low",
+        "stream": False,
+    }, ensure_ascii=False).encode("utf-8")
+    req = Request(
+        _APIFULI_DAILY_BASE + "/chat/completions", data=body,
+        headers={"Content-Type": "application/json", "Authorization": "Bearer " + key},
+        method="POST")
+    with urlopen(req, timeout=timeout_s) as resp:
+        data = json.loads(resp.read().decode("utf-8", "ignore"))
+    content = str((((data.get("choices") or [{}])[0].get("message") or {}).get("content")) or "").strip()
+    if not content:
+        raise RuntimeError("apifuli empty content")
+    return content
+
+
 def _summarize_group_day_ai(group_name: str, date_text: str, msg_lines: list[str]) -> tuple[dict, str]:
     import urllib.request as _ur
     prompt = (
@@ -7471,6 +7543,22 @@ def _summarize_group_day_ai(group_name: str, date_text: str, msg_lines: list[str
         "2. 禁止编造群里没提到的用户名或事件。\n\n"
         "群聊记录如下：\n" + "\n".join(msg_lines)
     )
+    def _parse_digest(content: str) -> dict:
+        parsed = _extract_json_block(content)
+        return {
+            "summary": str(parsed.get("summary") or "").strip()[:400],
+            "topics": [str(x).strip()[:60] for x in (parsed.get("topics") or []) if str(x).strip()][:6],
+            "pending": [str(x).strip()[:80] for x in (parsed.get("pending") or []) if str(x).strip()][:4],
+        }
+
+    try:
+        _res = _parse_digest(_apifuli_daily_copy_chat(prompt))
+        if _res.get("summary"):
+            print("[daily-digest] via apifuli gpt-6.3-astra", flush=True)
+            return _res, "apifuli/gpt-6.3-astra"
+        print("[daily-digest] apifuli empty summary, fallback to agy", flush=True)
+    except Exception as exc:
+        print(f"[daily-digest] apifuli failed ({type(exc).__name__}: {exc}), fallback to agy", flush=True)
     body = json.dumps({
         "model": "gemini-4-hydrogen-low",
         "messages": [{"role": "user", "content": prompt}],
@@ -7486,12 +7574,7 @@ def _summarize_group_day_ai(group_name: str, date_text: str, msg_lines: list[str
         data = json.loads(resp.read().decode("utf-8", "ignore"))
     content = (((data.get("choices") or [{}])[0].get("message") or {}).get("content")) or ""
     model_used = str(data.get("model") or "gemini-4-hydrogen-low")
-    parsed = _extract_json_block(content)
-    return {
-        "summary": str(parsed.get("summary") or "").strip()[:400],
-        "topics": [str(x).strip()[:60] for x in (parsed.get("topics") or []) if str(x).strip()][:6],
-        "pending": [str(x).strip()[:80] for x in (parsed.get("pending") or []) if str(x).strip()][:4],
-    }, model_used
+    return _parse_digest(content), model_used
 
 
 def daily_digest_generate(db: sqlite3.Connection, payload: dict) -> dict:

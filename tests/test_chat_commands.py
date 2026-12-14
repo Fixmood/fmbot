@@ -439,3 +439,62 @@ def test_status_command_reports_only_sender_or_owner_scope(tmp_path, monkeypatch
         asyncio.run(issue(20001, "任务进度"))
     assert "读取文件" in sent[0] and "查询文库" not in sent[0]
     assert "读取文件" in sent[1] and "查询文库" in sent[1]
+
+
+def test_recall_open_to_everyone_but_all_stays_owner(tmp_path, monkeypatch):
+    ob, _ = make_clients(tmp_path)
+    store = ob.react.store
+    replies, transport = [], []
+
+    async def send_chunks(kind, target, chunks):
+        replies.extend(chunks)
+
+    async def send_action(action, params):
+        transport.append((action, params))
+        return {"status": "ok"}
+
+    monkeypatch.setattr(ob, "_send_reply_chunks", send_chunks)
+    monkeypatch.setattr(ob, "send_action", send_action)
+    monkeypatch.setattr(onebot, "report_domain_event", lambda *args: None)
+
+    async def issue(text, sender):
+        event = qq_event(text, sender)
+        ok, body, owner, images = ob._should_handle(event)
+        assert ok, text
+        await ob._dispatch(event, body, owner, images)
+        return replies[-1] if replies else ""
+
+    async def exercise():
+        # Attribute FM replies to conversation threads: 61->20003, 62/64->20002.
+        with store._conn() as db:
+            db.execute("INSERT INTO chat_threads VALUES(?,?,?,?)", ("thread:a", "qq_group_90001", "20002", 0))
+            db.execute("INSERT INTO chat_threads VALUES(?,?,?,?)", ("thread:b", "qq_group_90001", "20003", 0))
+            db.executemany("INSERT INTO sent_threads VALUES(?,?,?)", [
+                ("qq_group_90001", "61", "thread:b"),
+                ("qq_group_90001", "62", "thread:a"),
+                ("qq_group_90001", "64", "thread:a"),
+            ])
+        store.record_sent("qq_group_90001", "61")
+        store.record_sent("qq_group_90001", "62")
+        store.record_sent("qq_group_90001", "64")
+        # non-owner recalls only own conversation's latest, no rate limit
+        assert "已撤回 1 条" in await issue("撤回", sender=20002)
+        assert transport == [("delete_msg", {"message_id": 64})]
+        assert "已撤回 1 条" in await issue("撤回", sender=20002)
+        assert transport[-1] == ("delete_msg", {"message_id": 62})
+        # own thread exhausted: cannot touch 20003's reply
+        assert "没有你对话里可撤回" in await issue("撤回", sender=20002)
+        assert len(transport) == 2
+        # the other person recalls their own
+        assert "已撤回 1 条" in await issue("[CQ:at,qq=10000] 撤回", sender=20003)
+        assert transport[-1] == ("delete_msg", {"message_id": 61})
+        # recall-all and online stay owner-only
+        store.record_sent("qq_group_90001", "63")
+        assert "仅主人" in await issue("撤回全部", sender=20004)
+        assert "仅主人" in await issue("FM下线", sender=20004)
+        assert store.recent_sent("qq_group_90001", True) == ["63"]
+        # @ someone else + 撤回 must not trigger at all
+        event = qq_event("[CQ:at,qq=20009] 撤回", sender=20002)
+        assert not ob._should_handle(event)[0]
+
+    asyncio.run(exercise())

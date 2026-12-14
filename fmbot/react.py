@@ -40,6 +40,11 @@ _INTENT_TOOLS = (
     (r"名片赞|点赞|发(?:一条)?说说|qq空间|qzone", {"qq_like_max", "qzone_read", "qzone_publish", "qzone_interact"}),
     (r"记住|记忆|聊天记录|知识库|谁说过|以前.*说|人设|回复风格", {"chat_search", "chat_log", "memory_search", "memory_save", "sender_memory", "chat_memory", "chat_persona", "member_style"}),
     (r"盯梢|长期目标|巡检", {"goal_list", "goal_add", "goal_complete"}),
+    (r"天气|气温|下雨|新闻|热搜|股价|汇率|油价|最新|今天.*(?:发生|什么事)|现在几点|日期", {"web_search"}),
+    (r"提醒我|定时|闹钟|到点|每天.*(?:发|提醒)|日程|待办", {"schedule", "goal_list", "goal_add"}),
+    (r"群成员|群里.*谁|成员列表|好友列表|这个人是谁", {"qq_group_members", "qq_member_info"}),
+    (r"表情包|发.*(?:文件|图片|图)给|甩.*图", {"meme_pick", "send_file"}),
+    (r"转发|转告|带句话|告诉.*群", {"relay_message"}),
     (r"后台|概览|日报|待审|审批|运维|置顶|免打扰|审计|服务状态|磁盘", {"admin_status"}),
     (r"造.*工具|自造|升级.*技能|自我改进", {"forge_skill", "improve_skill", "self_improve", "list_custom_skills", "run_python"}),
 )
@@ -47,16 +52,18 @@ _CONTEXT_TOOLS = {"chat_log", "chat_search", "memory_search", "qq_member_info", 
 
 
 def select_tool_schemas(text: str, schemas: list[dict], *, has_images: bool = False,
-                        tags: tuple[str, ...] = (), thread_scoped: bool = False) -> list[dict]:
+                        tags: tuple[str, ...] = (), thread_scoped: bool = False,
+                        keep_names: set[str] | None = None) -> list[dict]:
     if not has_images and _SMALL_TALK.fullmatch(text.strip()):
         return []
     selected = set().union(*(TAG_TOOLS.get(tag, set()) for tag in tags))
     for pattern, names in _INTENT_TOOLS:
         if re.search(pattern, text, re.IGNORECASE):
             selected.update(names)
-    if not selected and not thread_scoped and not has_images:
-        return schemas
-    return [schema for schema in schemas if schema["function"]["name"] in selected | _CONTEXT_TOOLS | {"tool_enable"}]
+    # Default subset: sending all 51 schemas every turn cost ~0.9s model time
+    # (measured A/B 2026-12-14). Intent hits expand above; anything else the
+    # model can pull in mid-run via tool_enable tags.
+    return [schema for schema in schemas if schema["function"]["name"] in selected | _CONTEXT_TOOLS | {"tool_enable"} | (keep_names or set())]
 
 
 _AGENT_RUN_TIMEOUT_SECONDS = 30 * 60
@@ -185,7 +192,20 @@ class ReactEngine:
                         "[近期房间/群内聊天旁听记录（按时间先后，供理解群友刚才在讨论什么，如需更早记录可调 chat_log 工具）]\n"
                         + "\n".join(r_lines)
                     )
-        reflections = self.tools.forge.recent_reflections(8)
+        reflections = self.tools.forge.recent_reflections(24)
+        _kept, _seen_auto = [], set()
+        for r in reversed(reflections):
+            cat = str(r.get("category") or "workflow")
+            if cat in ("auto_diag", "code_review") and not is_owner:
+                continue
+            if cat in ("auto_diag", "auto_qc", "code_review"):
+                if cat in _seen_auto:
+                    continue
+                _seen_auto.add(cat)
+            _kept.append(r)
+            if len(_kept) >= 8:
+                break
+        reflections = list(reversed(_kept))
         if reflections:
             parts.append("[自我改进进化经验（已沉淀，持续遵守）]\n" + "\n".join(f"- [{r.get('category','workflow')}] {r.get('lesson')}" for r in reflections))
         if goals:
@@ -405,9 +425,14 @@ class ReactEngine:
         completed_tools = 0
 
         schemas = self.tools.openai_schemas(is_owner=is_owner)
+        _extra_tags: set[str] = set()
+        _timing = {"assembly_ms": int((time.time() - t0) * 1000), "model_ms": [], "tool_ms": 0}
         def available_tools():
+            _keep = {str(sk.get("name") or "") for sk in self.tools.forge.list_skills()}
+            _keep |= set(getattr(self, "_extra_visible_tools", set()) or set())
             return select_tool_schemas(user_text, schemas, has_images=bool(imgs),
-                                       tags=tuple(self.store.thread_tags(thread)), thread_scoped=bool(thread))
+                                       tags=tuple(set(self.store.thread_tags(thread)) | _extra_tags),
+                                       thread_scoped=bool(thread), keep_names=_keep)
 
         turns = range(1, max(1, int(max_turns)) + 1) if max_turns else count(1)
 
@@ -432,7 +457,9 @@ class ReactEngine:
             self.store.update_agent_progress(conv_key, stop, phase="整理信息", turn=turn)
             tool_schemas = available_tools()
             visible_tools = {schema["function"]["name"] for schema in tool_schemas}
+            _t_model = time.monotonic()
             resp = self.llm.chat(messages, tools=tool_schemas, tier="vision" if imgs else tier, profile=(None if imgs else model_profile))
+            _timing["model_ms"].append(int((time.monotonic() - _t_model) * 1000))
             if stop.is_set():
                 return cancelled
             if time.monotonic() >= deadline:
@@ -488,7 +515,25 @@ class ReactEngine:
             })
 
             batch = []
-            for tc in tool_calls:
+            _PARALLEL_OK = {"chat_log", "chat_search", "memory_search", "web_search", "web_browse",
+                            "bili_hot", "bili_search", "douyin_hot", "douyin_inspect",
+                            "qq_member_info", "qq_group_members", "admin_status",
+                            "account_balance", "world_where", "qzone_read", "goal_list"}
+            _precomputed: dict[int, dict] = {}
+            if len(tool_calls) > 1 and all(tc["name"] in _PARALLEL_OK and tc["name"] in visible_tools for tc in tool_calls):
+                from concurrent.futures import ThreadPoolExecutor as _TPE
+                def _run_one(_item):
+                    _idx, _tc = _item
+                    return _idx, self.tools.execute(_tc["name"], _tc["arguments"], ctx={
+                        "is_owner": is_owner, "source": source, "conv_key": conv_key,
+                        "approved": approved, "chat_kind": chat_kind, "chat_id": eff_cid,
+                        "sender_id": sender_id, "sender_name": sender_name})
+                _t_par = time.monotonic()
+                with _TPE(max_workers=min(4, len(tool_calls))) as _ex:
+                    for _idx, _res in _ex.map(_run_one, list(enumerate(tool_calls))):
+                        _precomputed[_idx] = _res
+                _timing["tool_ms"] += int((time.monotonic() - _t_par) * 1000)
+            for _tc_idx, tc in enumerate(tool_calls):
                 if stop.is_set():
                     return cancelled
                 if time.monotonic() >= deadline:
@@ -499,20 +544,30 @@ class ReactEngine:
                 if tname in visible_tools:
                     self.store.update_agent_progress(conv_key, stop, phase=f"调用 {tname}")
                 _t_tool = time.monotonic()
-                tres = self.tools.execute(
-                    tname,
-                    targs,
-                    ctx={
-                        "is_owner": is_owner,
-                        "source": source,
-                        "conv_key": conv_key,
-                        "approved": approved,
-                        "chat_kind": chat_kind,
-                        "chat_id": eff_cid,
-                        "sender_id": sender_id,
-                        "sender_name": sender_name,
-                    },
-                ) if tname in visible_tools else {"ok": False, "error": "Tool not available for this request"}
+                if _tc_idx in _precomputed:
+                    tres = _precomputed[_tc_idx]
+                elif tname in visible_tools:
+                    tres = self.tools.execute(
+                        tname,
+                        targs,
+                        ctx={
+                            "is_owner": is_owner,
+                            "source": source,
+                            "conv_key": conv_key,
+                            "approved": approved,
+                            "chat_kind": chat_kind,
+                            "chat_id": eff_cid,
+                            "sender_id": sender_id,
+                            "sender_name": sender_name,
+                        },
+                    )
+                else:
+                    tres = {"ok": False, "error": "Tool not available for this request"}
+                if tname == "tool_enable" and isinstance(tres, dict) and tres.get("ok"):
+                    for _tag in (targs.get("tags") or []):
+                        if isinstance(_tag, str):
+                            _extra_tags.add(_tag)
+                _timing["tool_ms"] += int((time.monotonic() - _t_tool) * 1000) if _tc_idx not in _precomputed else 0
                 if tname in visible_tools:
                     completed_tools += 1
                     self.store.update_agent_progress(conv_key, stop, completed_tools=completed_tools)
@@ -560,6 +615,7 @@ class ReactEngine:
         provider_used = " → ".join(provider_chain) or provider_used
         if provider_chain:
             steps_trace.append({"turn": 0, "provider_chain": provider_chain})
+        steps_trace.append({"turn": 0, "timing": _timing})
         trace_id = self.store.record_trace(source, conv_key, user_text, steps_trace, final_answer, provider_used, dur_ms,
                                            sender_id=sender_id, sender_name=sender_name, message_id=message_id)
         return {

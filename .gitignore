@@ -11,3 +11,11 @@ runtime/
 node_modules/
 fm-shadcn-ui/dist/
 *.bak-*
+ops/proxy/
+ops/*-state.json
+*.pre-*
+apifuli*.json
+*service-token*
+*.sqlite3
+*.bak.*
+legacy-runtime/

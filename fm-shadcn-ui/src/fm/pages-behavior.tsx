@@ -108,6 +108,12 @@ export function BehaviorPage() {
                 onCheckedChange={(v) => run(() => post('group', { group_id: gid, saved_image_enabled: v }), v ? '本群存图已开启' : '本群存图已关闭')} />
               本群存图/取图
             </label>
+            <label className='flex items-center gap-2 text-sm'>
+              <Switch checked={group.auto_collect_enabled !== false} disabled={busy}
+                onCheckedChange={(v) => run(() => post('group', { group_id: gid, auto_collect_enabled: v }), v ? '本群自动收集已开启' : '本群自动收集已关闭')} />
+              本群自动收集好图
+              <span className='text-xs text-muted-foreground'>群图质量达标时静默入库，不发消息；群里发「关闭自动收集」也可关</span>
+            </label>
           </>) : <Empty>暂无群</Empty>}
         </CardContent>
       </Card>
@@ -194,6 +200,19 @@ export function BehaviorPage() {
         <CardHeader className='pb-2'><CardTitle className='text-base'>存图图库</CardTitle></CardHeader>
         <CardContent className='space-y-4'>
           <p className='text-xs text-muted-foreground'>群友发「关键词.jpg」取图。删图只删登记、归档原图保留；改关键词后旧词不再出图。</p>
+          <div className='flex flex-wrap items-center gap-2 rounded-md border p-3'>
+            <label className='flex items-center gap-2 text-sm'>
+              <Switch checked={data.auto_collect?.global_enabled !== false} disabled={busy}
+                onCheckedChange={(v) => run(() => post('saved-images', { action: 'auto_collect', enabled: v }), v ? '自动收集已全局开启' : '自动收集已全局关闭')} />
+              自动收集好图（全局）
+            </label>
+            <span className='text-xs text-muted-foreground'>
+              质量达标的群图静默收进「{data.auto_collect?.keyword || '自动收集'}」，截图/表情/小图不收，
+              每群每小时最多 {data.auto_collect?.hourly_limit_per_group ?? 6} 张、每天最多 {data.auto_collect?.daily_limit_per_group ?? 20} 张；
+              已收 {data.auto_collect?.stats?.total ?? 0} 张，近 24 小时 {data.auto_collect?.stats?.last_24h ?? 0} 张。
+              本群存图关闭时自动收集一并暂停。
+            </span>
+          </div>
           {(data.saved_images || []).length ? data.saved_images.map((g: any) => (
             <div key={g.keyword} className='space-y-2 border-b pb-3 last:border-0'>
               <div className='flex flex-wrap items-center gap-2'>
@@ -210,10 +229,18 @@ export function BehaviorPage() {
                 {g.images.map((img: any) => (
                   <figure key={img.id} className='w-24 space-y-1'>
                     <img src={img.src} alt={g.keyword} loading='lazy' className='h-24 w-24 rounded-md border object-cover' />
-                    <figcaption className='flex items-center justify-between text-[11px] text-muted-foreground'>
+                    <figcaption className='space-y-0.5 text-[11px] text-muted-foreground'>
+                      <span className='block truncate' title={(img.tags || []).join('、')}>
+                        {img.auto ? '自动收集' : '手动存图'}{img.width ? ` · ${img.width}x${img.height}` : ''}
+                        {img.room ? ` · ${String(img.room).replace('qq_group_', '群')}` : ''}
+                        {img.created_at ? ` · ${fmtTime(img.created_at)}` : ''}
+                      </span>
+                      {(img.tags || []).length ? <span className='block truncate'>{(img.tags || []).join('、')}</span> : null}
+                      <span className='flex items-center justify-between'>
                       <span>#{img.id}</span>
                       <button type='button' disabled={busy} className='text-destructive hover:underline'
                         onClick={async () => { if (await confirmAsk('删除这张图？', `关键词「${g.keyword}」#${img.id}，归档原图保留。`, true)) run(() => post('saved-images', { action: 'delete', id: img.id, confirm: true }), '已删除') }}>删除</button>
+                      </span>
                     </figcaption>
                   </figure>
                 ))}

@@ -432,6 +432,18 @@ export function ConfigPage() {
 
   const [cfgErr, setCfgErr] = useState('')
   const [saveBusy, setSaveBusy] = useState(false)
+  const [hot, setHot] = useState<any>({ reply_prefix: '', trigger_sensitivity: 'normal', reply_timeout_sec: 1800, log_level: 'info' })
+  const [nightlyOn, setNightlyOn] = useState(true)
+  const [hotBusy, setHotBusy] = useState(false)
+  const saveHot = async (patch: any) => {
+    setHotBusy(true)
+    try {
+      const r: any = await fmPost('/api/v2/config/hot', patch)
+      if (r?.config) setHot(r.config)
+      if (typeof r?.nightly_enabled === 'boolean') setNightlyOn(r.nightly_enabled)
+      toast.success('已热生效（下一条消息起）')
+    } catch (e: any) { toast.error('保存失败：' + e.message) } finally { setHotBusy(false) }
+  }
   const loadAll = useCallback(() => {
     fmGet('/api/v2/config/toml').then((r) => {
       const content = r.content || ''
@@ -439,6 +451,10 @@ export function ConfigPage() {
       setOrigToml(content)
       setMeta(r); setCfgErr('')
     }).catch((e: any) => setCfgErr(e.message))
+    fmGet('/api/v2/config/hot').then((r) => {
+      if (r?.config) setHot(r.config)
+      if (typeof r?.nightly_enabled === 'boolean') setNightlyOn(r.nightly_enabled)
+    }).catch(() => {})
     fmGet('/api/v2/prefix').then((r) => {
       setPrefix(r)
       if (r?.prefix && r.prefix !== '<none>') setCustomPrefix(String(r.prefix))
@@ -520,10 +536,66 @@ export function ConfigPage() {
           </div>
         } />
       <Card>
+        <CardHeader className='pb-2'>
+          <CardTitle className='text-base'>常用配置（热生效）</CardTitle>
+          <CardDescription>改完下一条消息就生效，不用重启 Bot</CardDescription>
+        </CardHeader>
+        <CardContent className='grid gap-4 sm:grid-cols-2 lg:grid-cols-3'>
+          <label className='space-y-1.5 text-sm'>
+            <span className='font-medium'>回复前缀</span>
+            <span className='flex gap-2'>
+              <Input value={hot.reply_prefix || ''} onChange={(e) => setHot({ ...hot, reply_prefix: e.target.value })} placeholder='留空=无前缀' className='h-8 text-xs' />
+              <Button size='sm' disabled={hotBusy} onClick={() => saveHot({ reply_prefix: hot.reply_prefix || '' })}>保存</Button>
+            </span>
+            <span className='block text-xs text-muted-foreground'>每条 FM 回复开头自动带上</span>
+          </label>
+          <label className='space-y-1.5 text-sm'>
+            <span className='font-medium'>触发敏感度</span>
+            <select value={hot.trigger_sensitivity || 'normal'} disabled={hotBusy}
+              onChange={(e) => { setHot({ ...hot, trigger_sensitivity: e.target.value }); saveHot({ trigger_sensitivity: e.target.value }) }}
+              className='h-8 w-full rounded-md border bg-background px-2 text-xs'>
+              <option value='low'>低：只认 @FM / 触发词 / 引用</option>
+              <option value='normal'>中：句首喊 FM 也触发</option>
+              <option value='high'>高：句中提到 FM 也触发</option>
+            </select>
+            <span className='block text-xs text-muted-foreground'>群里喊名字要多灵敏</span>
+          </label>
+          <label className='space-y-1.5 text-sm'>
+            <span className='font-medium'>回复超时（秒）</span>
+            <span className='flex gap-2'>
+              <Input type='number' min={60} max={3600} value={hot.reply_timeout_sec ?? 1800}
+                onChange={(e) => setHot({ ...hot, reply_timeout_sec: Number(e.target.value) })} className='h-8 text-xs' />
+              <Button size='sm' disabled={hotBusy} onClick={() => saveHot({ reply_timeout_sec: hot.reply_timeout_sec })}>保存</Button>
+            </span>
+            <span className='block text-xs text-muted-foreground'>单轮任务最长跑多久（60–3600）</span>
+          </label>
+          <label className='space-y-1.5 text-sm'>
+            <span className='font-medium'>日志级别</span>
+            <select value={hot.log_level || 'info'} disabled={hotBusy}
+              onChange={(e) => { setHot({ ...hot, log_level: e.target.value }); saveHot({ log_level: e.target.value }) }}
+              className='h-8 w-full rounded-md border bg-background px-2 text-xs'>
+              <option value='debug'>debug（最详细）</option>
+              <option value='info'>info</option>
+              <option value='warning'>warning</option>
+              <option value='error'>error（只报错）</option>
+            </select>
+            <span className='block text-xs text-muted-foreground'>运维页日志的详细程度</span>
+          </label>
+          <div className='space-y-1.5 text-sm'>
+            <span className='font-medium'>夜间任务总开关</span>
+            <span className='flex items-center gap-2'>
+              <Button size='sm' variant={nightlyOn ? 'default' : 'outline'} disabled={hotBusy}
+                onClick={() => saveHot({ nightly_enabled: !nightlyOn })}>{nightlyOn ? '已开启 · 点关' : '已关闭 · 点开'}</Button>
+            </span>
+            <span className='block text-xs text-muted-foreground'>03:40 记忆整理/诊断/质检等（打字生成恒关）</span>
+          </div>
+        </CardContent>
+      </Card>
+      <Card>
         <CardContent className='flex flex-wrap items-center justify-between gap-4 pt-6'>
           <div>
             <div className='flex items-center gap-2 text-sm font-medium'>
-              回复前缀控制
+              回复前缀控制（旧文件方式）
               <Badge variant={prefix.enabled && prefix.prefix !== '<none>' ? 'default' : 'secondary'}>{prefix.enabled && prefix.prefix !== '<none>' ? `已开启：${prefix.prefix}` : '已关闭（无前缀）'}</Badge>
             </div>
             <div className='mt-1 text-xs text-muted-foreground'>修改后需点击右侧「重启 Bot 生效」才会应用到实际回复</div>
@@ -537,7 +609,9 @@ export function ConfigPage() {
           </div>
         </CardContent>
       </Card>
-      <Card>
+      <details className='rounded-xl border bg-card'>
+        <summary className='cursor-pointer px-4 py-3 text-sm font-medium'>config.toml 原始文件（高级，密钥已打码）{dirty ? ' · 有未保存修改' : ''}</summary>
+      <Card className='border-0 shadow-none'>
         <CardHeader className='space-y-3 pb-3'>
           <div className='flex flex-wrap items-center justify-between gap-2'>
             <div className='flex flex-wrap items-center gap-2'>
@@ -567,6 +641,7 @@ export function ConfigPage() {
           <Textarea ref={editorRef} value={toml} readOnly={readonly} onChange={(e) => setToml(e.target.value)} className='min-h-[480px] font-mono text-xs leading-relaxed' />
         </CardContent>
       </Card>
+      </details>
       {backups.length > 0 && (
         <Card>
           <CardHeader className='pb-2'>
@@ -658,7 +733,7 @@ export function OpsPage() {
           <div className='flex flex-wrap items-center gap-2'>
             <RefreshStamp at={loadedAt} onRefresh={() => load(logGrep)} />
             <Button variant='outline' size='sm' onClick={() => load(logGrep)}><RefreshCw className='mr-1.5 size-3.5' />刷新全部</Button>
-            <Button variant='outline' size='sm' disabled={opsBusy === 'backup'} onClick={async () => { setOpsBusy('backup'); try { await fmPost('/api/v2/backup/create', {}); toast.success('备份创建成功'); load(logGrep) } catch (e: any) { toast.error('备份失败：' + e.message) } finally { setOpsBusy('') } }}>{opsBusy === 'backup' ? '备份中…' : '立即备份'}</Button>
+            <Button variant='outline' size='sm' disabled={opsBusy === 'backup'} onClick={async () => { setOpsBusy('backup'); try { await fmPost('/api/v2/backup/create', { db: 'all' }); toast.success('bot + domain 备份创建成功'); load(logGrep) } catch (e: any) { toast.error('备份失败：' + e.message) } finally { setOpsBusy('') } }}>{opsBusy === 'backup' ? '备份中…' : '立即备份'}</Button>
             <Button variant='destructive' size='sm' disabled={opsBusy === 'restart'} onClick={async () => { if (await confirmAsk('重启 FM Bot 服务？', '群消息将短暂离线几秒。', true)) { setOpsBusy('restart'); try { await fmPost('/api/v2/deploy/act', { target: 'fmbot', action: 'restart' }); toast.success('已触发重启') } catch (e: any) { toast.error('重启失败：' + e.message) } finally { setOpsBusy('') } } }}>重启 Bot</Button>
           </div>
         } />
@@ -692,7 +767,7 @@ export function OpsPage() {
               <CardContent className='pt-4 pb-3 space-y-1.5'>
                 <div className='flex items-center justify-between gap-2'>
                   <span className='truncate font-mono text-xs font-semibold'>{c.name}</span>
-                  <Badge variant={c.running ? 'default' : 'destructive'} className='shrink-0 text-[10px]'>{c.running ? (c.health || '运行中') : (c.state || '停止')}</Badge>
+                  <Badge variant={!c.running || c.health === 'unhealthy' ? 'destructive' : c.health === 'starting' ? 'secondary' : 'default'} className='shrink-0 text-[10px]'>{!c.running ? (c.state || '停止') : c.health === 'healthy' ? '健康' : c.health === 'unhealthy' ? '不健康' : c.health === 'starting' ? '启动中' : '运行中·无健康检查'}</Badge>
                 </div>
                 <div className='text-[11px] text-muted-foreground truncate'>{c.status || '—'}</div>
                 {(c.cpu_percent || c.mem_percent) && (
@@ -736,12 +811,23 @@ export function OpsPage() {
         <Card>
           <CardHeader><CardTitle className='text-base'>数据备份 ({baks.length})</CardTitle></CardHeader>
           <CardContent className='max-h-72 divide-y overflow-y-auto'>
-            {baks.map((b: any, i: number) => (
+            {[...baks].sort((a: any, b: any) => (b.mtime || 0) - (a.mtime || 0)).map((b: any, i: number) => {
+              const ageDays = b.age_seconds != null ? Math.floor(b.age_seconds / 86400) : null
+              const usable = Number(b.size || 0) > 1024
+              return (
               <div key={i} className='flex items-center justify-between gap-2 py-2.5 text-sm'>
-                <span className='truncate font-mono text-xs'>{b.file || b.name || b}</span>
-                <span className='shrink-0 text-xs text-muted-foreground'>{b.size_human || b.size || ''}{b.mtime_text ? ` · ${b.mtime_text.slice(5, 16)}` : ''}</span>
+                <span className='min-w-0'>
+                  <span className='block truncate font-mono text-xs'>{b.file || b.name || b}</span>
+                  <span className='text-[11px] text-muted-foreground'>{i === 0 ? '最新一份' : '旧备份'}{ageDays != null ? ` · ${ageDays} 天前` : ''}</span>
+                </span>
+                <span className='flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground'>
+                  {b.size_human || b.size || ''}
+                  <Badge variant={usable ? 'secondary' : 'destructive'} className='text-[10px]'>{usable ? '可用' : '疑似损坏'}</Badge>
+                  {ageDays != null && ageDays > 7 && <Badge variant='outline' className='border-amber-500/50 text-[10px] text-amber-600'>太旧</Badge>}
+                </span>
               </div>
-            ))}
+              )
+            })}
             {!baks.length && <Empty>暂无备份</Empty>}
           </CardContent>
         </Card>
@@ -777,6 +863,7 @@ export function OpsPage() {
 export function SecurityPage() {
   const [tokens, setTokens] = useState<any[]>([])
   const [jobs, setJobs] = useState<any[]>([])
+  const [timers, setTimers] = useState<any[]>([])
   const [sessions, setSessions] = useState<any[]>([])
   const [newName, setNewName] = useState('')
   const [newDays, setNewDays] = useState('30')
@@ -795,6 +882,7 @@ export function SecurityPage() {
     setSessions(s.items || s.sessions || [])
     setTokens(t.items || t.tokens || [])
     setJobs(j.rows || j.items || j.jobs || [])
+    setTimers(j.system_timers || [])
   }, [])
   useEffect(() => { load() }, [load])
 
@@ -841,13 +929,13 @@ export function SecurityPage() {
           <Button variant='outline' size='sm' onClick={load}><RefreshCw className='mr-1.5 size-3.5' />刷新</Button>
         </CardHeader>
         <CardContent className='divide-y'>
-          {sessions.map((s: any, i: number) => (
+          {[...sessions].sort((a: any, b: any) => Number(b.current || 0) - Number(a.current || 0)).map((s: any, i: number) => (
             <div key={s.session_id || i} className='flex flex-wrap items-center justify-between gap-3 py-2.5'>
               <div className='min-w-0'>
                 <div className='flex items-center gap-2'>
                   <span className='text-sm font-medium'>{s.username || 'admin'}</span>
                   <Badge variant={s.is_admin ? 'default' : 'secondary'}>{s.is_admin ? '管理员' : '只读'}</Badge>
-                  {s.current && <Badge variant='outline'>当前会话</Badge>}
+                  {s.current && <Badge>当前会话 · 置顶</Badge>}
                 </div>
                 <div className='mt-0.5 font-mono text-xs text-muted-foreground'>
                   ID {s.session_id} · 登录于 {s.login_at_text || '—'} · {fmtRemain(s.remaining_seconds)}
@@ -896,7 +984,11 @@ export function SecurityPage() {
                   <div className='truncate text-sm font-medium'>{t.name || t.id}</div>
                   <div className='font-mono text-xs text-muted-foreground'>
                     {t.value || t.prefix || t.id}{t.expires_at_text ? ` · 到期 ${t.expires_at_text.slice(0, 10)}` : ''}
+                    {t.last_used_text ? ` · 最后使用 ${t.last_used_text}` : ' · 从未使用'}
                   </div>
+                  {(!t.last_used_at || Date.now() / 1000 - t.last_used_at > 30 * 86400) && (
+                    <div className='mt-0.5 text-[11px] text-amber-600'>久未使用，建议吊销</div>
+                  )}
                 </div>
                 <div className='flex shrink-0 items-center gap-2'>
                   <Badge variant='default'>有效</Badge>
@@ -913,6 +1005,16 @@ export function SecurityPage() {
             <CardDescription>机器人运行时动态注册的定时提醒与任务</CardDescription>
           </CardHeader>
           <CardContent className='max-h-96 divide-y overflow-y-auto'>
+            {timers.map((j: any, i: number) => (
+              <div key={'timer' + i} className='flex items-center justify-between gap-3 py-2.5'>
+                <div className='min-w-0'>
+                  <div className='truncate text-sm font-medium'>{j.name}</div>
+                  <div className='mt-0.5 text-xs text-muted-foreground'>{j.note}</div>
+                </div>
+                <Badge variant='secondary' className='shrink-0'>{j.cron}</Badge>
+              </div>
+            ))}
+            {jobs.length > 0 && <div className='py-2 text-xs font-medium text-muted-foreground'>动态提醒任务</div>}
             {jobs.map((j) => (
               <div key={j.id} className='flex items-center justify-between gap-3 py-2.5'>
                 <div className='min-w-0'>
@@ -924,7 +1026,7 @@ export function SecurityPage() {
                 <Button variant='destructive' size='sm' onClick={async () => { if (await confirmAsk('取消该定时任务？', String(j.id), true)) { await fmPost('/api/v2/scheduled/cancel', { id: j.id }); toast.success('已取消'); load() } }}>取消</Button>
               </div>
             ))}
-            {!jobs.length && <Empty>{partErr.jobs ? `加载失败：${partErr.jobs}` : '暂无动态计划任务（每日赛文与日报由系统定时任务自动调度）'}</Empty>}
+            {!jobs.length && !timers.length && <Empty>{partErr.jobs ? `加载失败：${partErr.jobs}` : '暂无计划任务'}</Empty>}
           </CardContent>
         </Card>
       </div>
@@ -1210,8 +1312,8 @@ export function ProxyPage() {
       </div>
 
       <Card>
-        <div className='overflow-x-auto'>
-          <table className='w-full text-sm'>
+        <div className='max-w-full overflow-x-auto [-webkit-overflow-scrolling:touch]'>
+          <table className='w-full min-w-[680px] text-sm'>
             <thead>
               <tr className='border-b bg-muted/30 text-left text-xs text-muted-foreground'>
                 <th className='px-4 py-2.5 font-medium'>节点名称 ({visibleNodes.length}/{allNodes.length})</th>
@@ -1241,7 +1343,7 @@ export function ProxyPage() {
                     <td className='px-3 py-2.5 whitespace-nowrap'>{renderMs(d?.gemini, hasTested)}</td>
                     <td className='px-3 py-2.5 whitespace-nowrap'>{renderMs(d?.codex, hasTested, n.codex_warn ? '(易403)' : '')}</td>
                     <td className='px-4 py-2.5'>
-                      <div className='flex items-center justify-end gap-1.5'>
+                      <div className='flex flex-nowrap items-center justify-end gap-1.5'>
                         <Button variant='ghost' size='sm' className='h-7 px-2 text-xs' disabled={testingDelay} onClick={() => testDelay(name, 'both')}>测速</Button>
                         <Button size='sm' variant={gAct ? 'secondary' : 'outline'} className='h-7 px-2.5 text-xs'
                           disabled={gAct || switchingKey === `gemini:${name}`} onClick={() => selectNode(name, 'gemini')}>
@@ -1533,7 +1635,11 @@ export function DouyinPage() {
 
   const filteredRecords = useMemo(() => {
     const q = kwFilter.trim().toLowerCase()
+    const seen = new Set<string>()
     return records.filter((r) => {
+      const key = `${r.author || ''}|${String(r.title || '').trim()}`
+      if (seen.has(key)) return false
+      seen.add(key)
       if (srcFilter !== 'all' && r.source !== srcFilter) return false
       if (!q) return true
       return [r.author, r.title, r.comment, r.query].some((f) => String(f || '').toLowerCase().includes(q))
@@ -1891,12 +1997,16 @@ export function DouyinPage() {
                         )}
                       </div>
                       {rec.comment && (
-                        <div className='rounded-lg bg-muted/50 px-2.5 py-2 text-[11px] leading-relaxed text-foreground/90'>
-                          <span className='mr-1 inline-flex items-center gap-1 font-semibold text-primary'>
-                            <Sparkles className='size-3' />FM：
-                          </span>
-                          {rec.comment}
-                        </div>
+                        <details className='group/comment rounded-lg bg-muted/50 px-2.5 py-2 text-[11px] leading-relaxed text-foreground/90'>
+                          <summary className='cursor-pointer list-none'>
+                            <span className='mr-1 inline-flex items-center gap-1 font-semibold text-primary'>
+                              <Sparkles className='size-3' />FM 观后感
+                            </span>
+                            <span className='line-clamp-1 text-muted-foreground group-open/comment:hidden'>{rec.comment}</span>
+                            <span className='text-[10px] text-primary group-open/comment:hidden'>展开</span>
+                          </summary>
+                          <div className='pt-1'>{rec.comment}</div>
+                        </details>
                       )}
                     </div>
                   </div>
@@ -1920,7 +2030,7 @@ export function DouyinPage() {
             <button type='button' onClick={() => setZoomSrc('')} className='absolute right-4 top-4 rounded-full bg-black/75 p-1.5 text-white hover:bg-black'>
               <X className='size-4' />
             </button>
-            <img src={zoomSrc} alt='高清视频截图' className='w-full h-auto rounded-xl' />
+            <img src={zoomSrc} alt='高清视频截图' className='mx-auto h-[85svh] w-full rounded-xl bg-black object-contain' />
           </div>
         </div>
       )}
@@ -2278,7 +2388,11 @@ export function BiliPage() {
 
   const filteredRecords = useMemo(() => {
     const q = kwFilter.trim().toLowerCase()
+    const seen = new Set<string>()
     return records.filter((r) => {
+      const key = String(r.bvid || `${r.author || ''}|${String(r.title || '').trim()}`)
+      if (seen.has(key)) return false
+      seen.add(key)
       if (srcFilter !== 'all' && r.source !== srcFilter) return false
       if (!q) return true
       return [r.author, r.title, r.comment, r.query, r.bvid, r.tname].some((f) => String(f || '').toLowerCase().includes(q))
@@ -2800,12 +2914,16 @@ export function BiliPage() {
                         )}
                       </div>
                       {rec.comment && (
-                        <div className='rounded-lg bg-muted/50 px-2.5 py-2 text-[11px] leading-relaxed text-foreground/90'>
-                          <span className='mr-1 inline-flex items-center gap-1 font-semibold text-primary'>
-                            <Sparkles className='size-3' />FM：
-                          </span>
-                          {rec.comment}
-                        </div>
+                        <details className='group/comment rounded-lg bg-muted/50 px-2.5 py-2 text-[11px] leading-relaxed text-foreground/90'>
+                          <summary className='cursor-pointer list-none'>
+                            <span className='mr-1 inline-flex items-center gap-1 font-semibold text-primary'>
+                              <Sparkles className='size-3' />FM 观后感
+                            </span>
+                            <span className='line-clamp-1 text-muted-foreground group-open/comment:hidden'>{rec.comment}</span>
+                            <span className='text-[10px] text-primary group-open/comment:hidden'>展开</span>
+                          </summary>
+                          <div className='pt-1'>{rec.comment}</div>
+                        </details>
                       )}
                       {(() => {
                         const matched = !rec.posted_reply ? actions.find((a: any) => a.kind === 'comment' && a.ok !== false && a.target === rec.bvid) : null
@@ -3238,7 +3356,7 @@ export function WorldPage() {
             <CardContent className='p-0'>
               <div
                 ref={mapRef}
-                className='relative h-[520px] w-full select-none overflow-hidden bg-slate-100 cursor-grab active:cursor-grabbing border-t'
+                className='relative h-[62dvh] max-h-[520px] min-h-[320px] w-full touch-none select-none overflow-hidden bg-slate-100 cursor-grab active:cursor-grabbing border-t sm:h-[520px] sm:max-h-none'
                 onWheel={(e) => {
                   e.preventDefault()
                   const delta = e.deltaY < 0 ? 1 : -1

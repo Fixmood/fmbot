@@ -19,6 +19,9 @@ import websockets
 
 from .model_management import format_codex_quota
 from .chat_commands import SAVED_IMAGE_MAX_FETCH, chat_command, dispatch_chat_command, halt_task, registered_trigger, repeat_text, room_online, saved_image_command, saved_image_enabled, saved_image_switch_command, task_halt, progress_request, task_progress
+from .auto_collect import (auto_collect_enabled, auto_collect_global_enabled,
+                           auto_collect_group_enabled, auto_collect_switch_command,
+                           evaluate_image)
 from .behavior_admin import behavior_block_reason
 from .chat_control import decode_huma, deletion_match, fix_codes, guarded_bot, huma_annotation
 from .config import BotConfig, CredentialVault, save_runtime_overrides
@@ -370,23 +373,38 @@ class OneBotClient:
             evt["_fm_reply_id"] = reply_id
         gid = str(evt.get("group_id") or "")
         online = mtype != "group" or room_online(self.react.store, f"qq_group_{gid}")
-        if mtype == "group" and gid:
+        if (mtype == "group" and gid) or mtype == "private":
             log_txt = (clean_raw + (" [图片]" if img_urls and "[图片]" not in clean_raw else "")).strip()
             if log_txt:
                 sender = evt.get("sender") if isinstance(evt.get("sender"), dict) else {}
                 sender_name = str(sender.get("card") or sender.get("nickname") or uid)
-                log_id = self.react.store.add_room_log(f"qq_group_{gid}", uid, sender_name, log_txt, image_urls=img_urls, message_id=str(evt.get("message_id") or ""))
+                _log_room = f"qq_group_{gid}" if mtype == "group" else f"qq_priv_{uid}"
+                log_id = self.react.store.add_room_log(_log_room, uid, sender_name, log_txt, image_urls=img_urls, message_id=str(evt.get("message_id") or ""))
                 if img_urls and log_id:
-                    _ARCHIVE_WORKERS.submit(self._archive_room_images, log_id, img_urls,
-                                            str(evt.get("message_id") or ""))
-                if not online or not is_typing_score(clean_raw):
+                    # 自动收集好图：仅已启用群、非 @别人、非机器人自己发的图；
+                    # 静默登记不发消息，开关/质量/限额在归档后判定。
+                    _mentions0 = _mentioned_qqs(evt, clean_raw)
+                    _collect = (
+                        mtype == "group" and gid in self.cfg.active_groups
+                        and uid != str(self.cfg.bot_qq)
+                        and not (bool(_mentions0) and str(self.cfg.bot_qq) not in _mentions0)
+                    )
+                    _ARCHIVE_WORKERS.submit(
+                        self._archive_room_images, log_id, img_urls,
+                        str(evt.get("message_id") or ""),
+                        room=_log_room if _collect else "",
+                        sender_id=uid if _collect else "",
+                        text_hint=clean_raw if _collect else "")
+                if mtype == "group" and (not online or not is_typing_score(clean_raw)):
                     threading.Thread(
                         target=report_domain_event,
                         args=(self.cfg, "qq", gid, uid, sender_name, log_txt, str(evt.get("message_id") or "")),
                         daemon=True,
                     ).start()
         command_text = _CQ_AT_RE.sub("", clean_raw).strip()
-        if is_owner and online and (
+        _mentions = _mentioned_qqs(evt, clean_raw)
+        _at_others_only = bool(_mentions) and str(self.cfg.bot_qq) not in _mentions
+        if is_owner and online and not _at_others_only and (
             (mtype == "group" and gid in self.cfg.active_groups) or mtype == "private"
         ) and re.search(r"codex", command_text, re.IGNORECASE) and re.search(
             r"额度|用量|限额|配额|余额|还剩|重置|quota", command_text, re.IGNORECASE
@@ -395,23 +413,27 @@ class OneBotClient:
         ):
             evt["_fm_codex_quota"] = True
             return True, command_text, is_owner, []
-        command = chat_command(command_text)
+        command = None if _at_others_only else chat_command(command_text)
         if command is not None:
             evt["_fm_admin_command"] = command
             return True, command_text, is_owner, []
-        switch = saved_image_switch_command(command_text)
+        switch = None if _at_others_only else saved_image_switch_command(command_text)
         if switch is not None:
             # 群友可控，不要求主人权限；开关指令本身始终可用。
             evt["_fm_saved_image_switch"] = switch
             return True, command_text, is_owner, []
-        if progress_request(command_text):
+        auto_switch = None if _at_others_only else auto_collect_switch_command(command_text)
+        if auto_switch is not None:
+            evt["_fm_auto_collect_switch"] = auto_switch
+            return True, command_text, is_owner, []
+        if not _at_others_only and progress_request(command_text):
             evt["_fm_progress"] = True
             return True, command_text, is_owner, []
-        if is_owner and command_text == "/stop":
+        if is_owner and not _at_others_only and command_text == "/stop":
             return True, command_text, is_owner, []
         if not online:
             return False, "", False, []
-        saved_command = saved_image_command(command_text)
+        saved_command = None if _at_others_only else saved_image_command(command_text)
         if saved_command is not None and mtype == "group" and not saved_image_enabled(
                 self.react.store, f"qq_group_{gid}"):
             # 本群存图已关闭：完全让给彼方，不响应、不进模型。
@@ -419,10 +441,10 @@ class OneBotClient:
         if saved_command is not None and not (saved_command[0] == "fetch" and img_urls):
             evt["_fm_saved_image"] = saved_command
             return True, command_text, is_owner, img_urls
-        if command_text == "fix":
+        if command_text == "fix" and not _at_others_only:
             evt["_fm_huma_annotate"] = True
             return True, command_text, is_owner, []
-        codes = fix_codes(command_text)
+        codes = None if _at_others_only else fix_codes(command_text)
         if codes is not None:
             evt["_fm_huma_codes"] = codes
             return True, command_text, is_owner, []
@@ -455,6 +477,9 @@ class OneBotClient:
                 return True, cleaned, is_owner, []
             targets = [qq for qq in mentions if qq != str(self.cfg.bot_qq)]
             bare_like = cleaned == "赞"
+            if targets and not addressed and re.match(r"\s*\[CQ:at,", clean_raw) and (bare_like or _is_pure_like_request(clean_raw)):
+                # "@别人 赞我/求赞" 是喊别人点赞，FM 静默；"赞 @某人" 顺序相反，保持原行为。
+                return False, "", False, []
             if bare_like or _is_pure_like_request(clean_raw):
                 if len(targets) > 1:
                     _log_like_skip(gid, uid, ",".join(qq for qq in targets if _QQ_ID_RE.fullmatch(qq)), "multiple_targets")
@@ -937,6 +962,18 @@ class OneBotClient:
             },
         }]
 
+    def _archive_private_reply(self, room: str, chunks: list[str], message_id: str = "") -> None:
+        # 私聊 FM 回复归档（群聊主回复已在 dispatch 处归档，避免重复只归私聊）
+        try:
+            txt = "\n".join(str(c or "") for c in chunks)
+            txt = re.sub(r"\[CQ:image,[^\]]*\]", "[图片]", txt)
+            txt = re.sub(r"\[CQ:[^\]]*\]", "", txt).strip()
+            if txt:
+                self.react.store.add_room_log(room, str(self.cfg.bot_qq or "fm"), "FM", txt,
+                                              message_id=str(message_id or ""))
+        except Exception as exc:
+            print(f"[fmbot-onebot] private reply archive failed: {type(exc).__name__}", flush=True)
+
     async def _send_reply_chunks(self, mtype: str, target_id: int, chunks: list[str], allow_forward: bool = True) -> None:
         room = f"qq_{'group' if mtype == 'group' else 'priv'}_{target_id}"
         if allow_forward and self._should_collapse_forward(chunks):
@@ -949,6 +986,8 @@ class OneBotClient:
                     mid = str(((r.get("data") or {}).get("message_id")) or "")
                     if mid:
                         self.react.store.record_sent(room, mid)
+                    if mtype != "group":
+                        self._archive_private_reply(room, chunks, mid)
                     return
                 print(f"[fmbot-onebot] forward fallback ({action}): {r}", flush=True)
 
@@ -961,6 +1000,8 @@ class OneBotClient:
                 mid = str(((r.get("data") or {}).get("message_id")) or "")
                 if mid and r.get("status") == "ok":
                     self.react.store.record_sent(room, mid)
+                if r.get("status") == "ok" and mtype != "group":
+                    self._archive_private_reply(room, [chunk], mid)
                 if r.get("status") != "ok":
                     print(f"[fmbot-onebot] send error: {r}", flush=True)
             await asyncio.sleep(0.35)
@@ -996,19 +1037,30 @@ class OneBotClient:
                 lines.append(f"{who}: [图片]")
         return "\n".join(lines), imgs
 
-    def _archive_room_images(self, log_id: int, urls: list[str], message_id: str = "") -> None:
+    def _archive_room_images(self, log_id: int, urls: list[str], message_id: str = "",
+                             room: str = "", sender_id: str = "",
+                             text_hint: str = "") -> None:
         archived = []
         for url in urls:
             ref = ""
+            data = b""
             for attempt in range(2):
                 if attempt:
                     time.sleep(0.5)
                 try:
-                    ref = archive_image(self.cfg, _download_image_bytes(url, timeout_s=6.0))
+                    data = _download_image_bytes(url, timeout_s=6.0)
+                    ref = archive_image(self.cfg, data)
                 except (OSError, ValueError, sqlite3.Error, subprocess.TimeoutExpired) as exc:
                     print(f"[fmbot-onebot] archive image failed: {type(exc).__name__}", flush=True)
                 if ref:
                     break
+            if ref and room:
+                # 静默自动收集：不发群消息、不 @人；失败只打日志。
+                try:
+                    self._maybe_auto_collect(ref, data, room, sender_id,
+                                             message_id, text_hint)
+                except Exception as exc:
+                    print(f"[fmbot-auto-collect] failed: {type(exc).__name__}", flush=True)
             if not ref:
                 print(f"[fmbot-onebot] archive image unavailable log_id={log_id}", flush=True)
             else:
@@ -1022,6 +1074,25 @@ class OneBotClient:
                 self._archived_by_message.clear()
             self._archived_by_message[str(message_id)] = refs
         self.react.store.set_room_log_images(log_id, archived)
+
+    def _maybe_auto_collect(self, ref: str, data: bytes, room: str,
+                            sender_id: str, message_id: str,
+                            text_hint: str = "") -> str:
+        """质量达标的群图静默登记进「自动收集」；返回判定结果（测试/日志用）。"""
+        store = self.react.store
+        if not auto_collect_enabled(store, room):
+            return "disabled"
+        meta = evaluate_image(data, text_hint)
+        if not meta["ok"]:
+            return f"rejected:{meta['reason']}"
+        sha256 = ref.removeprefix("media:fm_archive_")
+        result = store.auto_collect_image(ref, sha256, room, sender_id,
+                                          str(message_id or ""), meta)
+        if result == "collected":
+            print(f"[fmbot-auto-collect] collected room={room} "
+                  f"{meta['width']}x{meta['height']} {meta['format']} "
+                  f"size={meta['size']}", flush=True)
+        return result
 
     async def _wait_archived_refs(self, message_id: str, budget_s: float = 1.2) -> list[str]:
         """Briefly wait for the background archiver to land a just-sent image."""
@@ -1366,7 +1437,7 @@ class OneBotClient:
                 return result.get("status") == "ok"
 
             await dispatch_chat_command(evt["_fm_admin_command"], store=self.react.store, cfg=self.cfg, room=conv_key,
-                                        chat=chat_id, is_owner=is_owner, group=mtype == "group", send=send, recall=recall)
+                                        chat=chat_id, is_owner=is_owner, group=mtype == "group", send=send, recall=recall, sender=uid)
             return
 
         if "_fm_saved_image_switch" in evt:
@@ -1383,6 +1454,32 @@ class OneBotClient:
                     self.react.store.set_kv(f"saved_image:{conv_key}", "1" if switch else "0")
                     message = "存图已开启。" if switch else "存图已关闭。"
                     print(f"[fmbot-saved-image] switch room={conv_key} enabled={switch} by={uid}", flush=True)
+            await self._send_reply_chunks(mtype, target_id, [message])
+            return
+
+        if "_fm_auto_collect_switch" in evt:
+            switch = evt["_fm_auto_collect_switch"]
+            if mtype != "group":
+                message = "自动收集按群控制，在群里发「开启自动收集/关闭自动收集」即可。"
+            else:
+                store = self.react.store
+                group_on = auto_collect_group_enabled(store, conv_key)
+                if switch == "status":
+                    if not auto_collect_global_enabled(store):
+                        message = "自动收集已被后台全局关闭。"
+                    elif not saved_image_enabled(store, conv_key):
+                        message = "本群存图已关闭，自动收集一并暂停。"
+                    else:
+                        message = ("本群自动收集当前已开启。" if group_on
+                                   else "本群自动收集当前已关闭。")
+                elif switch == group_on:
+                    message = ("本群自动收集已经是开启状态。" if group_on
+                               else "本群自动收集已经是关闭状态。")
+                else:
+                    store.set_kv(f"auto_collect:{conv_key}", "1" if switch else "0")
+                    message = "自动收集已开启。" if switch else "自动收集已关闭。"
+                    print(f"[fmbot-auto-collect] switch room={conv_key} "
+                          f"enabled={switch} by={uid}", flush=True)
             await self._send_reply_chunks(mtype, target_id, [message])
             return
 

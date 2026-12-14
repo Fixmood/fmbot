@@ -6,6 +6,12 @@ services:
       dockerfile: Dockerfile
     container_name: fm-admin
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/login', timeout=3).read()"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
     environment:
       TZ: Asia/Shanghai
       FM_ADMIN_HOST: 0.0.0.0
@@ -13,7 +19,7 @@ services:
       FM_ADMIN_STATE: /data/fm-admin-state.json
       FM_DOMAIN_URL: http://fm-domain:8077
       FM_ADMIN_ONEBOT_WS_URL: ${FM_ADMIN_ONEBOT_WS_URL:-ws://fm-snowluma:3001/}
-      FM_RPC_HOST: ${FM_RPC_HOST:-fm-cosmobot}
+      FM_RPC_HOST: ${FM_RPC_HOST:-172.20.0.1}
       FM_RPC_PORT: ${FM_RPC_PORT:-38765}
       FM_RPC_TIMEOUT: ${FM_RPC_TIMEOUT:-4}
       FM_RUNTIME_CONFIG: ${FM_RUNTIME_CONFIG:-/runtime/config.toml}
@@ -25,7 +31,8 @@ services:
       - fm-runtime
     volumes:
       - ${FM_ADMIN_DATA_DIR:-/opt/fm-admin/data}:/data
-      - ${FM_RUNTIME_DIR:-/opt/fm-cosmobot/runtime}:/runtime
+      - ${FM_RUNTIME_DIR:-/opt/fmbot/legacy-runtime}:/runtime
+      - /opt/fmbot/data:/fmbot-data:ro
 networks:
   fm-runtime:
     external: true

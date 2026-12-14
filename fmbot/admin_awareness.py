@@ -93,7 +93,14 @@ def _parse_ts(value: object) -> float:
         return 0.0
 
 
+_counts_cache: tuple[float, float, str, dict] = (0.0, 0.0, "", {})
+
 def _db_counts(store, start: float, end: float) -> dict:
+    global _counts_cache
+    now = time.time()
+    _db_key = str(getattr(store, "db_path", id(store)))
+    if _counts_cache[3] and _counts_cache[1] == start and _counts_cache[2] == _db_key and now - _counts_cache[0] < 15:
+        return dict(_counts_cache[3])
     out: dict = {}
     try:
         with store._conn_ro() as c:
@@ -137,6 +144,8 @@ def _db_counts(store, start: float, end: float) -> dict:
             out["today_avg_reply_s"] = round(float(avg) / 1000, 1) if avg else None
     except Exception:
         pass
+    if out:
+        _counts_cache = (now, start, _db_key, dict(out))
     return out
 
 

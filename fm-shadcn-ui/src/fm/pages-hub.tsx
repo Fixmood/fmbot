@@ -204,7 +204,7 @@ export function GroupsPage() {
   const qqList = groups.filter((g) => g.platform === 'qq' && g.in_group)
   const privateList = groups.filter((g) => g.platform === 'private')
   const otherList = groups.filter((g) => !(g.platform === 'qq' && g.in_group) && g.platform !== 'private')
-  const list = groups.filter((g) => {
+  const list = [...groups].sort((a, b) => String(b.last_at || '').localeCompare(String(a.last_at || '')) || (b.today_messages || 0) - (a.today_messages || 0)).filter((g) => {
     if (filter === 'qq' && !(g.platform === 'qq' && g.in_group)) return false
     if (filter === 'private' && g.platform !== 'private') return false
     if (filter === 'other' && ((g.platform === 'qq' && g.in_group) || g.platform === 'private')) return false
@@ -337,6 +337,19 @@ export function GroupsPage() {
                   )}
                   {g.humanlike && <Badge variant='secondary' className='text-[10px]'>拟人中</Badge>}
                 </div>
+                <div className='mt-1.5 flex flex-wrap gap-x-2 text-[11px] text-muted-foreground'>
+                  <span>今日 {fmtNum(g.today_messages || 0)} 条</span>
+                  <span>FM 回复 {fmtNum(g.fm_replies_today || 0)}</span>
+                  {g.last_at && <span>最近活跃 {relTime(g.last_at)}</span>}
+                </div>
+                <div className='mt-2 flex gap-1.5' onClick={(e) => e.stopPropagation()}>
+                  <Button size='sm' variant='outline' className='h-7 flex-1 text-xs' onClick={() => {
+                    try { sessionStorage.setItem('fm-chat-target', JSON.stringify({ id: String(g.group_id), kind: isPriv ? 'private' : 'group' })) } catch {}
+                    window.location.hash = '#/chat'
+                  }}>聊天</Button>
+                  {!isPriv && <Button size='sm' variant='outline' className='h-7 flex-1 text-xs' onClick={() => { window.location.hash = '#/report' }}>日报</Button>}
+                  {isQQ && <Button size='sm' variant='outline' className='h-7 flex-1 text-xs' onClick={() => setView('switches')}>开关</Button>}
+                </div>
               </CardContent>
             </Card>
           )
@@ -425,6 +438,23 @@ export function LibraryPage() {
   const [favs, setFavs] = useState<any[]>(() => { try { return JSON.parse(localStorage.getItem('fm-library-favs') || '[]') } catch { return [] } })
   const [recentOpened, setRecentOpened] = useState<any[]>(() => { try { return JSON.parse(localStorage.getItem('fm-library-recent') || '[]') } catch { return [] } })
   const [onlyFavs, setOnlyFavs] = useState(false)
+  const [difficulty, setDifficulty] = useState('')
+  const [category, setCategory] = useState('')
+  const [sendGroups, setSendGroups] = useState<any[]>([])
+  const [sendGid, setSendGid] = useState('')
+  const cleanTitle = (t: string) => String(t || '').replace(/[（(][^）)]*(感谢|求月票|求订阅|求推荐|盟主|打赏|加更)[^）)]*[）)]/g, '').replace(/\s*[-—_]\s*(番茄|起点|QQ阅读).*$/, '').trim()
+  useEffect(() => { fmGet('/api/v2/groups').then((r) => setSendGroups((r.items || []).filter((g: any) => g.platform === 'qq' && g.in_group))).catch(() => {}) }, [])
+  const sendToGroup = async () => {
+    if (!reader || !sendGid) return toast.error('先选要发到的群')
+    const gname = sendGroups.find((g) => String(g.group_id) === sendGid)?.name || sendGid
+    if (!(await confirmAsk(`发到「${gname}」？`, `将以 FM 身份把《${cleanTitle(reader.title)}》前 800 字发到该群。`))) return
+    try {
+      const text = `【${cleanTitle(reader.title)}】\n${String(reader.content || reader.text || '').slice(0, 800)}`
+      const r: any = await fmPost('/api/v2/actions/run', { name: 'send_message', chat_id: sendGid, kind: 'group', text })
+      if (r?.ok === false) throw new Error(r.error || '发送失败')
+      toast.success(`已发到「${gname}」`)
+    } catch (e: any) { toast.error('发送失败：' + e.message) }
+  }
   const toggleFav = (a: any) => {
     const id = String(a.id || a.text_id || '')
     if (!id) return
@@ -442,11 +472,13 @@ export function LibraryPage() {
     setLibLoading(true)
     const qs = new URLSearchParams({ limit: String(limit), offset: String(off) })
     if (kw.trim()) qs.set('q', kw.trim())
+    if (difficulty) qs.set('difficulty', difficulty)
+    if (category) qs.set('category', category)
     try {
       const r = await fmGet('/api/v2/library?' + qs.toString(), 30000)
       setLibRes(r); setLibErr('')
     } catch (e: any) { setLibErr(e.message) } finally { setLibLoading(false) }
-  }, [])
+  }, [difficulty, category])
 
   useEffect(() => {
     loadLib(q, offset)
@@ -509,6 +541,17 @@ export function LibraryPage() {
             <Input value={q} onChange={(e) => setQ(e.target.value)}
               onKeyDown={(e) => { if (e.key === 'Enter') { setOffset(0); loadLib(q, 0) } if (e.key === 'Escape') { setQ(''); setOffset(0); loadLib('', 0) } }}
               placeholder='搜标题 / 来源…' className='h-9 min-w-0 flex-1 sm:w-56 sm:flex-none' />
+            <select value={difficulty} onChange={(e) => { setDifficulty(e.target.value); setOffset(0) }} aria-label='难度筛选' className='h-9 rounded-md border bg-background px-2 text-sm'>
+              <option value=''>全部难度</option>
+              {['淼', '水', '易', '普', '难', '虐'].map((d) => <option key={d} value={d}>{d}</option>)}
+            </select>
+            <select value={category} onChange={(e) => { setCategory(e.target.value); setOffset(0) }} aria-label='来源筛选' className='h-9 rounded-md border bg-background px-2 text-sm'>
+              <option value=''>全部来源</option>
+              <option value='fanqie'>番茄</option>
+              <option value='qidian'>起点网文</option>
+              <option value='wikisource'>维基文库</option>
+              <option value='fm_texts'>FM 文库</option>
+            </select>
             {q && <Button size='sm' variant='ghost' onClick={() => { setQ(''); setOffset(0); loadLib('', 0) }}>清除</Button>}
             <Button size='sm' disabled={libLoading} onClick={() => { setOffset(0); loadLib(q, 0) }}>{libLoading ? '搜索中…' : '搜索'}</Button>
           </div>
@@ -517,7 +560,7 @@ export function LibraryPage() {
 
       <div className='grid gap-4 sm:grid-cols-2 lg:grid-cols-4'>
         {[
-          { k: '进行中跟打会话', v: libRes.stats?.active_sessions ?? '—', s: '文库/单字会话（domain 统计）' },
+          { k: '进行中跟打会话', v: libRes.stats?.active_sessions ?? '—', s: '2 小时内有活动的真会话' },
           { k: '今日赛文', v: `${todayItems.length} 场`, s: `今日成绩 ${fmtNum(contestRes.summary?.today_scores ?? todayItems.reduce((a: number, t: any) => a + (t.count || 0), 0))} 条` },
           { k: '赛文累计', v: fmtNum(contestRes.summary?.total_scores ?? contests.reduce((a: number, c: any) => a + (c.scores || 0), 0)), s: `参与 ${fmtNum(contestRes.summary?.total_users ?? contests.reduce((a: number, c: any) => a + (c.users || 0), 0))} 人次 · ${contests.length} 频道` },
           { k: '我的收藏', v: favs.length, s: '本机保存，点星标增删' },
@@ -526,31 +569,38 @@ export function LibraryPage() {
             <CardContent><div className='text-2xl font-bold tabular-nums'>{it.v}</div><p className='mt-1 text-xs text-muted-foreground'>{it.s}</p></CardContent></Card>
         ))}
       </div>
-      {(favs.length > 0 || recentOpened.length > 0) && (
-        <div className='grid gap-4 lg:grid-cols-2'>
-          <Card><CardHeader className='flex flex-row items-center justify-between pb-2'>
-            <CardTitle className='text-base'>文库收藏（{favs.length}）</CardTitle>
+      {(favs.length > 0 || recentOpened.length > 0) ? (
+        <Card>
+          <CardHeader className='flex flex-row items-center justify-between pb-2'>
+            <CardTitle className='text-base'>收藏与最近打开</CardTitle>
             <Button size='sm' variant={onlyFavs ? 'default' : 'outline'} className='h-7 text-xs' onClick={() => setOnlyFavs(!onlyFavs)}>{onlyFavs ? '显示全部' : '只看收藏'}</Button>
-          </CardHeader><CardContent className='divide-y'>
-            {favs.slice(0, 8).map((a: any) => (
-              <div key={a.id} className='flex cursor-pointer items-center justify-between gap-3 rounded-md px-2 py-2 hover:bg-muted/40' onClick={() => openArticle(String(a.id))}>
-                <span className='min-w-0 truncate text-sm'>{a.title}</span>
-                <span className='flex shrink-0 items-center gap-2 text-xs text-muted-foreground'>{a.char_count ? `${fmtNum(a.char_count)} 字` : ''}
-                  <button type='button' aria-label='取消收藏' onClick={(e) => { e.stopPropagation(); toggleFav(a) }}><Star className='size-4 fill-amber-400 text-amber-400' /></button></span>
-              </div>))}
-            {!favs.length && <Empty>暂无收藏，点文章旁星标收藏</Empty>}
-          </CardContent></Card>
-          <Card><CardHeader className='pb-2'><CardTitle className='text-base'>最近打开</CardTitle></CardHeader>
-          <CardContent className='divide-y'>
-            {recentOpened.slice(0, 8).map((a: any) => (
-              <div key={a.id} className='flex cursor-pointer items-center justify-between gap-3 rounded-md px-2 py-2 hover:bg-muted/40' onClick={() => openArticle(String(a.id))}>
-                <span className='min-w-0 truncate text-sm'>{a.title}</span>
-                <span className='shrink-0 text-xs text-muted-foreground'>{relTime(a.at / 1000)}</span>
-              </div>))}
-            {!recentOpened.length && <Empty>暂无打开记录</Empty>}
-          </CardContent></Card>
-        </div>
-      )}
+          </CardHeader>
+          <CardContent className='grid gap-x-6 sm:grid-cols-2'>
+            <div>
+              <div className='pb-1 text-xs font-medium text-muted-foreground'>收藏（{favs.length}）</div>
+              <div className='divide-y'>
+                {favs.slice(0, 6).map((a: any) => (
+                  <div key={a.id} className='flex cursor-pointer items-center justify-between gap-3 rounded-md px-2 py-1.5 hover:bg-muted/40' onClick={() => openArticle(String(a.id))}>
+                    <span className='min-w-0 truncate text-sm'>{cleanTitle(a.title)}</span>
+                    <button type='button' aria-label='取消收藏' onClick={(e) => { e.stopPropagation(); toggleFav(a) }}><Star className='size-4 fill-amber-400 text-amber-400' /></button>
+                  </div>))}
+                {!favs.length && <div className='py-1.5 text-xs text-muted-foreground'>暂无收藏，点文章旁星标收藏</div>}
+              </div>
+            </div>
+            <div>
+              <div className='pb-1 text-xs font-medium text-muted-foreground'>最近打开</div>
+              <div className='divide-y'>
+                {recentOpened.slice(0, 6).map((a: any) => (
+                  <div key={a.id} className='flex cursor-pointer items-center justify-between gap-3 rounded-md px-2 py-1.5 hover:bg-muted/40' onClick={() => openArticle(String(a.id))}>
+                    <span className='min-w-0 truncate text-sm'>{cleanTitle(a.title)}</span>
+                    <span className='shrink-0 text-xs text-muted-foreground'>{relTime(a.at / 1000)}</span>
+                  </div>))}
+                {!recentOpened.length && <div className='py-1.5 text-xs text-muted-foreground'>暂无打开记录</div>}
+              </div>
+            </div>
+          </CardContent>
+        </Card>
+      ) : null}
       <div className='grid gap-4 lg:grid-cols-2'>
         <Card className='flex flex-col'>
           <CardHeader className='flex flex-row items-center justify-between pb-3'>
@@ -565,13 +615,14 @@ export function LibraryPage() {
                 <div key={a.id} role='button' tabIndex={0} onClick={() => openArticle(String(a.id))} onKeyDown={(e) => { if (e.key === 'Enter') openArticle(String(a.id)) }}
                   className='flex cursor-pointer items-center justify-between gap-3 rounded-md px-2 py-2.5 hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring'>
                   <div className='min-w-0'>
-                    <div className='truncate text-sm font-medium'>{a.title || a.name}</div>
+                    <div className='truncate text-sm font-medium'>{cleanTitle(a.title || a.name)}</div>
                     <div className='mt-0.5 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground'>
                       <span>{fmtNum(a.char_count ?? a.length ?? a.chars)} 字</span>
                       <span>·</span>
                       <span>难度 {a.difficulty || '—'}{a.difficulty_score ? ` (${a.difficulty_score})` : ''}</span>
                       {a.primary_genre && <><span>·</span><span>{a.primary_genre}</span></>}
                       {a.form && <><span>·</span><span>{a.form}</span></>}
+                      {a.category && <><span>·</span><span>{{ fanqie: '番茄', qidian: '起点', wikisource: '维基文库', fm_texts: 'FM文库' }[a.category as string] || a.category}</span></>}
                     </div>
                   </div>
                   <span className='flex shrink-0 items-center gap-2'>
@@ -643,7 +694,7 @@ export function LibraryPage() {
           <SheetHeader>
             <div className='flex items-start justify-between gap-2 pr-6'>
               <div className='min-w-0'>
-                <SheetTitle>{reader?.title || '正文'}</SheetTitle>
+                <SheetTitle>{cleanTitle(reader?.title) || '正文'}</SheetTitle>
                 <SheetDescription>
                   {reader?.char_count ? `${reader.char_count} 字` : ''}
                   {reader?.difficulty ? ` · 难度 ${reader.difficulty}` : ''}
@@ -653,6 +704,11 @@ export function LibraryPage() {
               <span className='flex gap-1.5'>
                 <Button variant='outline' size='sm' onClick={() => toggleFav(reader)}><Star className={favs.some((f) => String(f.id) === String(reader?.id || reader?.text_id)) ? 'mr-1.5 size-3.5 fill-amber-400 text-amber-400' : 'mr-1.5 size-3.5'} />收藏</Button>
                 <Button variant='outline' size='sm' onClick={() => copyText(reader?.content || reader?.text)}><Copy className='mr-1.5 size-3.5' />复制全文</Button>
+                <select value={sendGid} onChange={(e) => setSendGid(e.target.value)} aria-label='选择发送群' className='h-9 rounded-md border bg-background px-2 text-sm'>
+                  <option value=''>选群…</option>
+                  {sendGroups.map((g) => <option key={g.group_id} value={g.group_id}>{g.name || g.group_id}</option>)}
+                </select>
+                <Button size='sm' onClick={sendToGroup}>发到群</Button>
               </span>
             </div>
           </SheetHeader>

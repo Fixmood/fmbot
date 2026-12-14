@@ -1584,6 +1584,10 @@ def test_intent_tool_selection_and_blank_codex_model(tmp_path):
     names = {schema["function"]["name"] for schema in selected}
     assert {"typing_domain", "douyin_inspect"} <= names
     assert "ai_draw" not in names and "code_exec" not in names
+    plain = {schema["function"]["name"] for schema in select_tool_schemas("秋天适合吃什么", schemas)}
+    assert "tool_enable" in plain and "ai_draw" not in plain and len(plain) < len(schemas)
+    weather = {schema["function"]["name"] for schema in select_tool_schemas("明天天气怎么样", schemas)}
+    assert "web_search" in weather
 
 
 def test_group_run_serialization_releases_cancelled_waiters(tmp_path):

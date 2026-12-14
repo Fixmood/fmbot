@@ -156,12 +156,14 @@ export function QQAvatar({ id, name, group, className }: { id?: any; name?: stri
   )
 }
 
-export function PageHeader({ title, desc, actions }: { title: string; desc?: ReactNode; actions?: ReactNode }) {
+export function PageHeader({ title, desc, actions, compact }: { title: string; desc?: ReactNode; actions?: ReactNode; compact?: boolean }) {
   return (
-    <div className='fm-page-header mb-5 flex flex-wrap items-end justify-between gap-4 border-b border-border/60 pb-4'>
+    <div className={compact
+      ? 'fm-page-header flex flex-wrap items-center justify-between gap-2 border-b border-border/60 pb-2'
+      : 'fm-page-header mb-5 flex flex-wrap items-end justify-between gap-4 border-b border-border/60 pb-4'}>
       <div className='fm-page-header-title min-w-0'>
-        <h1 className='text-2xl font-bold leading-tight tracking-tight text-foreground lg:text-[1.7rem]'>{title}</h1>
-        {desc ? <p className='mt-1.5 text-sm text-muted-foreground'>{desc}</p> : null}
+        <h1 className={compact ? 'text-lg font-bold leading-tight tracking-tight text-foreground lg:text-xl' : 'text-2xl font-bold leading-tight tracking-tight text-foreground lg:text-[1.7rem]'}>{title}</h1>
+        {desc && !compact ? <p className='mt-1.5 text-sm text-muted-foreground'>{desc}</p> : null}
       </div>
       {actions ? <div className='fm-page-header-actions flex flex-wrap items-center gap-2'>{actions}</div> : null}
     </div>

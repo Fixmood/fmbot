@@ -480,11 +480,13 @@ class ToolRegistry:
                 return {"ok": False, "error": "请选择有效工具标签。", "available_tags": sorted(TAG_TOOLS)}
             enabled = self.store.enable_thread_tags(str(ctx.get("conv_key") or ""), tags)
             if enabled is None:
-                return {"ok": False, "error": "需要已绑定的会话线程。"}
+                # No bound thread (normal QQ chat): enable for this run only;
+                # ReactEngine picks the tags up for the next model turn.
+                enabled = sorted(set(tags))
             allowed = {spec["function"]["name"] for spec in self.openai_schemas(bool(ctx.get("is_owner")))}
             return {"ok": True, "tags": enabled, "tools": sorted(set().union(*(TAG_TOOLS[tag] for tag in enabled)) & allowed)}
 
-        self.register("tool_enable", "为当前线程增加工具标签，下一次模型调用生效。不会额外授予工具的权限。",
+        self.register("tool_enable", "增加工具标签（web/media/typing/memory/code/qq/tasks），下一次模型调用生效。当前只带了基础工具，需要联网/生图/代码/QQ/定时等能力时先调它。不会额外授予权限。",
                       {"type": "object", "properties": {
                           "tags": {"type": "array", "items": {"type": "string", "enum": sorted(TAG_TOOLS)}},
                       }, "required": ["tags"]}, _enable_tools)

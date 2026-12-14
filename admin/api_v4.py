@@ -814,25 +814,26 @@ def _domain_ok(domain: Callable[..., Any], path: str, params: dict | None = None
 
 
 def library_list(domain: Any, limit: object = 20, offset: object = 0,
-                 q: object = "", difficulty: object = "", group_id: object = "") -> dict:
+                 q: object = "", difficulty: object = "", group_id: object = "", category: object = "") -> dict:
     """GET /api/v2/library?limit&offset&q&difficulty：文库分页列表（domain /library/list，缓存 30s）。"""
     limit_n = v2._int_param(limit, 20, 1, 100)
     offset_n = v2._int_param(offset, 0, 0, 100000)
     query_text = str(q or "").strip()[:120]
     difficulty_text = str(difficulty or "").strip()[:20]
     group_text = str(group_id or "").strip()[:32]
+    category_text = str(category or "").strip()[:32]
     ttl = CACHE_TTLS["library/list"]
 
     def build() -> dict:
         payload = _domain_ok(domain, "/library/list", {
             "limit": limit_n, "offset": offset_n,
-            "q": query_text, "difficulty": difficulty_text, "group_id": group_text,
+            "q": query_text, "difficulty": difficulty_text, "group_id": group_text, "category": category_text,
         })
         payload.setdefault("items", [])
         payload.setdefault("total", len(payload.get("items") or []))
         return payload
 
-    wrapped = cache_wrap("library/list", (limit_n, offset_n, query_text, difficulty_text, group_text), ttl, build)
+    wrapped = cache_wrap("library/list", (limit_n, offset_n, query_text, difficulty_text, group_text, category_text), ttl, build)
     data = dict(wrapped["value"])
     # B组：跟打进度（domain /library/stats 的 active_sessions 等，失败不阻断列表）
     try:
@@ -1017,9 +1018,22 @@ def ops_stats(wait: object = True, force: object = False) -> dict:
     def build() -> dict:
         out = v2.ops_request("stats", {}, timeout=90.0)
         payload = out.get("result") or {}
+        containers = []
+        for c in payload.get("containers") or []:
+            if isinstance(c, dict) and c.get("name") == "fm-cosmobot":
+                try:
+                    health = v2._fmbot_req("GET", "/health", None, 4.0)
+                    running = bool(health.get("ok"))
+                except Exception:
+                    running = False
+                containers.append({"name": "fmbot.service", "running": running,
+                                   "state": "running" if running else "stopped",
+                                   "status": "systemd 服务（非容器）", "health": "healthy" if running else ""})
+            else:
+                containers.append(c)
         return {
             "host": payload.get("host") or {},
-            "containers": payload.get("containers") or [],
+            "containers": containers,
             "summary": payload.get("summary") or {},
             "collected_at": payload.get("collected_at"),
             "collected_at_text": payload.get("collected_at_text") or "",
@@ -1086,12 +1100,23 @@ def ops_logs_v2(tail: object = 200, since: object = "", grep: object = "",
     ttl = CACHE_TTLS["ops/logs"]
 
     def build() -> dict:
+        try:
+            from urllib.parse import urlencode as _ue
+            fb = v2._fmbot_req("GET", "/v1/logs?" + _ue({"tail": tail_n, "grep": grep_text}), None, 12.0)
+            if isinstance(fb, dict) and fb.get("ok"):
+                lines = fb.get("lines") or []
+                return {"container": "fmbot.service", "tail": tail_n, "since": since_text,
+                        "grep": grep_text, "lines": lines, "count": len(lines),
+                        "total_lines": len(lines), "grep_matched": len(lines),
+                        "truncated": False, "source": "fmbot.service:journalctl"}
+        except Exception:
+            pass
         out = v2.ops_request("logs", {"tail": tail_n, "since": since_text, "grep": grep_text},
                              timeout=60.0)
         payload = out.get("result") or {}
         lines = payload.get("lines") if isinstance(payload.get("lines"), list) else []
         return {
-            "container": payload.get("container") or "fm-cosmobot",
+            "container": payload.get("container") or "fmbot.service",
             "tail": tail_n,
             "since": since_text,
             "grep": grep_text,
@@ -1110,7 +1135,7 @@ def ops_logs_v2(tail: object = 200, since: object = "", grep: object = "",
                          wait=_flag(wait, True), force=_flag(force))
     if result["warming"]:
         return _ops_warming_payload("logs", ttl, {
-            "container": "fm-cosmobot", "tail": tail_n, "since": since_text,
+            "container": "fmbot.service", "tail": tail_n, "since": since_text,
             "grep": grep_text, "lines": [], "count": 0})
     data = dict(result["value"] or {})
     data.update({"cached": result["cached"], "cache_age_seconds": result["age_seconds"],
@@ -1208,7 +1233,7 @@ def ops_rollback_safe(image: object = "", confirm: object = False, keep_old: obj
 
 
 def ops_config_backup() -> dict:
-    """POST /api/v2/ops/config-backup：备份 /opt/fm-cosmobot/runtime/config.toml 到 /opt/fm-admin/data/backups。"""
+    """POST /api/v2/ops/config-backup：备份 /opt/fmbot/legacy-runtime/config.toml 到 /opt/fm-admin/data/backups。"""
     out = v2.ops_request("config_backup", {}, timeout=60.0)
     payload = out.get("result") or {}
     return {

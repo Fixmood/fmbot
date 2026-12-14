@@ -20,7 +20,9 @@ def agent(tmp_path):
     seen = []
     tools.register("test_tool", "读记录", {"type": "object", "properties": {}},
                    lambda args, _ctx: seen.append(args) or {"ok": True, "value": args.get("item")})
-    return ReactEngine(cfg, vault, store, None, tools), seen
+    engine = ReactEngine(cfg, vault, store, None, tools)
+    engine._extra_visible_tools = {"test_tool"}
+    return engine, seen
 
 
 class ScriptedModel:
@@ -46,7 +48,7 @@ def test_no_default_turn_limit(agent, options):
     engine.llm = ScriptedModel()
     result = engine.run("逐个处理这些记录", is_humanlike_override=False, **options)
     assert result["answer"] == "任务完成"
-    assert engine.llm.calls == 13 and len(seen) == len(result["steps"]) == 12
+    assert engine.llm.calls == 13 and len(seen) == 12 and len([s for s in result["steps"] if s.get("tool")]) == 12
 
 
 def test_explicit_turn_limit_remains_compatible(agent):

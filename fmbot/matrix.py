@@ -470,21 +470,23 @@ class MatrixClient:
         is_owner = self._is_owner_sender(sender)
         management_owner = sender in self.cfg.matrix_superusers
         command_text = body.replace(bot_id, "").strip() if bot_id else body
-        command = chat_command(command_text)
+        _mx_mentions = ((content.get("m.mentions") or {}).get("user_ids") or []) if isinstance(content.get("m.mentions"), dict) else []
+        _at_others_only = bool(_mx_mentions) and bot_id not in _mx_mentions and not is_direct
+        command = None if _at_others_only else chat_command(command_text)
         if command is not None:
             evt["_fm_admin_command"] = command
             return True, command_text, management_owner, eid
-        if progress_request(command_text):
+        if not _at_others_only and progress_request(command_text):
             evt["_fm_progress"] = True
             return True, command_text, management_owner, eid
         if command_text == "/stop" and management_owner:
             return True, command_text, True, eid
         if not room_online(self.react.store, f"mx_room_{room_id}"):
             return False, "", False, ""
-        if body == "fix":
+        if body == "fix" and not _at_others_only:
             evt["_fm_huma_annotate"] = True
             return True, body, is_owner, eid
-        codes = fix_codes(body)
+        codes = None if _at_others_only else fix_codes(body)
         if codes is not None:
             evt["_fm_huma_codes"] = codes
             return True, body, is_owner, eid
@@ -590,7 +592,7 @@ class MatrixClient:
             if admin_command is not None:
                 await dispatch_chat_command(admin_command, store=self.react.store, cfg=self.cfg, room=conv_key,
                                             chat=room_id, is_owner=management_owner,
-                                            group=True, send=send, recall=recall)
+                                            group=True, send=send, recall=recall, sender=sender)
                 return
 
             await dispatch_typing_quick(self.react.tools, typing_command, {

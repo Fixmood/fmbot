@@ -17,6 +17,9 @@ import re
 import time
 from pathlib import Path
 
+from .auto_collect import (AUTO_COLLECT_DAILY_LIMIT, AUTO_COLLECT_HOURLY_LIMIT,
+                           AUTO_COLLECT_KEYWORD, auto_collect_global_enabled,
+                           auto_collect_group_enabled)
 from .scoped_memory import legacy_bridge_qq_id, read_memory, write_memory
 
 SENSITIVE_KEY = "behavior_sensitive_words"
@@ -158,6 +161,7 @@ def group_config(store, cfg, gid: str) -> dict:
         "has_own_style": bool(style),
         "default_style": default_style,
         "saved_image_enabled": store.get_kv(f"saved_image:qq_group_{gid}", "1") != "0",
+        "auto_collect_enabled": auto_collect_group_enabled(store, f"qq_group_{gid}"),
     }
 
 
@@ -186,6 +190,9 @@ def set_group(store, cfg, body: dict) -> dict:
     if "saved_image_enabled" in body and body["saved_image_enabled"] is not None:
         store.set_kv(f"saved_image:qq_group_{gid}",
                      "1" if body["saved_image_enabled"] else "0")
+    if "auto_collect_enabled" in body and body["auto_collect_enabled"] is not None:
+        store.set_kv(f"auto_collect:qq_group_{gid}",
+                     "1" if body["auto_collect_enabled"] else "0")
     if "active" in body and body["active"] is not None:
         # 发言白名单：cfg.active_groups 现读现生效 + runtime overrides 持久化 + 注册表同步
         if not isinstance(body["active"], bool):
@@ -250,8 +257,33 @@ def _clean_keyword(keyword: object) -> str:
     return kw
 
 
+def auto_collect_overview(store, groups: list[dict]) -> dict:
+    return {
+        "global_enabled": auto_collect_global_enabled(store),
+        "keyword": AUTO_COLLECT_KEYWORD,
+        "daily_limit_per_group": AUTO_COLLECT_DAILY_LIMIT,
+        "hourly_limit_per_group": AUTO_COLLECT_HOURLY_LIMIT,
+        "per_group": {g["group_id"]: auto_collect_group_enabled(
+            store, f"qq_group_{g['group_id']}") for g in groups},
+        "stats": store.auto_collect_stats(),
+    }
+
+
 def set_saved_images(store, body: dict) -> dict:
     action = str(body.get("action") or "")
+    if action == "auto_collect":
+        # 后台开关：不带 group_id 改全局，带 group_id 改该群（与群内命令同状态）。
+        enabled = body.get("enabled")
+        if not isinstance(enabled, bool):
+            raise BehaviorError("enabled 必须是布尔值 true/false。")
+        if body.get("group_id"):
+            gid = _group_id(body)
+            store.set_kv(f"auto_collect:qq_group_{gid}", "1" if enabled else "0")
+            return {"ok": True, "group_id": gid, "auto_collect_enabled": enabled,
+                    "saved_images": store.saved_images_admin()}
+        store.set_kv("auto_collect:global", "1" if enabled else "0")
+        return {"ok": True, "auto_collect_global_enabled": enabled,
+                "saved_images": store.saved_images_admin()}
     if action in ("delete", "delete_keyword") and body.get("confirm") is not True:
         raise BehaviorError("删除需带 confirm=true（前端二次确认后才传）。")
     if action == "delete":
@@ -310,6 +342,7 @@ def overview(store, cfg, group_id: str = "") -> dict:
         "blocked_users": blocked_users(store),
         "schedules": store.admin_schedules(),
         "saved_images": store.saved_images_admin(),
+        "auto_collect": auto_collect_overview(store, groups),
     }
 
 

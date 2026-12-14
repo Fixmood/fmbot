@@ -19,8 +19,8 @@ CUSTOM_SKILLS_DIR = DATA_DIR / "custom_skills"
 RUNTIME_CFG_FILE = BASE_DIR / "runtime" / "config.json"
 
 # Optional read-only legacy bridge defaults when migrating from fm-cosmobot
-LEGACY_TOML = Path(os.environ.get("FMBOT_LEGACY_TOML") or "/opt/fm-cosmobot/runtime/config.toml")
-LEGACY_TAVILY_JSON = Path(os.environ.get("FMBOT_LEGACY_TAVILY") or "/opt/fm-cosmobot/runtime/tavily-keys.json")
+LEGACY_TOML = Path(os.environ.get("FMBOT_LEGACY_TOML") or "/opt/fmbot/legacy-runtime/config.toml")
+LEGACY_TAVILY_JSON = Path(os.environ.get("FMBOT_LEGACY_TAVILY") or "/opt/fmbot/legacy-runtime/tavily-keys.json")
 
 
 @dataclass
@@ -84,12 +84,12 @@ class BotConfig:
     bili_url: str = "http://172.20.0.1:18790"
     douyin_url: str = "http://172.20.0.1:18789"
     domain_url: str = "http://172.20.0.4:8077"
-    memory_dir: str = "/opt/fm-cosmobot/runtime/memory"
-    humanlike_dir: str = "/opt/fm-cosmobot/runtime/humanlike"
+    memory_dir: str = "/opt/fmbot/legacy-runtime/memory"
+    humanlike_dir: str = "/opt/fmbot/legacy-runtime/humanlike"
     humanlike_cache_ttl: float = 15.0
     group_gate_enabled: bool = False
     inbound_delete_patterns: list[str] = field(default_factory=list)
-    huma_decode_script: str = "/opt/fm-cosmobot/runtime/huma/decode.py"
+    huma_decode_script: str = "/opt/fmbot/legacy-runtime/huma/decode.py"
     matrix_enabled: bool = False
     matrix_homeserver: str = ""
     matrix_user: str = ""
@@ -104,8 +104,8 @@ class BotConfig:
     fish_model: str = "s2.1-pro-free"
     fish_voice: str = "7f92f8afb8ec43bf81429cc1c9199cb1"
     memes_file: str = "/opt/fm-agy-bridge/memes.json"
-    legacy_db_path: str = "/opt/fm-cosmobot/runtime/cosmobot.sqlite3"
-    legacy_media_root: str = "/opt/fm-cosmobot/runtime"
+    legacy_db_path: str = "/opt/fmbot/legacy-runtime/cosmobot.sqlite3"
+    legacy_media_root: str = "/opt/fmbot/legacy-runtime"
 
 
 def load_runtime() -> tuple[BotConfig, CredentialVault]:
@@ -157,7 +157,7 @@ def load_runtime() -> tuple[BotConfig, CredentialVault]:
         except Exception:
             pass
 
-    legacy_bridge = Path("/opt/fm-cosmobot/runtime/fm-bridge-config.json")
+    legacy_bridge = Path("/opt/fmbot/legacy-runtime/fm-bridge-config.json")
     if legacy_bridge.is_file():
         try:
             bobj = json.loads(legacy_bridge.read_text(encoding="utf-8", errors="ignore"))

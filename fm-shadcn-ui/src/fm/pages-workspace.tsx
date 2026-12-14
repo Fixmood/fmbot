@@ -43,6 +43,17 @@ function namesFromMessages(rows: any[]): Record<string, string> {
     .map((row) => [String(row.sender_id), msgSender(row)]))
 }
 
+function cleanPreview(raw: any, names: Record<string, string> = {}): string {
+  return decodeEntities(String(raw || ''))
+    .replace(/\[CQ:at,qq=(\d+|all)(?:,[^\]]*)?\]/g, (_m, qq: string) =>
+      qq === 'all' ? '@全体成员' : `@${names[qq] || '某人'}`)
+    .replace(/\[CQ:image[^\]]*\]/g, '[图片]')
+    .replace(/\[CQ:record[^\]]*\]/g, '[语音]')
+    .replace(/\[CQ:face[^\]]*\]/g, '[表情]')
+    .replace(/\[CQ:reply[^\]]*\]/g, '')
+    .replace(/\[CQ:[a-zA-Z]+[^\]]*\]/g, '')
+    .replace(/\s+/g, ' ').trim()
+}
 async function loadMemberNames(): Promise<Record<string, string>> {
   const res = await fmGet('/api/v2/members/all?limit=1000')
   return Object.fromEntries((res.members || []).flatMap((member: any) => {
@@ -357,12 +368,6 @@ export function OverviewPage() {
   const [fails, setFails] = useState<string[]>([])
   const [refreshAt, setRefreshAt] = useState<number | null>(null)
   const [busyBtn, setBusyBtn] = useState('')
-  const [shortcutOrder, setShortcutOrder] = useState<string[]>(() => {
-    try { return JSON.parse(localStorage.getItem('fm-overview-shortcuts') || '[]') } catch { return [] }
-  })
-  const [shortcutFav, setShortcutFav] = useState<string[]>(() => {
-    try { return JSON.parse(localStorage.getItem('fm-overview-shortcut-fav') || '[]') } catch { return [] }
-  })
   const load = useCallback(async () => {
     const failed: string[] = []
     const wrap = (name: string, p: Promise<any>, fb: any) => p.catch((e: any) => { failed.push(`${name}：${e?.message || '失败'}`); return fb })
@@ -370,10 +375,10 @@ export function OverviewPage() {
       wrap('模型', fmGet('/api/v2/models'), {}),
       wrap('拟人', fmGet('/api/v2/humanlike'), { scopes: [] }),
       wrap('群列表', fmGet('/api/v2/groups'), { items: [] }),
-      wrap('最新消息', fmGet('/api/v2/messages?limit=14'), { rows: [] }),
+      wrap('最新消息', fmGet('/api/v2/messages?limit=40'), { rows: [] }),
       wrap('消息趋势', fmGet('/api/v2/analytics/messages?days=7'), { daily: [] }),
       wrap('延迟', fmGet('/api/v2/analytics/latency?days=7'), { ms: {}, histogram: [] }),
-      wrap('跟打排行', fmGet('/api/v2/members/leaderboard?days=7&limit=12'), {}),
+      wrap('跟打成绩', fmGet('/api/v2/members/leaderboard?days=7&limit=12'), {}),
       wrap('FM核心', fmGet('/api/v2/fmbot/overview', 8000), null),
       wrap('盯梢汇总', fmGet('/api/v2/overview', 12000), null),
     ])
@@ -382,6 +387,8 @@ export function OverviewPage() {
     const groupMap: Record<string, string> = {}
     groups.forEach((g: any) => { if (g.group_id != null) groupMap[String(g.group_id)] = g.name || String(g.group_id) })
     setData({ mod, hl, groups, groupMap, msgs, aMsg, aLat, lb, quota: null, errs: null, fmbot, watch: ov?.watch || null })
+    fmGet('/api/v2/models/apifuli', 15000).then((a:any)=>setData((prev:any)=>(prev?{...prev,apifuli:a}:prev))).catch(()=>{})
+    fmGet('/api/v2/models/apifuli/nightly', 15000).then((n:any)=>setData((prev:any)=>(prev?{...prev,nightly:n}:prev))).catch(()=>{})
     fmGet('/api/v2/models/quota', 20000).then((q) => setData((prev: any) => (prev ? { ...prev, quota: q, quotaErr: '' } : prev)))
       .catch((e: any) => setData((prev: any) => (prev ? { ...prev, quotaErr: e?.message || '额度加载失败' } : prev)))
     fmGet('/api/errors/stats', 8000).then((e) => setData((prev: any) => (prev ? { ...prev, errs: e } : prev)))
@@ -415,7 +422,6 @@ export function OverviewPage() {
   const p90 = data.aLat?.ms?.p90 || 0
   const curProvider = data.mod?.active_model_label || data.mod?.current_provider || '—'
   const msgList = data.msgs?.rows || []
-  const ranks = data.lb?.items || []
   const curAccCard = (data.quota?.account_cards || []).find((c: any) => c.is_current) || (data.quota?.account_cards || [])[0]
   const health = data.fmbot?.health || null
   const coreOk = health ? !!health.ok : null
@@ -426,6 +432,8 @@ export function OverviewPage() {
   const errTrend: any[] = data.errs?.trend || []
   const err7 = errTrend.reduce((sum: number, d: any) => sum + (Number(d.count) || 0), 0)
   const errToday = errTrend.length ? Number(errTrend[errTrend.length - 1].count) || 0 : 0
+  const slowToday = Number(data.errs?.slow_today || 0)
+  const isApifuli = /apifuli/i.test(curProvider)
   const quotaAlert = (curAccCard?.bars || []).some((b: any) => b.status === 'danger' || b.status === 'warn')
   // overview.watch 与 fmbot goals 按 id 合并去重：watch 的到期推算/结果为准，goals 补标题等字段
   const watchById = new Map<string, any>((watch?.items || []).map((w: any) => [String(w.id), w]))
@@ -446,43 +454,83 @@ export function OverviewPage() {
       _dueSoon: g.due_soon != null ? !!g.due_soon : (!!effNext && effNext >= Date.now() && effNext - Date.now() < 3600000) }
   }).sort((a: any, b: any) => (Number(b._overdue) - Number(a._overdue)) || ((a._nextDue || Infinity) - (b._nextDue || Infinity)))
   const dueGoals = goalList.filter((g: any) => g._overdue || g._dueSoon)
-  const SHORTCUTS = [
-    { key: 'chat', label: '实时聊天', to: 'chat' }, { key: 'history', label: '历史消息', to: 'history' },
-    { key: 'report', label: '群日报', to: 'report' }, { key: 'groups', label: '群与会话', to: 'groups' },
-    { key: 'skills', label: '技能与盯梢', to: 'skills' }, { key: 'typing', label: '跟打排行', to: 'typing' },
-    { key: 'models', label: '模型与额度', to: 'models' }, { key: 'qq', label: 'QQ 空间', to: 'qq' },
-    { key: 'ops', label: '日志与运维', to: 'ops' },
-  ]
-  const orderedShortcuts = [...SHORTCUTS].sort((a, b) => {
-    const fa = shortcutFav.includes(a.key) ? 0 : 1; const fb = shortcutFav.includes(b.key) ? 0 : 1
-    if (fa !== fb) return fa - fb
-    const ia = shortcutOrder.indexOf(a.key); const ib = shortcutOrder.indexOf(b.key)
-    return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib)
-  })
-  const moveShortcut = (key: string, dir: number) => {
-    const keys = orderedShortcuts.map((x) => x.key)
-    const i = keys.indexOf(key); const j = i + dir
-    if (j < 0 || j >= keys.length) return
-    ;[keys[i], keys[j]] = [keys[j], keys[i]]
-    setShortcutOrder(keys)
-    try { localStorage.setItem('fm-overview-shortcuts', JSON.stringify(keys)) } catch {}
-  }
-  const toggleShortcutFav = (key: string) => {
-    const next = shortcutFav.includes(key) ? shortcutFav.filter((k) => k !== key) : [...shortcutFav, key]
-    setShortcutFav(next)
-    try { localStorage.setItem('fm-overview-shortcut-fav', JSON.stringify(next)) } catch {}
-  }
   const jumpToChat = (m: any) => {
     const cid = String(m.chat_id || m.group_id || '')
     if (cid) {
       const kind = (m.kind_key === 'ChatPrivate' || m.kind_key === 'ChatDirect') ? 'private' : 'group'
-      try { sessionStorage.setItem('fm-chat-target', JSON.stringify({ id: cid, kind })) } catch {}
+      const tsMs = Date.parse(String(m.recorded_at || '').replace(' ', 'T').replace(/\+0000$/, 'Z'))
+      try { sessionStorage.setItem('fm-chat-target', JSON.stringify({
+        id: cid, kind,
+        ts: Number.isFinite(tsMs) ? Math.floor(tsMs / 1000) : undefined,
+        sender_id: m.sender_id || '', prompt: msgText(m).slice(0, 80), duration_ms: 0,
+      })) } catch {}
     }
     go('chat')
   }
+  // 最新消息：同人同会话连续消息合并成一行，只展示最近 6 组
+  const groupedMsgs: any[] = []
+  for (const m of msgList) {
+    const last = groupedMsgs[groupedMsgs.length - 1]
+    if (last && String(last.m.sender_id || '') === String(m.sender_id || '')
+      && String(last.m.chat_id || '') === String(m.chat_id || '') && !!last.m.is_bot === !!m.is_bot) {
+      last.count += 1; last.items.push(m)
+    } else groupedMsgs.push({ m, count: 1, items: [m] })
+    if (groupedMsgs.length >= 6 && groupedMsgs[groupedMsgs.length - 1].m !== m) break
+  }
+  const latestMsgs = groupedMsgs.slice(0, 6)
+  const scoreFold = (m: any): string => {
+    const t = msgText(m)
+    const hit = t.match(/速度\s*([\d.]+)/)
+    if (hit && /(击键|键准|字数|第.+段)/.test(t)) return `打了 ${hit[1]} 字/分`
+    return ''
+  }
+  const mentionsFM = (m: any): boolean => {
+    const raw = String(m?.body_text || m?.content || m?.text || '')
+    return /\[CQ:at,qq=3471095459[,\]]/.test(raw) || /(^|\s)@FM\b/i.test(raw)
+  }
+  // 右侧待处理：待审批（社交+高危）/ 技能失败 / 慢轨迹 / 额度
+  const socialPending = (data.fmbot?.social_events || []).filter((e: any) => e.status === 'pending')
+  const approvalPending = (data.fmbot?.approvals || []).filter((a: any) => a.status === 'pending')
+  const skillFails = (data.fmbot?.builtin_skills || [])
+    .map((sk: any) => ({ sk, fail: (sk.recent_calls || []).find((c: any) => !c.ok) }))
+    .filter((x: any) => x.fail && (x.sk.fail_calls || 0) > 0)
+    .sort((a: any, b: any) => (b.sk.last_call_at || 0) - (a.sk.last_call_at || 0)).slice(0, 3)
+  const slowTraces = [...(data.fmbot?.traces || [])]
+    .filter((t: any) => (t.duration_ms || 0) >= 15000)
+    .sort((a: any, b: any) => (b.duration_ms || 0) - (a.duration_ms || 0)).slice(0, 3)
+  const quotaBars = (data.quota?.account_cards || []).flatMap((c: any) =>
+    (c.bars || []).map((b: any) => ({ ...b, card: c.name || c.id || '' })))
+  const apifuliBal = data.apifuli?.balance
+  // 主力/接力/杂活实测状态：全部读真实配置与 traces，不写死模型名
+  const activeFamilyModel = (data.mod?.families || []).flatMap((f: any) => f.models || []).find((m: any) => m.active)
+  const mainModel = activeFamilyModel ? `${activeFamilyModel.name}${data.mod?.current_effort ? ' · ' + String(data.mod.current_effort).replace(/^./, (c: string) => c.toUpperCase()) : ''}` : (data.mod?.active_model_label || data.mod?.current_model || '—')
+  const latestTrace = [...(data.fmbot?.traces || [])].sort((a: any, b: any) => (b.created_at || 0) - (a.created_at || 0))[0]
+  const latestActual = latestTrace?.provider || ''
+  const latestChain: string[] = latestTrace?.steps?.[0]?.provider_chain || []
+  const fallback = data.quota?.fallback || null
+  const relayChain = [
+    health?.agy_model || data.mod?.current_model,
+    health?.codex_model,
+    data.apifuli?.model ? `apifuli/${data.apifuli.model}` : '',
+    health?.deepseek_model,
+  ].filter(Boolean) as string[]
+  const nightlyOn = Object.entries(data.nightly?.switches || {}).filter(([, v]) => v).length
+  const nightlyTotal = Object.keys(data.nightly?.switches || {}).length
+  const decidePending = async (kind: 'social' | 'approval', item: any, approve: boolean) => {
+    const label = kind === 'social' ? '社交待审' : (item.title || '高危操作')
+    if (!(await confirmAsk(`${approve ? '批准' : '拒绝'}${label}？`,
+      approve ? '批准后将真实执行。' : '拒绝后该申请作废。', !approve))) return
+    setBusyBtn(`${kind}-${item.id}`)
+    try {
+      await fmPost(kind === 'social' ? '/api/v2/social/decide' : '/api/v2/fmbot/approvals',
+        { id: item.id, approve }, 20000)
+      toast.success(approve ? '已批准' : '已拒绝')
+      await load()
+    } catch (e: any) { toast.error(e?.message || '处理失败') } finally { setBusyBtn('') }
+  }
 
   return (
-    <div className='fm-overview flex flex-col gap-4 sm:gap-5 lg:min-h-[calc(100dvh-9.5rem)]'>
+    <div className='fm-overview flex flex-col gap-3 sm:gap-4 lg:min-h-[calc(100dvh-9.5rem)]'>
       <PageHeader
         title='概览'
         desc={
@@ -542,9 +590,9 @@ export function OverviewPage() {
               当前模型{quotaAlert && <span className='rounded-full bg-amber-500/15 px-1.5 py-px text-[11px] font-semibold text-amber-600 dark:text-amber-400'>额度告警</span>}
             </div>
             <div className='mt-1.5 truncate font-mono text-base font-semibold text-foreground'>{curProvider}</div>
-            {!data.quota && !data.quotaErr && <div className='mt-2 h-4 w-36 animate-pulse rounded bg-muted' aria-label='额度加载中' />}
+            {isApifuli ? <div className='mt-1 text-xs text-muted-foreground'>{data.apifuli?.balance ? `余额 ${Number(data.apifuli.balance.remaining ?? 0).toFixed(2)} ${data.apifuli.balance.unit || 'USD'} · 今日 ${data.apifuli.balance.today_requests ?? '—'} 次` : '余额同步中…'}</div> : (!data.quota && !data.quotaErr && <div className='mt-1 text-xs text-muted-foreground'>额度同步中…</div>)}
             {data.quotaErr && <div className='mt-1 text-xs text-rose-500'>额度加载失败：{data.quotaErr}</div>}
-            {curAccCard?.bars?.length > 0 && (
+            {!isApifuli && curAccCard?.bars?.length > 0 && (
               <div className='mt-2 flex flex-wrap gap-4'>
                 {curAccCard.bars.slice(0, 2).map((b: any) => {
                   const pct = Math.max(0, Math.min(100, Number(b.pct ?? 0)))
@@ -586,6 +634,7 @@ export function OverviewPage() {
                   今日异常 {errToday} · 7 日 {err7}
                 </button>
               )}
+              {slowToday > 0 && (<button type='button' onClick={() => setErrOpen(true)} title='慢接口明细（不计入异常）' className='rounded-full bg-muted/60 px-2.5 py-1 font-medium text-muted-foreground ring-1 ring-border hover:bg-muted'>慢接口 {slowToday}</button>)}
               {activeGoals > 0 && (
                 <button type='button' onClick={() => go('skills')} title='查看盯梢目标'
                   className='rounded-full bg-muted/60 px-2.5 py-1 font-medium text-muted-foreground ring-1 ring-border transition-colors hover:bg-muted'>
@@ -607,7 +656,38 @@ export function OverviewPage() {
       </Card>
 
 
-      <div className={`grid gap-4 sm:gap-5 ${goalList.length ? 'lg:grid-cols-2' : 'lg:grid-cols-1'}`}>
+      <Card>
+        <CardContent className='flex flex-wrap items-center gap-x-6 gap-y-2 py-3 text-[13px]'>
+          <span className='inline-flex min-w-0 flex-wrap items-center gap-1.5'>
+            <span className='font-medium text-muted-foreground'>主力</span>
+            <span className='font-mono font-semibold'>{mainModel}</span>
+            {fallback?.active
+              ? <span className='rounded-full bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-400'>接力中 → {fallback.target || fallback.tier || '备用'}{fallback.reason ? `（${fallback.reason}）` : ''}</span>
+              : <span className='rounded-full bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-400'>未接力</span>}
+          </span>
+          <span className='inline-flex min-w-0 flex-wrap items-center gap-1.5'>
+            <span className='font-medium text-muted-foreground'>最近实际</span>
+            <span className='break-all font-mono'>{latestActual || '暂无 traces'}</span>
+            {latestTrace?.created_at ? <span className='text-xs text-muted-foreground'>{relTime(latestTrace.created_at * 1000)}</span> : null}
+            {latestChain.length > 1 && <span className='break-all font-mono text-xs text-muted-foreground'>链 {latestChain.join(' → ')}</span>}
+          </span>
+          <span className='inline-flex min-w-0 flex-wrap items-center gap-1.5'>
+            <span className='font-medium text-muted-foreground'>接力链</span>
+            <span className='break-all font-mono text-xs'>{relayChain.length ? relayChain.join(' → ') : '读取中…'}</span>
+          </span>
+          <span className='inline-flex min-w-0 flex-wrap items-center gap-1.5'>
+            <span className='font-medium text-muted-foreground'>杂活</span>
+            <span className='break-all font-mono text-xs'>apifuli{data.apifuli?.model ? '/' + data.apifuli.model : ''}</span>
+            <span className='text-xs text-muted-foreground'>
+              夜间 {data.nightly?.schedule || '—'}{nightlyTotal ? ` · 开 ${nightlyOn}/${nightlyTotal}` : ''}
+              {data.nightly?.latest?.ran_at ? ` · 上次 ${String(data.nightly.latest.ran_at).slice(5, 16).replace('T', ' ')}` : ''}
+              {apifuliBal ? ` · 余额 ${Number(apifuliBal.remaining ?? 0).toFixed(2)} ${apifuliBal.unit || 'USD'}` : ''}
+            </span>
+          </span>
+        </CardContent>
+      </Card>
+
+      {goalList.length > 0 && (<div className='grid gap-4 sm:gap-5 lg:grid-cols-1'>
         {goalList.length > 0 && (
         <Card>
           <CardHeader className='flex flex-row items-center justify-between pb-2'>
@@ -639,25 +719,7 @@ export function OverviewPage() {
           </CardContent>
         </Card>
         )}
-        <Card>
-          <CardHeader className='pb-2'>
-            <CardTitle className='text-base'>快捷区</CardTitle>
-            <CardDescription>点星收藏置顶，↑↓ 调整顺序（保存在本机浏览器）</CardDescription>
-          </CardHeader>
-          <CardContent className='flex flex-wrap gap-2'>
-            {orderedShortcuts.map((sc) => (
-              <span key={sc.key} className={cn('inline-flex items-center gap-1 rounded-full border py-1 pl-3 pr-1.5 text-sm', shortcutFav.includes(sc.key) && 'border-amber-400/60 bg-amber-500/5')}>
-                <button type='button' className='font-medium hover:underline' onClick={() => go(sc.to)}>{sc.label}</button>
-                <button type='button' aria-label={shortcutFav.includes(sc.key) ? '取消收藏' : '收藏'} title='收藏置顶' className='p-1 text-muted-foreground hover:text-amber-500' onClick={() => toggleShortcutFav(sc.key)}>
-                  <Star className={cn('size-3.5', shortcutFav.includes(sc.key) && 'fill-amber-400 text-amber-400')} />
-                </button>
-                <button type='button' aria-label='前移' className='p-0.5 text-muted-foreground hover:text-foreground' onClick={() => moveShortcut(sc.key, -1)}><ArrowUp className='size-3.5' /></button>
-                <button type='button' aria-label='后移' className='p-0.5 text-muted-foreground hover:text-foreground' onClick={() => moveShortcut(sc.key, 1)}><ArrowDown className='size-3.5' /></button>
-              </span>
-            ))}
-          </CardContent>
-        </Card>
-      </div>
+      </div>)}
 
       <div className='grid grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-4'>
         {[
@@ -702,7 +764,7 @@ export function OverviewPage() {
               <CardDescription>累计 {fmtNum(daily.reduce((s: number, r: any) => s + (r.total || 0), 0))} 条消息</CardDescription>
             </div>
           </CardHeader>
-          <CardContent className='h-52 sm:h-60 lg:h-[clamp(300px,32dvh,380px)]'>
+          <CardContent className='h-52 sm:h-60 lg:h-[clamp(230px,28dvh,320px)]'>
             {daily.length ? (
             <Suspense fallback={<ChartFallback />}><MsgTrendChart daily={daily} /></Suspense>
             ) : <div className='flex h-full items-center justify-center text-sm text-muted-foreground'>暂无消息趋势数据</div>}
@@ -714,7 +776,7 @@ export function OverviewPage() {
             <CardTitle>响应耗时分布</CardTitle>
             <CardDescription>P50 {fmtMs(p50)} · P90 {fmtMs(p90)}</CardDescription>
           </CardHeader>
-          <CardContent className='h-52 sm:h-60 lg:h-[clamp(300px,32dvh,380px)]'>
+          <CardContent className='h-52 sm:h-60 lg:h-[clamp(230px,28dvh,320px)]'>
             {hist.length ? (
             <Suspense fallback={<ChartFallback />}><RespHistChart hist={hist} /></Suspense>
             ) : <div className='flex h-full items-center justify-center text-sm text-muted-foreground'>暂无响应耗时数据</div>}
@@ -722,51 +784,126 @@ export function OverviewPage() {
         </Card>
       </div>
 
-      <div className='grid gap-4 sm:gap-5 lg:min-h-0 lg:flex-1 lg:grid-cols-2'>
-        <Card className='flex min-h-0 flex-col'>
-          <CardHeader className='flex flex-row items-center justify-between'>
-            <CardTitle>最新消息</CardTitle>
+      <div className='grid items-stretch gap-3 sm:gap-4 lg:min-h-0 lg:flex-1 lg:grid-cols-2'>
+        <Card className='flex h-full min-h-0 flex-col'>
+          <CardHeader className='flex flex-row items-center justify-between pb-2'>
+            <CardTitle className='text-base'>最新消息</CardTitle>
             <Button variant='ghost' size='sm' onClick={() => go('chat')}>进入聊天室 →</Button>
           </CardHeader>
-          <CardContent className='divide-y divide-border/60 lg:min-h-[300px] lg:flex-1 lg:overflow-y-auto'>
-            {msgList.length ? msgList.slice(0, 12).map((m: any, i: number) => (
-              <div key={m.id} onClick={() => jumpToChat(m)} title='进入该会话' className={cn('flex cursor-pointer items-center gap-3 rounded-md px-2 py-3 transition-colors hover:bg-muted/50', i >= 6 && 'hidden lg:flex')}>
-                <QQAvatar id={m.is_bot ? '3471095459' : m.sender_id} name={msgSender(m)} className='size-9' />
+          <CardContent className='flex-1 divide-y divide-border/60 py-1 lg:min-h-[264px]'>
+            {latestMsgs.length ? latestMsgs.map((g: any) => {
+              const m = g.m
+              const folded = g.items.map(scoreFold).find(Boolean) || ''
+              const atFM = g.items.some(mentionsFM)
+              const imgs = g.items.flatMap((x: any) => (x.images || []).map(imgSrc).filter(Boolean))
+              const preview = folded || msgText(m) || (imgs.length ? `[图片 ×${imgs.length}]` : '')
+              return (
+              <div key={m.id} onClick={() => jumpToChat(m)} title='直达该会话这条消息'
+                className={cn('flex cursor-pointer items-center gap-2.5 rounded-md px-2 py-2 transition-colors hover:bg-muted/50',
+                  atFM && 'bg-amber-500/5 shadow-[inset_2px_0_0] shadow-amber-500/70')}>
+                <QQAvatar id={m.is_bot ? '3471095459' : m.sender_id} name={msgSender(m)} className='size-8 shrink-0' />
                 <div className='min-w-0 flex-1'>
-                  <div className='flex items-center gap-2'>
+                  <div className='flex items-center gap-1.5'>
                     <span className='truncate text-sm font-medium'>{msgSender(m)}</span>
-                    <Badge variant='outline' className='text-[11px] font-normal'>{data.groupMap[String(m.chat_id)] || (m.kind_key === 'ChatPrivate' ? `私聊 ${m.chat_id}` : `群聊 ${m.chat_id}`)}</Badge>
+                    <Badge variant='outline' className='max-w-36 truncate text-[11px] font-normal'>{data.groupMap[String(m.chat_id)] || (m.kind_key === 'ChatPrivate' ? '私聊' : '群聊')}</Badge>
+                    {atFM && <Badge className='shrink-0 bg-amber-500 px-1.5 text-[10px] text-white'>@FM</Badge>}
+                    {g.count > 1 && <span className='shrink-0 text-[11px] text-muted-foreground'>连发 {g.count} 条</span>}
                   </div>
-                  <p className='mt-0.5 truncate text-[13px] text-muted-foreground'>{msgText(m)}</p>
+                  <p className='mt-0.5 truncate text-[13px] text-muted-foreground'>{preview}</p>
                 </div>
+                {imgs.length > 0 && (
+                  <span className='relative shrink-0'>
+                    <img src={imgs[0]} alt='消息图片' loading='lazy' referrerPolicy='no-referrer'
+                      className='size-10 rounded-md border object-cover' />
+                    {imgs.length > 1 && <span className='absolute -right-1 -top-1 rounded-full bg-foreground px-1 text-[10px] font-semibold text-background'>{imgs.length}</span>}
+                  </span>
+                )}
                 <span className='shrink-0 text-xs tabular-nums text-muted-foreground' title={fmtTime(m.recorded_at)}>{relTime(m.recorded_at)}</span>
-              </div>
-            )) : <Empty>暂无消息</Empty>}
+              </div>)}) : <Empty>暂无消息</Empty>}
           </CardContent>
         </Card>
 
-        <Card className='flex min-h-0 flex-col'>
-          <CardHeader className='flex flex-row items-center justify-between'>
-            <CardTitle>近 7 天跟打排行</CardTitle>
-            <Button variant='ghost' size='sm' onClick={() => go('typing')}>完整榜单 →</Button>
+        <Card className='flex h-full min-h-0 flex-col'>
+          <CardHeader className='flex flex-row items-center justify-between pb-2'>
+            <CardTitle className='text-base'>待处理</CardTitle>
+            <Button variant='ghost' size='sm' onClick={() => go('skills')}>技能与审批 →</Button>
           </CardHeader>
-          <CardContent className='divide-y divide-border/60 lg:min-h-[300px] lg:flex-1 lg:overflow-y-auto'>
-            {ranks.length ? ranks.slice(0, 12).map((r: any, i: number) => (
-              <div key={r.user_id || i} onClick={() => go('typing')} className={cn('flex cursor-pointer items-center gap-3 rounded-md px-2 py-3 transition-colors hover:bg-muted/50', i >= 6 && 'hidden lg:flex')}>
-                <span className={cn('flex size-7 shrink-0 items-center justify-center rounded-md text-[13px] font-bold tabular-nums',
-                  i < 3 ? 'bg-primary text-primary-foreground' : 'bg-muted text-muted-foreground')}>{r.rank || i + 1}</span>
-                <QQAvatar id={r.user_id} name={r.user_name} className='size-9' />
-                <div className='min-w-0 flex-1'>
-                  <div className='truncate text-sm font-medium'>{r.user_name || r.user_id}</div>
-                  <div className='mt-0.5 text-[13px] text-muted-foreground'>极速 {r.best_speed ? Number(r.best_speed).toFixed(1) : '—'} · 键准 {r.avg_accuracy ? Number(r.avg_accuracy).toFixed(1) + '%' : '—'}</div>
+          <CardContent className='flex-1 space-y-3 overflow-y-auto py-1 lg:min-h-[264px]'>
+            <div>
+              <div className='mb-1 text-xs font-semibold text-muted-foreground'>待审批 {socialPending.length + approvalPending.length}</div>
+              {(socialPending.length + approvalPending.length) ? (
+                <div className='divide-y divide-border/60'>
+                  {socialPending.slice(0, 3).map((ev: any) => (
+                    <div key={`s-${ev.id}`} className='flex items-center gap-2 py-1.5'>
+                      <div className='min-w-0 flex-1'>
+                        <div className='truncate text-[13px] font-medium'>{ev.group_name || ev.user_name || ev.kind}{ev.simulated ? '（模拟）' : ''}</div>
+                        <div className='truncate text-xs text-muted-foreground'>{ev.detail || ev.kind} · {relTime(ev.created_at)}</div>
+                      </div>
+                      <Button size='sm' className='h-7 shrink-0 px-2 text-xs' disabled={busyBtn === `social-${ev.id}`} onClick={() => decidePending('social', ev, true)}>批准</Button>
+                      <Button size='sm' variant='outline' className='h-7 shrink-0 px-2 text-xs' disabled={busyBtn === `social-${ev.id}`} onClick={() => decidePending('social', ev, false)}>拒绝</Button>
+                    </div>
+                  ))}
+                  {approvalPending.slice(0, 3).map((a: any) => (
+                    <div key={`a-${a.id}`} className='flex items-center gap-2 py-1.5'>
+                      <div className='min-w-0 flex-1'>
+                        <div className='truncate text-[13px] font-medium'>{a.title}</div>
+                        <div className='truncate text-xs text-muted-foreground'>{a.kind} · {relTime(a.created_at)}</div>
+                      </div>
+                      <Button size='sm' className='h-7 shrink-0 px-2 text-xs' disabled={busyBtn === `approval-${a.id}`} onClick={() => decidePending('approval', a, true)}>批准</Button>
+                      <Button size='sm' variant='outline' className='h-7 shrink-0 px-2 text-xs' disabled={busyBtn === `approval-${a.id}`} onClick={() => decidePending('approval', a, false)}>拒绝</Button>
+                    </div>
+                  ))}
                 </div>
-                <div className='text-right font-mono text-base font-semibold tabular-nums'>{r.avg_speed ? Number(r.avg_speed).toFixed(1) : '—'}<span className='ml-1 text-[11px] font-normal text-muted-foreground'>字/分</span></div>
-              </div>
-            )) : <Empty>暂无跟打记录</Empty>}
+              ) : <div className='py-1 text-[13px] text-muted-foreground'>暂无待审批</div>}
+            </div>
+            <div>
+              <div className='mb-1 text-xs font-semibold text-muted-foreground'>技能失败</div>
+              {skillFails.length ? skillFails.map(({ sk, fail }: any) => (
+                <button key={sk.name} type='button' onClick={() => go('skills')} title='去技能页看失败轨迹'
+                  className='flex w-full items-center gap-2 rounded-md px-1 py-1.5 text-left hover:bg-muted/50'>
+                  <span className='shrink-0 font-mono text-[13px] font-medium text-rose-600 dark:text-rose-400'>{sk.name}</span>
+                  <span className='min-w-0 flex-1 truncate text-xs text-muted-foreground'>{String(fail.error || '工具未给出具体原因').slice(0, 90)}</span>
+                  <span className='shrink-0 text-xs text-muted-foreground'>{sk.last_call_at ? relTime(sk.last_call_at * 1000) : ''}</span>
+                </button>
+              )) : <div className='py-1 text-[13px] text-muted-foreground'>近期无技能失败</div>}
+            </div>
+            <div>
+              <div className='mb-1 text-xs font-semibold text-muted-foreground'>慢轨迹（≥15s）</div>
+              {slowTraces.length ? slowTraces.map((t: any) => (
+                <button key={t.id} type='button' onClick={() => go('skills')} title='去看推理轨迹'
+                  className='flex w-full items-center gap-2 rounded-md px-1 py-1.5 text-left hover:bg-muted/50'>
+                  <span className={cn('shrink-0 font-mono text-[13px] tabular-nums',
+                    t.duration_ms >= 180000 ? 'font-bold text-red-500' : t.duration_ms >= 60000 ? 'font-semibold text-orange-500' : 'font-semibold text-amber-500')}>{fmtMs(t.duration_ms)}</span>
+                  <span className='min-w-0 flex-1 truncate text-xs text-muted-foreground'>{t.prompt || t.final_answer || '（无提示词记录）'}</span>
+                  <span className='shrink-0 text-xs text-muted-foreground'>{t.created_at ? relTime(t.created_at * 1000) : ''}</span>
+                </button>
+              )) : <div className='py-1 text-[13px] text-muted-foreground'>近期无慢轨迹</div>}
+            </div>
+            <div>
+              <div className='mb-1 text-xs font-semibold text-muted-foreground'>额度</div>
+              <button type='button' onClick={() => go('models')} title='模型与额度' className='block w-full rounded-md px-1 py-1 text-left hover:bg-muted/50'>
+                {apifuliBal && (
+                  <div className='flex items-center justify-between py-0.5 text-[13px]'>
+                    <span className='text-muted-foreground'>apifuli 余额</span>
+                    <span className={cn('font-mono font-semibold tabular-nums',
+                      Number(apifuliBal.remaining ?? 0) < 5 ? 'text-rose-500' : Number(apifuliBal.remaining ?? 0) < 20 ? 'text-amber-500' : 'text-emerald-500')}>
+                      {Number(apifuliBal.remaining ?? 0).toFixed(2)} {apifuliBal.unit || 'USD'}
+                    </span>
+                  </div>
+                )}
+                {quotaBars.slice(0, 4).map((b: any, i: number) => (
+                  <div key={`${b.card}-${b.label}-${i}`} className='flex items-center justify-between gap-2 py-0.5 text-[13px]'>
+                    <span className='min-w-0 truncate text-muted-foreground'>{b.card} · {b.label}</span>
+                    <span className={cn('shrink-0 font-mono font-semibold tabular-nums',
+                      b.status === 'danger' ? 'text-rose-500' : b.status === 'warn' ? 'text-amber-500' : 'text-emerald-500')}>{b.pct_text}</span>
+                  </div>
+                ))}
+                {!apifuliBal && !quotaBars.length && <span className='text-[13px] text-muted-foreground'>额度同步中…</span>}
+              </button>
+            </div>
           </CardContent>
         </Card>
       </div>
-
 
       <Sheet open={errOpen} onOpenChange={setErrOpen}>
         <SheetContent className='w-full sm:max-w-lg'>
@@ -860,6 +997,10 @@ export function ChatPage() {
   const [hasMore, setHasMore] = useState(false)
   const [loadingMore, setLoadingMore] = useState(false)
   const [newMsgHint, setNewMsgHint] = useState(0)
+  const [ctxTargetId, setCtxTargetId] = useState<string>('')
+  const [ctxMode, setCtxMode] = useState(false)
+  const [ctxErr, setCtxErr] = useState('')
+  const ctxModeRef = useRef(false); ctxModeRef.current = ctxMode
   const [replyTo, setReplyTo] = useState<any>(null)
   const [atList, setAtList] = useState<{ qq: string; name: string }[]>([])
   const [atQuery, setAtQuery] = useState<string | null>(null)
@@ -870,6 +1011,7 @@ export function ChatPage() {
   const [lightbox, setLightbox] = useState<{ imgs: string[]; i: number } | null>(null)
   const [onlyTriggered, setOnlyTriggered] = useState(false)
   const [triggeredTotal, setTriggeredTotal] = useState<number | null>(null)
+  const [triggeredLoading, setTriggeredLoading] = useState(false)
   const streamRef = useRef<HTMLDivElement | null>(null)
   const streamContentRef = useRef<HTMLDivElement | null>(null)
   const rowsRef = useRef<any[]>([])
@@ -966,10 +1108,11 @@ export function ChatPage() {
   useAutoRefresh(loadChats, 30000)
 
   const loadMessages = useCallback(async (forceScroll = false) => {
+    if (ctxModeRef.current && !forceScroll) return
     if (!activeId) { setRows([]); rowsRef.current = []; return }
     let res: any
-    try { res = await fmGet(`/api/v2/messages?limit=50&offset=0&chat=${encodeURIComponent(activeId)}${onlyTriggered ? '&triggered=1' : ''}`); setMsgErr('') }
-    catch (e: any) { setMsgErr(e?.message || '消息加载失败（已保留旧消息）'); return }
+    if (onlyTriggered) setTriggeredLoading(true)
+    try { res = await fmGet(`/api/v2/messages?limit=50&offset=0&chat=${encodeURIComponent(activeId)}${onlyTriggered ? '&triggered=1' : ''}`, onlyTriggered ? 90000 : undefined); setMsgErr('') } catch (e: any) { setMsgErr(e?.message || '消息加载失败（已保留旧消息）'); return } finally { if (onlyTriggered) setTriggeredLoading(false) }
     const serverRows = (res.rows || []).slice().reverse()
     if (onlyTriggered) setTriggeredTotal(typeof res.total === 'number' ? res.total : null)
     setHasMore((res.rows || []).length >= 50 && (res.total == null || res.total > Math.max(50, rowsRef.current.length)))
@@ -1007,11 +1150,49 @@ export function ChatPage() {
   useEffect(() => { rowsRef.current = []; setRows([]); setTriggeredTotal(null); setNewMsgHint(0); setReplyTo(null); setAtList([]); setAtQuery(null); setPendingImage(null); atBottomRef.current = true }, [activeId])
   useEffect(() => {
     loadMessages(true)
-    const t = window.setInterval(() => { if (document.visibilityState === 'visible') loadMessages(false) }, 5000)
+    const t = window.setInterval(() => { if (document.visibilityState === 'visible' && !onlyTriggered) loadMessages(false) }, 5000)
     const onVis = () => { if (document.visibilityState === 'visible') loadMessages(false) }
     document.addEventListener('visibilitychange', onVis)
     return () => { window.clearInterval(t); document.removeEventListener('visibilitychange', onVis) }
   }, [loadMessages])
+  // 从推理轨迹跳来：按轨迹时间定位触发消息上下文并高亮，不贴底
+  useEffect(() => {
+    if (!jumpTarget?.ts || !jumpTarget?.id) return
+    let cancelled = false
+    ;(async () => {
+      try {
+        const q = new URLSearchParams({
+          chat: String(jumpTarget.id), around_ts: String(jumpTarget.ts),
+          sender: String(jumpTarget.sender_id || ''), prompt: String(jumpTarget.prompt || ''),
+          duration_ms: String(jumpTarget.duration_ms || 0), span: '25',
+        })
+        const res: any = await fmGet(`/api/v2/messages?${q.toString()}`, 12000)
+        if (cancelled) return
+        if (res?.error || !(res?.rows || []).length) {
+          setCtxErr(res?.error || '未找到触发消息上下文，已打开会话最新消息')
+          return
+        }
+        const ctxRows = [...res.rows].sort((a: any, b: any) => String(a.recorded_at).localeCompare(String(b.recorded_at)))
+        ctxModeRef.current = true; setCtxMode(true)
+        setCtxTargetId(String(res.target_id || ''))
+        atBottomRef.current = false
+        rowsRef.current = ctxRows; setRows(ctxRows)
+        requestAnimationFrame(() => {
+          document.getElementById('fm-trace-target')?.scrollIntoView({ block: 'center' })
+          window.setTimeout(() => document.getElementById('fm-trace-target')?.scrollIntoView({ block: 'center' }), 250)
+        })
+      } catch (e: any) {
+        if (!cancelled) setCtxErr('定位触发消息失败：' + (e?.message || '未知错误') + '，已打开会话最新消息')
+      }
+    })()
+    return () => { cancelled = true }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+  const exitContext = () => {
+    ctxModeRef.current = false; setCtxMode(false); setCtxTargetId(''); setCtxErr('')
+    rowsRef.current = []; setRows([]); atBottomRef.current = true
+    void loadMessages(true)
+  }
   // 群成员（@ 列表）
   useEffect(() => {
     setGroupMembers([])
@@ -1157,7 +1338,7 @@ export function ChatPage() {
   }
 
   return (
-    <div className='grid h-[calc(100dvh-7.75rem-env(safe-area-inset-bottom))] min-h-[380px] grid-cols-1 grid-rows-[minmax(0,1fr)] overflow-hidden rounded-xl border bg-card md:h-[calc(100svh-8.5rem)] md:min-h-[540px] md:grid-cols-[270px_1fr]'>
+    <div className='grid h-[calc(100dvh-7.75rem-env(safe-area-inset-bottom))] min-h-[380px] grid-cols-1 grid-rows-[minmax(0,1fr)] overflow-hidden rounded-xl border bg-card md:h-[calc(100svh-8.5rem)] md:min-h-[540px] md:grid-cols-[300px_1fr]'>
       <div className={cn('h-full max-h-full min-h-0 min-w-0 flex-col overflow-hidden border-b bg-muted/20 md:flex md:border-r md:border-b-0', mobileView === 'chat' ? 'hidden' : 'flex')}>
         <div className='space-y-1.5 border-b p-2'>
           <div className='flex items-center gap-1.5'>
@@ -1188,12 +1369,17 @@ export function ChatPage() {
         </div>
         <div className='min-h-0 flex-1 overflow-y-auto overflow-x-hidden'>
           <div className='space-y-0.5 p-2'>
-            {visibleChats.map((c) => {
+            {visibleChats.map((c, ci) => {
+              const showPinHead = !!c.pinned && ci === 0
+              const showRestHead = !c.pinned && ci > 0 && !!visibleChats[ci - 1]?.pinned
               const cid = String(c.chat_id)
               const active = cid === activeId
               const unread = unreadOf(c)
               return (
-                <div key={cid} onClick={() => openChat(c)}
+                <div key={cid}>
+                {showPinHead && <div className='px-2 pb-1 pt-1.5 text-[11px] font-semibold text-muted-foreground'>置顶</div>}
+                {showRestHead && <div className='px-2 pb-1 pt-2 text-[11px] font-semibold text-muted-foreground'>全部会话</div>}
+                <div onClick={() => openChat(c)} title={decodeEntities(c.name || cid)}
                   className={cn('group flex min-w-0 cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 transition-colors',
                     active ? 'bg-background shadow-xs ring-1 ring-border' : 'hover:bg-muted/60')}>
                   <span className='relative shrink-0'>
@@ -1202,17 +1388,17 @@ export function ChatPage() {
                   </span>
                   <div className='min-w-0 flex-1'>
                     <div className='flex items-baseline justify-between gap-2'>
-                      <span className='flex min-w-0 items-center gap-1 truncate text-sm font-medium'>
+                      <span className={cn('flex min-w-0 items-center gap-1 truncate text-sm', unread > 0 ? 'font-bold text-foreground' : 'font-medium')}>
                         {c.pinned && <Pin className='size-3 shrink-0 text-primary' />}
                         {/* 免打扰状态不在列表行逐行挂图标（状态见会话菜单/会话头），所有会话默认免打扰 */}
                         <span className='truncate'>{highlightParts(decodeEntities(c.name || cid), search).map((part, i) => part.hit ? <mark key={i} className='fm-hit'>{part.t}</mark> : <span key={i}>{part.t}</span>)}</span>
                       </span>
                       <span className='shrink-0 text-[10px] text-muted-foreground' title={fmtTime(c.last_at)}>{relTime(c.last_at)}</span>
                     </div>
-                    <div className='truncate text-[11px] text-muted-foreground'>
+                    <div className={cn('truncate text-[11px]', unread > 0 ? 'font-semibold text-foreground/90' : 'text-muted-foreground')}>
                       {drafts[cid]
                         ? <span className='text-rose-500'>[草稿] {drafts[cid]}</span>
-                        : c.preview ? `${c.preview_sender ? decodeEntities(c.preview_sender) + '：' : ''}${highlightParts(decodeEntities(c.preview), search).map((part, i) => part.hit ? <mark key={i} className='fm-hit'>{part.t}</mark> : part.t)}` : cid}
+                        : c.preview ? `${c.preview_sender ? decodeEntities(c.preview_sender) + '：' : ''}${highlightParts(cleanPreview(c.preview, memberNames), search).map((part, i) => part.hit ? <mark key={i} className='fm-hit'>{part.t}</mark> : part.t)}` : cid}
                     </div>
                   </div>
                   {!c.synthetic && (
@@ -1238,6 +1424,7 @@ export function ChatPage() {
                       </DropdownMenuContent>
                     </DropdownMenu>
                   )}
+                </div>
                 </div>
               )
             })}
@@ -1269,7 +1456,7 @@ export function ChatPage() {
             </div>
           </div>
           <div className='flex shrink-0 items-center gap-1.5'>
-            <Button variant={onlyTriggered ? 'default' : 'outline'} size='sm' className='h-9 shrink-0 whitespace-nowrap px-2 text-xs' onClick={toggleOnlyTriggered} title='只看触发 FM 的消息（@FM/喊名字/触发词/规则指令/引用回复）'>只看触发</Button>
+            <Button variant={onlyTriggered ? 'default' : 'outline'} size='sm' className='h-9 shrink-0 whitespace-nowrap px-2 text-xs' onClick={toggleOnlyTriggered} title='只看触发 FM 的消息（@FM/喊名字/触发词/规则指令/引用回复）'>只看触发{onlyTriggered && triggeredTotal != null ? ` ${triggeredTotal}` : ''}</Button>
             {activeChat && (
               <>
                 <Button variant='outline' size='sm' aria-label='置顶' className='hidden size-9 px-0 md:inline-flex' title={activeChat.pinned ? '取消置顶' : '置顶'} onClick={() => togglePin(activeChat)}>{activeChat.pinned ? <PinOff className='size-4' /> : <Pin className='size-4' />}</Button>
@@ -1277,15 +1464,10 @@ export function ChatPage() {
               </>
             )}
             <Button variant='outline' size='sm' aria-label='刷新消息' className='hidden size-9 px-0 md:inline-flex md:size-auto md:px-3' onClick={() => loadMessages(true)}><RefreshCw className='size-4 md:size-3.5' /></Button>
-            {activeId && (
-              <Button variant='destructive' size='sm' aria-label='删除对话' className='hidden px-3 md:inline-flex' onClick={() => onDelete(activeId, activeChat?.name || activeId)}>
-                删除对话
-              </Button>
-            )}
             {activeChat && (
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
-                  <Button variant='outline' size='sm' aria-label='会话操作' className='size-9 shrink-0 px-0 md:hidden'>
+                  <Button variant='outline' size='sm' aria-label='会话操作' className='size-9 shrink-0 px-0'>
                     <MoreVertical className='size-4' />
                   </Button>
                 </DropdownMenuTrigger>
@@ -1313,21 +1495,39 @@ export function ChatPage() {
           className='fm-chat-bg relative min-h-0 min-w-0 max-w-full flex-1 overflow-x-clip overflow-y-auto overscroll-contain p-3.5 [touch-action:pan-y] sm:p-4 md:p-5'>
           <div ref={streamContentRef} className='space-y-3.5'>
           {msgErr && <div className='rounded-lg border border-rose-500/30 bg-rose-500/5 px-3 py-2 text-xs text-rose-500'>{msgErr} <button type='button' className='underline' onClick={() => loadMessages(false)}>重试</button></div>}
-          {hasMore && <div className='text-center'><Button variant='outline' size='sm' disabled={loadingMore} onClick={loadEarlier}>{loadingMore ? '加载中…' : '加载更早消息'}</Button></div>}
-          {onlyTriggered && <div className='text-center text-xs text-muted-foreground'>只看触发：共 {triggeredTotal ?? mergedRows.length} 条，已加载 {mergedRows.length} 条</div>}
+          {hasMore && !ctxMode && <div className='text-center'><Button variant='outline' size='sm' disabled={loadingMore} onClick={loadEarlier}>{loadingMore ? '加载中…' : '加载更早消息'}</Button></div>}
+          {onlyTriggered && <div className='text-center text-xs text-muted-foreground'>{triggeredLoading ? '正在扫描触发消息…' : `只看触发：共 ${triggeredTotal ?? mergedRows.length} 条，已加载 ${mergedRows.length} 条`}</div>}
+          {ctxMode && (
+            <div className='flex items-center justify-between gap-2 rounded-lg border border-primary/40 bg-primary/[0.07] px-3 py-2 text-xs'>
+              <span>已定位到推理轨迹触发消息附近（高亮条），前后各 25 条</span>
+              <button type='button' className='shrink-0 font-medium text-primary hover:underline' onClick={exitContext}>回到最新</button>
+            </div>
+          )}
+          {ctxErr && !ctxMode && (
+            <div className='flex items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-xs text-amber-700 dark:text-amber-400'>
+              <span>{ctxErr}</span>
+              <button type='button' className='shrink-0 hover:underline' onClick={() => setCtxErr('')}>知道了</button>
+            </div>
+          )}
           {mergedRows.map((m, idx) => {
             const mine = !!m.is_bot || String(m.sender_id || '') === '3471095459'
             const imgs = (m.images || []).map(imgSrc).filter(Boolean)
             const txt = msgText(m, mentionNames)
             const imgOnly = !txt && imgs.length > 0 && !isRecalled(m)
             const url = txt ? firstUrl(txt) : ''
+            const isCtxTarget = ctxMode && ctxTargetId && String(m.id) === ctxTargetId
+            const dayKey = fmtTime(m.recorded_at).slice(0, 5)
+            const prevDayKey = idx > 0 ? fmtTime(mergedRows[idx - 1].recorded_at).slice(0, 5) : ""
             return (
-              <div key={m.id || idx} className={cn('group flex w-full min-w-0 max-w-full items-start gap-2.5', mine && 'flex-row-reverse')}>
+              <div key={m.id || idx} className="contents">
+              {dayKey !== prevDayKey && <div className="py-1 text-center text-[11px] text-muted-foreground">—— {dayKey} ——</div>}
+              <div id={isCtxTarget ? 'fm-trace-target' : undefined}
+                className={cn('group flex w-full min-w-0 max-w-full items-start gap-2.5 rounded-xl', mine && 'flex-row-reverse', isCtxTarget && 'bg-primary/[0.08] p-2 ring-2 ring-primary/50')}>
                 <QQAvatar id={mine ? '3471095459' : m.sender_id} name={msgSender(m)} className='size-9 ring-1 ring-border/70' />
                 <div className={cn('flex max-w-[calc(100%-3rem)] min-w-0 flex-col gap-1 lg:max-w-[75%]', mine && 'items-end')}>
                   <div className='flex w-full min-w-0 max-w-full items-center gap-1.5 text-[11px] text-muted-foreground'>
                     <span className='min-w-0 truncate font-medium text-foreground/80'>{msgSender(m)}</span>
-                    <span className='shrink-0 font-mono text-[10px] opacity-80'>{fmtTime(m.recorded_at).slice(6)}</span>
+                    <span className='shrink-0 font-mono text-[10px] opacity-80'>{fmtTime(m.recorded_at)}</span>
                     <button type='button' className='shrink-0 rounded px-1 py-0.5 text-[11px] text-muted-foreground hover:bg-muted hover:text-foreground md:opacity-0 md:group-hover:opacity-100'
                       onClick={() => { setReplyTo(m); textareaRef.current?.focus() }}>引用</button>
                   </div>
@@ -1353,6 +1553,7 @@ export function ChatPage() {
                   )}
                 </div>
               </div>
+              </div>
             )
           })}
           {(failed[activeId] || []).map((item) => (
@@ -1371,7 +1572,9 @@ export function ChatPage() {
               </div>
             </div>
           ))}
-          {!mergedRows.length && <Empty>{onlyTriggered ? '该会话暂无触发消息' : '该会话暂无消息'}</Empty>}
+          {!mergedRows.length && !triggeredLoading && (onlyTriggered
+            ? <div className='py-10 text-center text-sm text-muted-foreground'>该会话暂无触发消息<div className='mt-2'><Button variant='outline' size='sm' onClick={toggleOnlyTriggered}>看全部消息</Button></div></div>
+            : <Empty>该会话暂无消息</Empty>)}
           </div>
         </div>
         {newMsgHint > 0 && (
@@ -1449,17 +1652,19 @@ export function ChatPage() {
 /* ── 3. 历史消息（组合筛选/高亮/上下文/撤回筛选/导出选中） ── */
 export function HistoryPage() {
   const [groups, setGroups] = useState<any[]>([])
-  const [chat, setChat] = useState('')
-  const [q, setQ] = useState('')
-  const [sender, setSender] = useState('')
-  const [dateFrom, setDateFrom] = useState('')
-  const [dateTo, setDateTo] = useState('')
+  const savedFilters = (() => { try { return JSON.parse(localStorage.getItem('fm-history-filters') || '{}') } catch { return {} } })()
+  const [chat, setChat] = useState(savedFilters.chat || '')
+  const [q, setQ] = useState(savedFilters.q || '')
+  const [sender, setSender] = useState(savedFilters.sender || '')
+  const [dateFrom, setDateFrom] = useState(savedFilters.dateFrom || '')
+  const [dateTo, setDateTo] = useState(savedFilters.dateTo || '')
   const [offset, setOffset] = useState(0)
   const [res, setRes] = useState<any>({ rows: [], total: 0 })
   const [activeMsg, setActiveMsg] = useState<any>(null)
-  const [imagesOnly, setImagesOnly] = useState(false)
-  const [recallsOnly, setRecallsOnly] = useState(false)
-  const [kindFilter, setKindFilter] = useState<'all' | 'group' | 'private'>('all')
+  const [imagesOnly, setImagesOnly] = useState(!!savedFilters.imagesOnly)
+  const [recallsOnly, setRecallsOnly] = useState(!!savedFilters.recallsOnly)
+  const [kindFilter, setKindFilter] = useState<'all' | 'group' | 'private'>(savedFilters.kindFilter || 'all')
+  const [expandedScores, setExpandedScores] = useState<Record<string, boolean>>({})
   const [loading, setLoading] = useState(false)
   const [err, setErr] = useState('')
   const [jumpPage, setJumpPage] = useState('')
@@ -1497,6 +1702,19 @@ export function HistoryPage() {
     } finally { if (seq === reqSeq.current) setLoading(false) }
   }, [chat, q, sender, dateFrom, dateTo, offset, imagesOnly, recallsOnly, kindFilter])
   useEffect(() => { const t = window.setTimeout(load, q || sender ? 350 : 0); return () => window.clearTimeout(t) }, [load])
+  useEffect(() => {
+    try { localStorage.setItem('fm-history-filters', JSON.stringify({ chat, q, sender, dateFrom, dateTo, imagesOnly, recallsOnly, kindFilter })) } catch {}
+  }, [chat, q, sender, dateFrom, dateTo, imagesOnly, recallsOnly, kindFilter])
+  const dateShortcut = (days: number) => {
+    const fmt = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+    const today = new Date()
+    if (days === 0) { setDateFrom(fmt(today)); setDateTo(fmt(today)) }
+    else if (days === 1) { const y = new Date(Date.now() - 86400000); setDateFrom(fmt(y)); setDateTo(fmt(y)) }
+    else { setDateFrom(fmt(new Date(Date.now() - (days - 1) * 86400000))); setDateTo(fmt(today)) }
+    setOffset(0)
+  }
+  const hitCount = q.trim() ? (res.rows || []).reduce((n: number, m: any) =>
+    n + (msgText(m, mentionNames).toLowerCase().split(q.trim().toLowerCase()).length - 1), 0) : 0
 
   const groupMap = Object.fromEntries(groups.map((g) => [String(g.group_id), g.name || String(g.group_id)]))
   const mentionNames = { ...memberNames, ...namesFromMessages(res.rows || []) }
@@ -1585,6 +1803,13 @@ export function HistoryPage() {
           </div>
         </CardContent>
       </Card>
+      <div className='flex flex-wrap items-center gap-1.5 text-xs'>
+        <span className='text-muted-foreground'>日期快捷</span>
+        {[['今天', 0], ['昨天', 1], ['近 7 天', 7], ['近 30 天', 30]].map(([label, d]: any) => (
+          <Button key={label} variant='outline' size='sm' className='h-7 px-2 text-xs' onClick={() => dateShortcut(d)}>{label}</Button>
+        ))}
+        {q.trim() && <span className='ml-1 text-muted-foreground'>关键词「{q.trim()}」共 {fmtNum(res.total || 0)} 条 · 本页命中 {hitCount} 处</span>}
+      </div>
       <div className='flex flex-wrap items-center gap-x-2.5 gap-y-2 text-[13px] sm:text-sm'>
         <label className='flex min-h-10 items-center gap-2'>
           <input type='checkbox' checked={(res.rows || []).length > 0 && (res.rows || []).every((m: any) => selected[String(m.id)])}
@@ -1595,19 +1820,29 @@ export function HistoryPage() {
             })} />
           全选本页
         </label>
-        <span className='whitespace-nowrap text-muted-foreground'>已选 {selectedList.length} 条</span>
-        <Button variant='outline' size='sm' className='whitespace-nowrap' disabled={!selectedList.length} onClick={() => exportSelected('txt')}>导出<span className='hidden sm:inline'>选中</span> TXT</Button>
-        <Button variant='outline' size='sm' className='whitespace-nowrap' disabled={!selectedList.length} onClick={() => exportSelected('json')}>导出<span className='hidden sm:inline'>选中</span> JSON</Button>
-        {selectedList.length > 0 && <Button variant='ghost' size='sm' onClick={() => setSelected({})}>清空选择</Button>}
+        {selectedList.length > 0 && (<>
+          <span className='whitespace-nowrap text-muted-foreground'>已选 {selectedList.length} 条</span>
+          <Button variant='outline' size='sm' className='whitespace-nowrap' onClick={() => exportSelected('txt')}>导出选中 TXT</Button>
+          <Button variant='outline' size='sm' className='whitespace-nowrap' onClick={() => exportSelected('json')}>导出选中 JSON</Button>
+          <Button variant='ghost' size='sm' onClick={() => setSelected({})}>清空选择</Button>
+        </>)}
       </div>
       <Card>
         <CardContent className='divide-y pt-2'>
           {loading && <div className='py-6 text-center text-sm text-muted-foreground'>加载中…</div>}
           {err && !loading && <ErrorState message={err} onRetry={load} />}
-          {!loading && !err && (res.rows || []).map((m: any) => {
+          {!loading && !err && (res.rows || []).map((m: any, mi: number) => {
             const imgs = (m.images || []).map(imgSrc).filter(Boolean)
+            const dayOf = (x: any) => { const d = new Date(String(x?.recorded_at || '').replace(' ', 'T').replace(/\+0000$/, 'Z')); return Number.isNaN(d.getTime()) ? '' : `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}` }
+            const day = dayOf(m)
+            const showDay = mi === 0 || dayOf((res.rows || [])[mi - 1]) !== day
+            const scoreHit = msgText(m, mentionNames).match(/速度\s*([\d.]+)/)
+            const isScore = !!scoreHit && /(击键|键准|字数|第.+段)/.test(msgText(m, mentionNames))
+            const scoreOpen = !!expandedScores[String(m.id)]
             return (
-              <div key={m.id} className='fm-msg-row flex items-start gap-3 rounded-md px-2 py-3 hover:bg-muted/40'>
+              <div key={m.id}>
+              {showDay && day && <div className='sticky top-0 z-10 -mx-2 bg-card/95 px-2 py-1.5 text-xs font-semibold text-muted-foreground backdrop-blur-sm'>{day}</div>}
+              <div className='fm-msg-row flex items-start gap-3 rounded-md px-2 py-2.5 hover:bg-muted/40'>
                 <input type='checkbox' aria-label='选择该消息' className='mt-2 shrink-0' checked={!!selected[String(m.id)]} onChange={() => toggleSelect(m)} />
                 <QQAvatar id={m.is_bot ? '3471095459' : m.sender_id} name={msgSender(m)} />
                 <div className='min-w-0 flex-1 cursor-pointer' onClick={() => setActiveMsg(m)}>
@@ -1621,13 +1856,20 @@ export function HistoryPage() {
                     <div className='mt-1.5'><RecallFold msg={m} mentionNames={mentionNames} onPreview={(list, i) => setLightbox({ imgs: list, i })} /></div>
                   ) : (
                     <>
-                      <p className='mt-1 break-words text-[13px] leading-relaxed text-muted-foreground'><RichText text={msgText(m, mentionNames)} q={q} /></p>
+                      {isScore && !scoreOpen
+                        ? <p className='mt-1 text-[13px] text-muted-foreground'>打了 {scoreHit[1]} 字/分
+                            <button type='button' className='ml-2 text-xs font-medium text-primary hover:underline'
+                              onClick={(e) => { e.stopPropagation(); setExpandedScores((prev) => ({ ...prev, [String(m.id)]: true })) }}>展开成绩</button></p>
+                        : <p className='mt-1 break-words text-[13px] leading-relaxed text-muted-foreground'><RichText text={msgText(m, mentionNames)} q={q} /></p>}
                       <VoiceBubble msg={m} />
                       {imgs.length > 0 && (
-                        <div className='mt-2 flex flex-wrap gap-2'>
-                          {imgs.slice(0, 4).map((src: string, index: number) => (
-                            <HistoryImage key={src + index} src={src} className='h-20 w-24 rounded border object-cover'
-                              onPreview={() => setLightbox({ imgs, i: index })} />
+                        <div className='mt-2 grid max-w-md grid-cols-4 gap-1.5'>
+                          {imgs.slice(0, 8).map((src: string, index: number) => (
+                            <span key={src + index} className='relative'>
+                              <HistoryImage src={src} className='aspect-square w-full rounded border object-cover'
+                                onPreview={() => setLightbox({ imgs, i: index })} />
+                              {index === 7 && imgs.length > 8 && <span className='pointer-events-none absolute inset-0 flex items-center justify-center rounded bg-black/55 text-sm font-semibold text-white'>+{imgs.length - 8}</span>}
+                            </span>
                           ))}
                         </div>
                       )}
@@ -1635,6 +1877,7 @@ export function HistoryPage() {
                   )}
                 </div>
                 <Button variant='outline' size='sm' className='shrink-0 whitespace-nowrap text-xs' onClick={() => openContext(m)}>看上下文</Button>
+              </div>
               </div>
             )
           })}
@@ -1767,6 +2010,8 @@ export function ReportPage() {
   const [sendKind, setSendKind] = useState<'group' | 'private'>('group')
   const [ownerInfo, setOwnerInfo] = useState<any>(null)
   const [simulateResult, setSimulateResult] = useState('')
+  const [digestOpen, setDigestOpen] = useState(false)
+  const [prevD, setPrevD] = useState<any>(null)
 
   useEffect(() => { fmGet('/api/v2/groups').then((r) => setGroups(r.items || r.groups || [])).catch(() => {}) }, [])
 
@@ -1782,6 +2027,12 @@ export function ReportPage() {
       const raw: any = await fmGet('/api/v2/domain?' + qs.toString(), 20000)
       if (seq !== reqSeq.current) return
       setD(raw?.data && typeof raw.data === 'object' ? raw.data : raw)
+      const prevDate = new Date(new Date(date + 'T12:00:00+08:00').getTime() - 86400000).toISOString().slice(0, 10)
+      const pqs = new URLSearchParams({ path: '/reports/daily', date: prevDate, exclude_bots: excludeBots ? '1' : '0' })
+      if (gid) pqs.set('group_id', gid)
+      fmGet('/api/v2/domain?' + pqs.toString(), 20000)
+        .then((pr: any) => { if (seq === reqSeq.current) setPrevD(pr?.data && typeof pr.data === 'object' ? pr.data : pr) })
+        .catch(() => {})
     } catch (e: any) { if (seq === reqSeq.current) setErr(e.message) }
   }, [date, gid, excludeBots])
   useEffect(() => { load() }, [load])
@@ -1871,12 +2122,18 @@ export function ReportPage() {
   const recalls = d?.recalls || {}
   const fmWork = d?.fm_work || {}
   const digests: any[] = d?.digests || (d?.digest ? [d.digest] : [])
+  const isToday = date === new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10)
+  const curHour = new Date(Date.now() + 8 * 3600 * 1000).getUTCHours()
   const hours = (m.by_hour || []).map((v: number, h: number) => ({ hour: `${String(h).padStart(2, '0')}:00`, count: v }))
+    .filter((_: any, h: number) => !isToday || h <= curHour)
+  const prevSameMsgs = prevD ? (prevD.messages?.by_hour || []).reduce((n: number, v: number, h: number) => n + (!isToday || h <= curHour ? Number(v || 0) : 0), 0) : null
+  const sameDelta = (cur: number, prev: number | null | undefined) =>
+    prev === null || prev === undefined || !prev ? null : ((cur - prev) / prev) * 100
   const topTyping = t.top || []
   const botFiltered = Number(m.bot_filtered_messages || 0)
 
   return (
-    <div className='space-y-6'>
+    <div className='space-y-4'>
       <PageHeader
         title='群日报'
         desc='AI 今日话题看点、真人互动排行、赛文与破纪录追踪、FM 出工与撤回现场'
@@ -1928,29 +2185,29 @@ export function ReportPage() {
             <Card>
               <CardHeader className='flex flex-row items-center justify-between pb-2'>
                 <CardTitle className='text-sm font-medium text-muted-foreground'>{excludeBots ? '当日真人消息' : '当日消息总数'}</CardTitle>
-                <DeltaBadge pct={comp.messages_delta_pct} />
+                <DeltaBadge pct={prevSameMsgs !== null ? sameDelta(m.total || 0, prevSameMsgs) : comp.messages_delta_pct} />
               </CardHeader>
               <CardContent>
                 <div className='text-2xl font-bold tabular-nums'>{fmtNum(m.total || 0)}</div>
                 <p className='mt-1 text-xs text-muted-foreground'>
-                  昨日 {fmtNum(comp.prev_messages || 0)} 条{excludeBots && botFiltered > 0 ? ` · 已剔除 bot ${fmtNum(botFiltered)} 条` : ''}
+                  昨日{isToday ? '同时段' : ''} {fmtNum(prevSameMsgs !== null ? prevSameMsgs : comp.prev_messages || 0)} 条{excludeBots && botFiltered > 0 ? ` · 已剔除 bot ${fmtNum(botFiltered)} 条` : ''}
                 </p>
               </CardContent>
             </Card>
             <Card>
               <CardHeader className='flex flex-row items-center justify-between pb-2'>
                 <CardTitle className='text-sm font-medium text-muted-foreground'>活跃发言人数</CardTitle>
-                <DeltaBadge pct={comp.users_delta_pct} />
+                <DeltaBadge pct={prevD ? sameDelta(m.active_users || 0, prevD.messages?.active_users) : comp.users_delta_pct} />
               </CardHeader>
               <CardContent>
                 <div className='text-2xl font-bold tabular-nums'>{fmtNum(m.active_users || 0)}</div>
-                <p className='mt-1 text-xs text-muted-foreground'>昨日 {fmtNum(comp.prev_users || 0)} 人 · {d.group_name || '全部群'}</p>
+                <p className='mt-1 text-xs text-muted-foreground'>昨日 {fmtNum(prevD?.messages?.active_users ?? comp.prev_users ?? 0)} 人 · {d.group_name || '全部群'}</p>
               </CardContent>
             </Card>
             <Card>
               <CardHeader className='flex flex-row items-center justify-between pb-2'>
                 <CardTitle className='text-sm font-medium text-muted-foreground'>跟打与赛文参与</CardTitle>
-                <DeltaBadge pct={comp.typing_delta_pct} />
+                <DeltaBadge pct={prevD ? sameDelta((t.records || 0) + (contest.scores || 0), (prevD.typing?.records || 0) + (prevD.contest?.scores || 0)) : comp.typing_delta_pct} />
               </CardHeader>
               <CardContent>
                 <div className='text-2xl font-bold tabular-nums'>{fmtNum((t.records || 0) + (contest.scores || 0))}</div>
@@ -1975,19 +2232,21 @@ export function ReportPage() {
 
           <Card className='border-indigo-500/30 bg-gradient-to-br from-indigo-500/[0.04] via-background to-background'>
             <CardHeader className='flex flex-row flex-wrap items-center justify-between gap-2 pb-3'>
-              <div className='flex items-center gap-2'>
-                <Sparkles className='size-4 text-indigo-500' />
-                <div>
-                  <CardTitle className='text-base'>今日 AI 核心话题速览</CardTitle>
-                  <CardDescription>基于真人有效对话提炼核心看点与待办，不再只看流水账数字</CardDescription>
+              <button type='button' className='flex min-w-0 items-center gap-2 text-left' onClick={() => setDigestOpen((v) => !v)}>
+                <Sparkles className='size-4 shrink-0 text-indigo-500' />
+                <div className='min-w-0'>
+                  <CardTitle className='text-base'>AI 话题速览 {digestOpen ? '▾' : '▸'}</CardTitle>
+                  <CardDescription className='truncate'>{digests.length > 0
+                    ? (digestOpen ? '每天 23:59 自动生成存档，打开直接看' : String(digests[0]?.summary || '点开看今日话题'))
+                    : '尚未生成 · 每天 23:59 自动生成，点开可立即生成'}</CardDescription>
                 </div>
-              </div>
+              </button>
               <Button size='sm' variant='outline' className='h-8 text-xs' disabled={digestBusy} onClick={() => onGenerateDigest(digests.length > 0)}>
                 <Sparkles className={cn('mr-1.5 size-3.5', digestBusy && 'animate-spin')} />
                 {digestBusy ? 'AI 提炼中…' : (digests.length > 0 ? '重新提炼' : (gid ? '提炼本群今日话题' : '提炼 Top3 活跃群'))}
               </Button>
             </CardHeader>
-            <CardContent>
+            {digestOpen && <CardContent>
               {digests.length > 0 ? (
                 <div className={cn('grid gap-4', digests.length > 1 && 'lg:grid-cols-2')}>
                   {digests.map((dig: any) => (
@@ -2029,24 +2288,23 @@ export function ReportPage() {
                 <div className='flex flex-col items-center justify-center gap-2 py-6 text-center text-sm text-muted-foreground'>
                   <div>{date} 尚未生成 AI 话题摘要</div>
                   <Button size='sm' disabled={digestBusy} onClick={() => onGenerateDigest(false)}>
-                    <Sparkles className='mr-1.5 size-3.5' />立即调用 Low 通道秒出今日话题看点
+                    <Sparkles className='mr-1.5 size-3.5' />立即生成今日话题
                   </Button>
                 </div>
               )}
-            </CardContent>
-          </Card>
-
-          <Card>
-            <CardHeader className='pb-2'>
-              <CardTitle className='text-base'>24 小时消息分布</CardTitle>
-              <CardDescription>{excludeBots ? '仅统计真人有效互动时段分布' : '包含机器人播报的全量消息时段分布'}</CardDescription>
-            </CardHeader>
-            <CardContent className='h-52'>
-              <Suspense fallback={<ChartFallback />}><HoursChart hours={hours} /></Suspense>
-            </CardContent>
+            </CardContent>}
           </Card>
 
           <div className='grid gap-4 lg:grid-cols-2'>
+          <Card>
+            <CardHeader className='pb-2'>
+              <CardTitle className='text-base'>24 小时消息分布{isToday ? `（截至 ${String(curHour).padStart(2, '0')} 时）` : ''}</CardTitle>
+              <CardDescription>{excludeBots ? '仅统计真人有效互动时段分布' : '包含机器人播报的全量消息时段分布'}</CardDescription>
+            </CardHeader>
+            <CardContent className='h-64'>
+              <Suspense fallback={<ChartFallback />}><HoursChart hours={hours} /></Suspense>
+            </CardContent>
+          </Card>
             <Card>
               <CardHeader className='flex flex-row items-center justify-between pb-2'>
                 <div>
@@ -2056,19 +2314,20 @@ export function ReportPage() {
                 <Users className='size-4 text-muted-foreground' />
               </CardHeader>
               <CardContent className='divide-y'>
-                {(m.top_senders || []).slice(0, 12).map((s: any, i: number) => (
+                {(m.top_senders || []).slice(0, 8).map((s: any, i: number) => (
                   <button
                     key={s.sender_id || i}
                     type='button'
                     onClick={() => openMember(String(s.sender_id), String(s.sender_name || s.sender_id))}
-                    className='flex w-full items-center gap-3 py-2.5 text-left transition-colors hover:bg-muted/40 px-1.5 rounded-md'
+                    className='flex w-full items-center gap-2.5 py-1.5 text-left transition-colors hover:bg-muted/40 px-1.5 rounded-md'
                   >
                     <span className={cn('flex size-6 shrink-0 items-center justify-center rounded-md text-xs font-bold', i < 3 ? 'bg-primary text-primary-foreground' : 'bg-muted text-muted-foreground')}>{i + 1}</span>
-                    <QQAvatar id={s.sender_id} name={s.sender_name} />
+                    <QQAvatar id={s.sender_id} name={s.sender_name} className='size-7' />
                     <div className='min-w-0 flex-1'>
                       <div className='truncate text-sm font-medium'>{s.sender_name || s.sender_id}</div>
-                      <div className='truncate text-[11px] text-muted-foreground'>
-                        占 {s.share_pct ?? 0}%{Array.isArray(s.groups) && s.groups.length > 0 ? ` · ${s.groups.slice(0, 2).map((v: any) => groups.find((x) => String(x.group_id) === String(v))?.name || v).join(' / ')}` : ''}
+                      <div className='mt-0.5 flex items-center gap-1.5'>
+                        <span className='h-1 min-w-8 flex-1 overflow-hidden rounded bg-muted'><span className='block h-full rounded bg-primary/70' style={{ width: `${Math.min(100, Number(s.share_pct || 0) * 4)}%` }} /></span>
+                        <span className='text-[11px] text-muted-foreground'>占 {s.share_pct ?? 0}%</span>
                       </div>
                     </div>
                     <span className='font-mono text-sm font-semibold shrink-0'>{fmtNum(s.messages)} 条</span>
@@ -2087,13 +2346,13 @@ export function ReportPage() {
                 <MessagesSquare className='size-4 text-muted-foreground' />
               </CardHeader>
               <CardContent className='divide-y'>
-                {(m.by_group || []).slice(0, 12).map((g: any, i: number) => (
+                {(m.by_group || []).slice(0, 8).map((g: any, i: number) => (
                   <button
                     key={g.group_id || i}
                     type='button'
                     onClick={() => setGid(String(g.group_id) === gid ? '' : String(g.group_id))}
                     className={cn(
-                      'flex w-full items-center gap-3 py-2.5 text-left transition-colors hover:bg-muted/40 px-1.5 rounded-md',
+                      'flex w-full items-center gap-2.5 py-1.5 text-left transition-colors hover:bg-muted/40 px-1.5 rounded-md',
                       String(g.group_id) === gid && 'bg-primary/5 ring-1 ring-primary/30',
                     )}
                   >
@@ -2101,7 +2360,10 @@ export function ReportPage() {
                     <QQAvatar id={g.group_id} name={groups.find((x) => String(x.group_id) === String(g.group_id))?.name || g.group_name} group />
                     <div className='min-w-0 flex-1'>
                       <div className='truncate text-sm font-medium'>{groups.find((x) => String(x.group_id) === String(g.group_id))?.name || (g.group_name && g.group_name !== String(g.group_id) ? g.group_name : `群聊 ${g.group_id}`)}</div>
-                      <div className='text-xs text-muted-foreground'>{fmtNum(g.users || 0)} 人活跃</div>
+                      <div className='mt-0.5 flex items-center gap-1.5'>
+                        <span className='h-1 min-w-8 flex-1 overflow-hidden rounded bg-muted'><span className='block h-full rounded bg-emerald-500/70' style={{ width: `${m.total ? Math.min(100, (Number(g.messages || 0) / Number(m.total)) * 100) : 0}%` }} /></span>
+                        <span className='text-[11px] text-muted-foreground'>{fmtNum(g.users || 0)} 人 · {m.total ? ((Number(g.messages || 0) / Number(m.total)) * 100).toFixed(1) : 0}%</span>
+                      </div>
                     </div>
                     <span className='font-mono text-sm font-semibold shrink-0'>{fmtNum(g.messages)} 条</span>
                   </button>

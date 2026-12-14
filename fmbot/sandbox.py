@@ -10,6 +10,7 @@ from pathlib import Path
 
 FORBIDDEN_PATH_TOKENS = (
     "/opt/fm-cosmobot/runtime",
+    "/opt/fmbot/legacy-runtime",
     "/opt/fm-agy-accounts",
     "/opt/fmbot/runtime",
     "/etc/shadow",

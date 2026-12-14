@@ -48,7 +48,14 @@ def _fmbot_service_token() -> str:
 
 
 
+_COUNTS_CACHE={}
+
 def _fmbot_req(method: str, path: str, payload: dict | None = None, timeout: float = 10.0) -> dict:
+    import time as _t
+    if method=="GET" and path.split("?")[0] in ("/v1/admin/groups/counts","/v1/admin/overview","/v1/config","/v1/admin/members"):
+        _ent=_COUNTS_CACHE.get(path)
+        if _ent and _t.time()-_ent[0]<(15.0 if "counts" in path or "overview" in path else 60.0):
+            return _ent[1]
     from urllib.request import Request, urlopen
     from urllib.error import HTTPError
     url = FMBOT_URL + path
@@ -64,6 +71,8 @@ def _fmbot_req(method: str, path: str, payload: dict | None = None, timeout: flo
     try:
         with urlopen(req, timeout=timeout) as resp:
             parsed = json.loads(resp.read().decode("utf-8", errors="replace"))
+            if method=="GET" and isinstance(parsed,dict):
+                _COUNTS_CACHE[path]=(_t.time(),parsed)
             return parsed if isinstance(parsed, dict) else {}
     except HTTPError as exc:
         body = exc.read().decode("utf-8", errors="replace")
@@ -2807,8 +2816,11 @@ def models_overview(rpc: Callable[..., Any] | None = None) -> dict:
             agy_m = str(_sel["model"]).strip()
         elif fb_p == "deepseek" and _sel.get("model"):
             ds_m = str(_sel["model"]).strip()
+    apifuli_m = str(_apifuli_cfg().get("model") or "").strip()
+    if fb_p == "apifuli" and _sel.get("model"):
+        apifuli_m = str(_sel["model"]).strip()
 
-    provider_alias = {"agy": "agy-acp", "codex": "fm-codex", "deepseek": "deepseek-flash"}
+    provider_alias = {"agy": "agy-acp", "codex": "fm-codex", "deepseek": "deepseek-flash", "apifuli": "apifuli"}
     current_provider = provider_alias.get(fb_p, "")
     if not current_provider:
         current_provider = _read(MODEL_SELECTION_PATH, 4096).strip() or "agy-acp"
@@ -2930,7 +2942,7 @@ def models_overview(rpc: Callable[..., Any] | None = None) -> dict:
             ],
         },
     ]
-    active_model = agy_m if current_provider == "agy-acp" else (codex_m if current_provider == "fm-codex" else ds_m)
+    active_model = agy_m if current_provider == "agy-acp" else (codex_m if current_provider == "fm-codex" else (apifuli_m if current_provider == "apifuli" else ds_m))
     active_label = f"{active_model} ({fb_p or current_provider})"
     return {
         "config_path": CONFIG_TOML_PATH,
@@ -2951,6 +2963,198 @@ def models_overview(rpc: Callable[..., Any] | None = None) -> dict:
     }
 
 
+
+# ── apifuli 中转站供应商 ──────────────────────────────────────────────
+APIFULI_BASE = "https://apifuli.com/v1"
+APIFULI_CFG = "/data/apifuli.json"
+APIFULI_SPEED_HIST = "/data/apifuli-speed-history.json"
+APIFULI_BAL_HIST = "/data/apifuli-balance-history.json"
+
+def _apifuli_read_json(path, default):
+    try:
+        obj = json.loads(open(path, encoding="utf-8").read())
+        return obj
+    except Exception:
+        return default
+
+def _apifuli_write_json(path, obj):
+    try:
+        tmp = path + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(obj, fh, ensure_ascii=False)
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+def _apifuli_speed_history():
+    h = _apifuli_read_json(APIFULI_SPEED_HIST, [])
+    return h if isinstance(h, list) else []
+
+def _apifuli_record_balance(balance):
+    import time as _t
+    now = int(_t.time())
+    hist = _apifuli_read_json(APIFULI_BAL_HIST, [])
+    if not isinstance(hist, list):
+        hist = []
+    if balance and balance.get("today_cost") is not None:
+        if not hist or now - int(hist[-1].get("ts") or 0) >= 60:
+            hist.append({"ts": now, "remaining": balance.get("remaining"),
+                         "today_cost": balance.get("today_cost"),
+                         "today_requests": balance.get("today_requests"),
+                         "today_tokens": balance.get("today_tokens")})
+            hist = hist[-500:]
+            _apifuli_write_json(APIFULI_BAL_HIST, hist)
+    day_start = now - (now + 8*3600) % 86400
+    return [x for x in hist if int(x.get("ts") or 0) >= day_start][-60:]
+
+# 2026-12-13 逐档实测供应商支持（none/minimal 对 sol/astra 被拒并给出可用列表）
+APIFULI_EFFORTS = {
+    "codex-auto-review": ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+    "gpt-6.1-sol": ["low", "medium", "high", "xhigh", "max"],
+    "gpt-6.2-sol": ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+    "gpt-6.3-astra": ["low", "medium", "high", "xhigh", "max"],
+}
+APIFULI_DEFAULT_EFFORTS = ["low", "medium", "high", "xhigh", "max"]
+
+def _apifuli_cfg() -> dict:
+    try:
+        obj = json.loads(open(APIFULI_CFG, encoding="utf-8").read())
+        return obj if isinstance(obj, dict) else {}
+    except Exception:
+        return {}
+
+def _apifuli_http(path: str, payload=None, timeout=20.0, stream=False):
+    from urllib.request import Request, urlopen
+    key = str(_apifuli_cfg().get("api_key") or "").strip()
+    if not key:
+        raise ApiError("请先填写 apifuli API key", 400)
+    data = json.dumps(payload).encode() if payload is not None else None
+    req = Request(APIFULI_BASE + path, data=data, method="POST" if payload is not None else "GET",
+                  headers={"Authorization": "Bearer " + key, "Content-Type": "application/json", "Accept": "application/json"})
+    return urlopen(req, timeout=timeout)
+
+def apifuli_status(fetch_models=False) -> dict:
+    cfg = _apifuli_cfg()
+    out = {"ok": True, "provider": "apifuli", "base_url": APIFULI_BASE,
+           "configured": bool(str(cfg.get("api_key") or "").strip()),
+           "api_key_masked": _mask_api_key(cfg.get("api_key")),
+           "model": str(cfg.get("model") or ""), "models": [],
+           "model_efforts": APIFULI_EFFORTS, "default_efforts": APIFULI_DEFAULT_EFFORTS,
+           "balance": None, "speed_history": _apifuli_speed_history()[-30:], "balance_trend": []}
+    if out["configured"]:
+        try:
+            with _apifuli_http("/usage", timeout=15.0) as resp:
+                u = json.loads(resp.read().decode("utf-8", "replace"))
+            usage = u.get("usage") if isinstance(u, dict) else {}
+            today = (usage or {}).get("today") or {}
+            total = (usage or {}).get("total") or {}
+            out["balance"] = {
+                "remaining": u.get("remaining", u.get("balance")),
+                "unit": u.get("unit") or "USD",
+                "plan": u.get("planName") or "",
+                "valid": bool(u.get("isValid", True)),
+                "today_cost": today.get("actual_cost", today.get("cost")),
+                "total_cost": total.get("actual_cost", total.get("cost")),
+                "today_requests": today.get("requests"),
+                "total_requests": total.get("requests"),
+                "today_tokens": today.get("total_tokens"),
+            }
+        except Exception as exc:
+            out["balance_error"] = f"余额接口读取失败：{type(exc).__name__}: {str(exc)[:120]}"
+        out["balance_trend"] = _apifuli_record_balance(out.get("balance"))
+    if fetch_models:
+        if not out["configured"]:
+            out["error"] = "请先填写 apifuli API key"
+            return out
+        try:
+            with _apifuli_http("/models", timeout=20.0) as resp:
+                data = json.loads(resp.read().decode("utf-8", "replace"))
+            items = data.get("data") if isinstance(data, dict) else data
+            out["models"] = sorted({str(x.get("id")) for x in (items or []) if isinstance(x, dict) and x.get("id")})
+        except ApiError:
+            raise
+        except Exception as exc:
+            out["ok"] = False
+            out["error"] = f"拉取模型失败：{type(exc).__name__}: {str(exc)[:160]}"
+    return out
+
+def apifuli_save(api_key, model) -> dict:
+    cfg = _apifuli_cfg()
+    key = str(api_key or "").strip()
+    if key:
+        if len(key) < 8 or len(key) > 512 or not key.isprintable() or " " in key:
+            raise ApiError("API key 格式无效")
+        cfg["api_key"] = key
+    m = str(model or "").strip()
+    if m:
+        if len(m) > 128 or not m.isprintable():
+            raise ApiError("模型名无效")
+        cfg["model"] = m
+    if not cfg.get("api_key"):
+        raise ApiError("请先填写 apifuli API key", 400)
+    tmp = APIFULI_CFG + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(cfg, fh, ensure_ascii=False)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, APIFULI_CFG)
+    os.chmod(APIFULI_CFG, 0o600)
+    return apifuli_status()
+
+def _apifuli_speed_one(model: str) -> dict:
+    import time as _t
+    t0 = _t.time(); first = None; chars = 0; routed = ""
+    try:
+        with _apifuli_http("/chat/completions", {"model": model, "stream": True, "max_tokens": 16,
+                "messages": [{"role": "user", "content": "Reply with OK."}]}, timeout=45.0) as resp:
+            for raw in resp:
+                line = raw.decode("utf-8", "replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                body = line[5:].strip()
+                if body == "[DONE]":
+                    break
+                try:
+                    obj = json.loads(body)
+                except Exception:
+                    continue
+                if obj.get("model"):
+                    routed = str(obj.get("model"))
+                delta = ((obj.get("choices") or [{}])[0].get("delta") or {})
+                text = delta.get("content") or delta.get("reasoning_content") or ""
+                if text:
+                    if first is None:
+                        first = _t.time() - t0
+                    chars += len(str(text))
+        total = _t.time() - t0
+        return {"model": model, "routed_model": routed, "ok": first is not None, "ttft_ms": round(first * 1000) if first else None,
+                "total_ms": round(total * 1000), "chars": chars, "tested_at": int(_t.time()),
+                "error": "" if first is not None else "无内容返回"}
+    except Exception as exc:
+        return {"model": model, "routed_model": routed, "ok": False, "ttft_ms": None,
+                "total_ms": round((_t.time() - t0) * 1000), "chars": chars, "tested_at": int(_t.time()),
+                "error": f"{type(exc).__name__}: {str(exc)[:140]}"}
+
+def apifuli_speedtest(models=None) -> dict:
+    cfg = _apifuli_cfg()
+    if not str(cfg.get("api_key") or "").strip():
+        raise ApiError("请先填写 apifuli API key", 400)
+    wanted = [str(m).strip() for m in (models or []) if str(m).strip()][:50]
+    if not wanted:
+        wanted = (apifuli_status(fetch_models=True).get("models") or [])[:50]
+    if not wanted:
+        raise ApiError("没有可测的模型，先拉取模型列表", 400)
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        results = list(ex.map(_apifuli_speed_one, wanted))
+    results.sort(key=lambda r: (not r["ok"], r["ttft_ms"] or 10**9))
+    import time as _t
+    hist = _apifuli_speed_history()
+    hist.append({"ts": int(_t.time()), "results": results})
+    _apifuli_write_json(APIFULI_SPEED_HIST, hist[-30:])
+    return {"ok": True, "results": results, "tested": len(results), "tested_at": int(_t.time())}
+
 def models_switch(provider: object, effort: object, rpc: Callable[..., Any] | None = None,
                   model_id: object = "") -> dict:
     """POST /api/v2/models/switch：直接通过 FMBot /v1/models/switch 在线热切换。"""
@@ -2958,8 +3162,8 @@ def models_switch(provider: object, effort: object, rpc: Callable[..., Any] | No
     if not name:
         raise ApiError("缺少 provider（例如 agy-acp / fm-codex / deepseek-flash）")
     wanted_effort = str(effort or "").strip().lower()
-    if wanted_effort and wanted_effort not in ("low", "medium", "high"):
-        raise ApiError("effort 只支持 low / medium / high")
+    if wanted_effort and wanted_effort not in ("none", "minimal", "low", "medium", "high", "xhigh", "max"):
+        raise ApiError("effort 只支持 none / minimal / low / medium / high / xhigh / max")
     wanted_model = str(model_id or "").strip()
     if name == "agy-acp" and wanted_model == "gemini-4-hydrogen" and wanted_effort in ("low", "medium", "high"):
         wanted_model = f"gemini-4-hydrogen-{wanted_effort}"
@@ -2981,7 +3185,7 @@ def models_switch(provider: object, effort: object, rpc: Callable[..., Any] | No
         "POST",
         "/v1/models/switch",
         {"provider": name, "model_id": wanted_model, "effort": wanted_effort},
-        timeout=10.0,
+        timeout=120.0,
     )
     if not res.get("ok"):
         raise ApiError("在线切换模型失败：" + str(res.get("error") or "fmbot 无响应"), 502)
@@ -3592,6 +3796,28 @@ def backup_create_domain(actor: str = "admin") -> dict:
     }
 
 
+def backup_create_all(actor: str = "admin") -> dict:
+    """POST /api/v2/backup/create {db:"all"}：bot + domain 串行备份，任一失败明确报错并保留已完成份。"""
+    results = {}
+    errors = {}
+    for key, func in (("bot", backup_create_bot), ("domain", backup_create_domain)):
+        try:
+            results[key] = func(actor)
+        except Exception as exc:  # ApiError 或其它，汇总后统一抛
+            errors[key] = str(exc)
+    if errors:
+        done = "、".join(results.keys()) or "无"
+        raise ApiError("备份部分失败（已完成：%s）：%s" % (done, "；".join(f"{k}: {v}" for k, v in errors.items())), 500)
+    return {
+        "db": "all",
+        "file": results["domain"].get("file") or results["bot"].get("file") or "",
+        "bot": results["bot"],
+        "domain": results["domain"],
+        "verified": bool(results["bot"].get("verified") and results["domain"].get("verified")),
+        "note": "bot 与 domain 均已在线备份并 quick_check 校验。",
+    }
+
+
 # ── H. 自检矩阵内部项（HTTP 自检在 app.py 里做，这样每项都有真实 HTTP 状态码）──
 def selftest_internal(domain: Callable[..., Any] | None, rpc: Callable[..., Any] | None) -> list[dict]:
     checks: list[dict] = []
@@ -3928,3 +4154,29 @@ def _mask_secret_values(value):
     if isinstance(value, list):
         return [_mask_secret_values(item) for item in value]
     return value
+
+
+# ── apifuli 夜间免费任务 ──────────────────────────────────────────────
+APIFULI_NIGHTLY = "/data/apifuli-nightly.json"
+APIFULI_NIGHTLY_SW = "/data/apifuli-nightly-switches.json"
+APIFULI_NIGHTLY_TRIGGER = "/data/apifuli-nightly-trigger"
+
+def apifuli_nightly_status() -> dict:
+    sw = {"memory": True, "compress": True, "diagnose": True, "qc": True, "code_review": True, "image_tag": True, "typing_gen": True, "scout_audit": True, "daily_copy": True, "search_compress": True}
+    try: sw.update(_apifuli_read_json(APIFULI_NIGHTLY_SW, {}))
+    except Exception: pass
+    data = _apifuli_read_json(APIFULI_NIGHTLY, {})
+    return {"ok": True, "switches": sw, "latest": data.get("latest"),
+            "history": (data.get("history") or [])[-7:], "schedule": "每天 03:40"}
+
+def apifuli_nightly_update(payload) -> dict:
+    if isinstance(payload, dict) and isinstance(payload.get("switches"), dict):
+        sw = {"memory": True, "compress": True, "diagnose": True, "qc": True, "code_review": True, "image_tag": True, "typing_gen": True, "scout_audit": True, "daily_copy": True, "search_compress": True}
+        for k in sw:
+            if k in payload["switches"]:
+                sw[k] = bool(payload["switches"][k])
+        _apifuli_write_json(APIFULI_NIGHTLY_SW, sw)
+    if isinstance(payload, dict) and payload.get("run_now"):
+        with open(APIFULI_NIGHTLY_TRIGGER, "w") as f:
+            f.write("run")
+    return apifuli_nightly_status()
