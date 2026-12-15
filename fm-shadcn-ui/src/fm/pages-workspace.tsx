@@ -396,6 +396,7 @@ export function OverviewPage() {
   }, [])
 
   useEffect(() => { load() }, [load])
+  useEffect(() => { const f = () => setErrOpen(true); window.addEventListener('fm:open-errors', f); return () => window.removeEventListener('fm:open-errors', f) }, [])
   useAutoRefresh(load, 60000)
 
   const runSleep = async () => {
@@ -499,7 +500,7 @@ export function OverviewPage() {
     .filter((t: any) => (t.duration_ms || 0) >= 15000)
     .sort((a: any, b: any) => (b.duration_ms || 0) - (a.duration_ms || 0)).slice(0, 3)
   const quotaBars = (data.quota?.account_cards || []).flatMap((c: any) =>
-    (c.bars || []).map((b: any) => ({ ...b, card: c.name || c.id || '' })))
+    (c.bars || []).map((b: any) => ({ ...b, card: c.title || c.name || c.id || '' })))
   const apifuliBal = data.apifuli?.balance
   // 主力/接力/杂活实测状态：全部读真实配置与 traces，不写死模型名
   const activeFamilyModel = (data.mod?.families || []).flatMap((f: any) => f.models || []).find((m: any) => m.active)
@@ -530,33 +531,7 @@ export function OverviewPage() {
   }
 
   return (
-    <div className='fm-overview flex flex-col gap-3 sm:gap-4 lg:min-h-[calc(100dvh-9.5rem)]'>
-      <PageHeader
-        title='概览'
-        desc={
-          <span className='inline-flex flex-wrap items-center gap-2'>
-            <span className={cn('inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-xs font-medium',
-              coreOk ? 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
-                : coreOk === false ? 'bg-rose-500/10 text-rose-600 dark:text-rose-400'
-                : 'bg-muted text-muted-foreground')}>
-              <span className={cn('size-1.5 rounded-full', coreOk ? 'bg-emerald-500 animate-pulse' : coreOk === false ? 'bg-rose-500' : 'bg-muted-foreground/50')} />
-              {coreOk ? 'FMBot 在线' : coreOk === false ? 'FMBot 核心无响应' : 'FMBot 状态未知'}
-              {(data.fmbot?.builtin_skills || []).length ? ` · ${data.fmbot.builtin_skills.length} 项原生能力` : ''}
-            </span>
-            <span>· 7 日中位延迟 {fmtMs(p50)}</span>
-          </span>
-        }
-        actions={
-          <>
-            <RefreshStamp at={refreshAt} />
-            <Button variant='outline' size='sm' disabled={!!busyBtn} onClick={runSleep}><Sparkles className='mr-1.5 size-3.5' />{busyBtn === 'sleep' ? '整理中…' : '记忆整理'}</Button>
-            <Button variant='outline' size='sm' disabled={!!busyBtn} onClick={runDoctor}><ShieldCheck className='mr-1.5 size-3.5' />{busyBtn === 'doctor' ? '体检中…' : '系统体检'}</Button>
-            <Button variant='outline' size='sm' onClick={() => load()}><RefreshCw className='mr-1.5 size-3.5' />刷新</Button>
-            <Button size='sm' className='shadow-xs shadow-primary/20' onClick={() => go('models')}>切换模型</Button>
-          </>
-        }
-      />
-
+    <div className='fm-overview flex flex-col gap-2.5 sm:gap-4 lg:min-h-[calc(100dvh-9.5rem)]'>
       {fails.length > 0 && (
         <div className='flex flex-wrap items-center gap-2 rounded-xl border border-rose-500/30 bg-rose-500/5 px-3 py-2 text-xs text-rose-600 dark:text-rose-400' role='alert'>
           <span>部分数据加载失败（下方对应数字可能不完整）：{fails.join('；')}</span>
@@ -564,17 +539,17 @@ export function OverviewPage() {
         </div>
       )}
       {/* 服务状态与待处理（全部来自真实接口：fmbot/overview、models/quota、errors/stats） */}
-      <Card>
-        <CardContent className='flex flex-wrap items-start gap-x-8 gap-y-4 py-3.5'>
-          <div className='min-w-0'>
+      <Card id='fm-pending-card' className='fm-overview-status scroll-mt-20'>
+        <CardContent className='grid grid-cols-2 items-start gap-x-4 gap-y-3 py-3 md:flex md:flex-wrap md:gap-x-8 md:gap-y-4 md:py-3.5'>
+          <div className='order-1 min-w-0 md:order-none'>
             <div className='text-xs font-medium text-muted-foreground'>服务状态</div>
-            <div className='mt-2 flex flex-wrap items-center gap-1.5'>
+            <div className='mt-2 flex flex-nowrap items-center gap-1.5 overflow-x-auto pb-0.5 [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden'>
               {[
                 { label: 'FM 核心', on: coreOk, off: '无响应', alarm: true },
-                { label: 'QQ 通道', on: health ? !!health.onebot_enabled : null, off: '未启用', alarm: false },
+                { label: 'QQ', on: health ? !!health.onebot_enabled : null, off: '未启用', alarm: false },
                 { label: 'Matrix', on: health ? !!health.matrix_enabled : null, off: '未启用', alarm: false },
               ].map((c) => (
-                <span key={c.label} className={cn('inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[13px] font-medium ring-1',
+                <span key={c.label} className={cn('inline-flex shrink-0 items-center gap-1.5 rounded-full px-1.5 py-1 text-[11px] font-medium ring-1',
                   c.on ? 'bg-emerald-500/10 text-emerald-700 ring-emerald-500/20 dark:text-emerald-400'
                     : c.on === false && c.alarm ? 'bg-rose-500/10 text-rose-600 ring-rose-500/20 dark:text-rose-400'
                     : 'bg-muted/60 text-muted-foreground ring-border')}>
@@ -585,12 +560,12 @@ export function OverviewPage() {
             </div>
           </div>
 
-          <div className='min-w-0 cursor-pointer' onClick={() => go('models')} title='模型与额度'>
+          <div className='order-3 col-span-2 min-w-0 cursor-pointer md:order-none md:col-span-1' onClick={() => go('models')} title='模型与额度'>
             <div className='flex items-center gap-2 text-xs font-medium text-muted-foreground'>
               当前模型{quotaAlert && <span className='rounded-full bg-amber-500/15 px-1.5 py-px text-[11px] font-semibold text-amber-600 dark:text-amber-400'>额度告警</span>}
             </div>
-            <div className='mt-1.5 truncate font-mono text-base font-semibold text-foreground'>{curProvider}</div>
-            {isApifuli ? <div className='mt-1 text-xs text-muted-foreground'>{data.apifuli?.balance ? `余额 ${Number(data.apifuli.balance.remaining ?? 0).toFixed(2)} ${data.apifuli.balance.unit || 'USD'} · 今日 ${data.apifuli.balance.today_requests ?? '—'} 次` : '余额同步中…'}</div> : (!data.quota && !data.quotaErr && <div className='mt-1 text-xs text-muted-foreground'>额度同步中…</div>)}
+            <div className='mt-1 flex min-w-0 items-center gap-2'><span className='truncate text-sm font-semibold'>{mainModel}</span>{fallback?.active ? <span className='shrink-0 rounded-full bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-400'>接力中</span> : <span className='shrink-0 rounded-full bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-400'>未接力</span>}<span className='hidden shrink-0 text-[11px] text-muted-foreground sm:inline'>中位 {fmtMs(p50)}</span></div>
+            {isApifuli ? <div className='mt-1 text-xs text-muted-foreground'>{data.apifuli?.balance ? `余额 ${Number(data.apifuli.balance.remaining ?? 0).toFixed(2)} ${data.apifuli.balance.unit || 'USD'} · 今日 ${data.apifuli.balance.today_requests ?? '—'} 次` : '余额同步中…'}</div> : (!data.quota && !data.quotaErr && <div className='mt-1 hidden text-xs text-muted-foreground sm:block'>额度同步中…</div>)}
             {data.quotaErr && <div className='mt-1 text-xs text-rose-500'>额度加载失败：{data.quotaErr}</div>}
             {!isApifuli && curAccCard?.bars?.length > 0 && (
               <div className='mt-2 flex flex-wrap gap-4'>
@@ -613,7 +588,7 @@ export function OverviewPage() {
             )}
           </div>
 
-          <div className='min-w-0'>
+          <div className='order-2 min-w-0 md:order-none'>
             <div className='text-xs font-medium text-muted-foreground'>待处理</div>
             <div className='mt-2 flex flex-wrap items-center gap-1.5 text-[13px]'>
               {(data.fmbot?.social_pending || 0) > 0 && (
@@ -647,45 +622,14 @@ export function OverviewPage() {
             </div>
           </div>
 
-          <div className='ml-auto flex items-center gap-2 self-center'>
-            <Button variant='outline' size='sm' onClick={() => go('chat')}>实时聊天</Button>
-            <Button variant='outline' size='sm' onClick={() => go('qq')}>发说说</Button>
-            <Button variant='outline' size='sm' onClick={() => go('skills')}>技能与盯梢</Button>
+          <div className='order-4 col-span-2 flex min-w-0 flex-wrap gap-x-3 text-[12px] text-muted-foreground'>
+            <span className='truncate'>最近实际 <span className='font-mono'>{latestActual || '暂无'}</span>{latestTrace?.created_at ? ` · ${relTime(latestTrace.created_at * 1000)}` : ''}</span>
+            <span className='truncate'>杂活 apifuli{data.apifuli?.model ? '/' + data.apifuli.model : ''}{apifuliBal ? ` · 余额 ${Number(apifuliBal.remaining ?? 0).toFixed(2)} ${apifuliBal.unit || 'USD'}` : ''}</span>
+            <RefreshStamp at={refreshAt} /><button type='button' className='ml-auto shrink-0 font-medium text-foreground/80' disabled={!!busyBtn} onClick={runDoctor}>{busyBtn==='doctor'?'体检中…':'系统体检 ›'}</button>
           </div>
         </CardContent>
       </Card>
 
-
-      <Card>
-        <CardContent className='flex flex-wrap items-center gap-x-6 gap-y-2 py-3 text-[13px]'>
-          <span className='inline-flex min-w-0 flex-wrap items-center gap-1.5'>
-            <span className='font-medium text-muted-foreground'>主力</span>
-            <span className='font-mono font-semibold'>{mainModel}</span>
-            {fallback?.active
-              ? <span className='rounded-full bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-400'>接力中 → {fallback.target || fallback.tier || '备用'}{fallback.reason ? `（${fallback.reason}）` : ''}</span>
-              : <span className='rounded-full bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-400'>未接力</span>}
-          </span>
-          <span className='inline-flex min-w-0 flex-wrap items-center gap-1.5'>
-            <span className='font-medium text-muted-foreground'>最近实际</span>
-            <span className='break-all font-mono'>{latestActual || '暂无 traces'}</span>
-            {latestTrace?.created_at ? <span className='text-xs text-muted-foreground'>{relTime(latestTrace.created_at * 1000)}</span> : null}
-            {latestChain.length > 1 && <span className='break-all font-mono text-xs text-muted-foreground'>链 {latestChain.join(' → ')}</span>}
-          </span>
-          <span className='inline-flex min-w-0 flex-wrap items-center gap-1.5'>
-            <span className='font-medium text-muted-foreground'>接力链</span>
-            <span className='break-all font-mono text-xs'>{relayChain.length ? relayChain.join(' → ') : '读取中…'}</span>
-          </span>
-          <span className='inline-flex min-w-0 flex-wrap items-center gap-1.5'>
-            <span className='font-medium text-muted-foreground'>杂活</span>
-            <span className='break-all font-mono text-xs'>apifuli{data.apifuli?.model ? '/' + data.apifuli.model : ''}</span>
-            <span className='text-xs text-muted-foreground'>
-              夜间 {data.nightly?.schedule || '—'}{nightlyTotal ? ` · 开 ${nightlyOn}/${nightlyTotal}` : ''}
-              {data.nightly?.latest?.ran_at ? ` · 上次 ${String(data.nightly.latest.ran_at).slice(5, 16).replace('T', ' ')}` : ''}
-              {apifuliBal ? ` · 余额 ${Number(apifuliBal.remaining ?? 0).toFixed(2)} ${apifuliBal.unit || 'USD'}` : ''}
-            </span>
-          </span>
-        </CardContent>
-      </Card>
 
       {goalList.length > 0 && (<div className='grid gap-4 sm:gap-5 lg:grid-cols-1'>
         {goalList.length > 0 && (
@@ -723,9 +667,9 @@ export function OverviewPage() {
 
       <div className='grid grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-4'>
         {[
-          { k: '群与会话', v: fmtNum(data.groups.length), s: `群 ${data.groups.filter((g: any) => g.platform !== 'private').length} · 私聊 ${data.groups.filter((g: any) => g.platform === 'private').length} · 拟人 ${(data.hl?.scopes || []).length}`, to: 'groups', icon: Users, tint: 'bg-primary/10 text-primary', links: [{ label: '群列表', to: 'groups' }, { label: '实时聊天', to: 'chat' }, { label: '历史消息', to: 'history' }] },
+          { k: '群与会话', v: fmtNum(data.groups.length), s: `群 ${data.groups.filter((g: any) => g.platform !== 'private').length} · 私聊 ${data.groups.filter((g: any) => g.platform === 'private').length} · 拟人 ${(data.hl?.scopes || []).length}`, to: 'groups', icon: Users, tint: 'bg-primary/10 text-primary' },
           { k: '7 日响应 P50', v: fmtMs(p50), s: `P90 ${fmtMs(p90)} · 模型与额度`, to: 'models', icon: Cpu, tint: 'bg-primary/10 text-primary' },
-          { k: '今日消息量', v: fmtNum(todayTotal), s: `全量归档 ${fmtNum(data.msgs?.total || 0)} 条`, to: 'chat', icon: MessagesSquare, tint: 'bg-primary/10 text-primary', links: [{ label: '实时聊天', to: 'chat' }, { label: '历史检索', to: 'history' }, { label: '群日报', to: 'report' }] },
+          { k: '今日消息量', v: fmtNum(todayTotal), s: `全量归档 ${fmtNum(data.msgs?.total || 0)} 条`, to: 'chat', icon: MessagesSquare, tint: 'bg-primary/10 text-primary' },
           { k: '7 日跟打成绩', v: fmtNum(data.lb?.records || 0), s: `全群均速 ${data.lb?.avg_speed ? Number(data.lb.avg_speed).toFixed(1) : '—'} 字/分`, to: 'typing', icon: Trophy, tint: 'bg-primary/10 text-primary' },
         ].map((it) => {
           const Icon = it.icon
@@ -743,13 +687,6 @@ export function OverviewPage() {
                   <ArrowUpRight className='size-4 text-muted-foreground/50 transition-transform group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-hover:text-primary' />
                 </div>
                 <p className='mt-1.5 text-[13px] text-muted-foreground'>{it.s}</p>
-                  {(it as any).links && (
-                <div className='mt-2 flex flex-wrap gap-1.5' onClick={(e) => e.stopPropagation()}>
-                      {(it as any).links.map((l: any) => (
-                      <button key={l.label} type='button' onClick={() => go(l.to)} className='rounded-full bg-muted px-2 py-0.5 text-[11px] text-muted-foreground hover:bg-muted/70 hover:text-foreground'>{l.label} →</button>
-                      ))}
-                </div>
-                  )}
               </CardContent>
             </Card>
           )
@@ -909,9 +846,23 @@ export function OverviewPage() {
         <SheetContent className='w-full sm:max-w-lg'>
           <SheetHeader>
             <SheetTitle>今日异常 {errToday} · 7 日 {err7}</SheetTitle>
-            <SheetDescription>来自 /api/errors/stats 的最近异常记录</SheetDescription>
+            <SheetDescription>来自 /api/errors/stats 的最近异常记录{data.errs?.slow_threshold_ms ? ` · 慢接口阈值 ${Math.round(data.errs.slow_threshold_ms / 1000)}s` : ''}</SheetDescription>
           </SheetHeader>
           <div className='mt-2 flex-1 divide-y divide-border/60 overflow-y-auto px-4'>
+            {(data.errs?.slow_by_path || []).length > 0 && (
+              <div className='py-3'>
+                <div className='mb-2 text-xs font-semibold text-muted-foreground'>慢接口排行（按接口聚合 · 近期保留 {data.errs.slow_total ?? ''} 条）</div>
+                <div className='space-y-1.5'>
+                  {(data.errs.slow_by_path as any[]).map((r: any) => (
+                    <div key={r.path} className='flex items-baseline gap-2 text-[13px]'>
+                      <span className='min-w-0 flex-1 truncate font-mono text-xs' title={r.path}>{r.path}</span>
+                      <span className='shrink-0 tabular-nums text-muted-foreground'>×{r.count}{r.today ? `（今 ${r.today}）` : ''}</span>
+                      <span className='shrink-0 font-mono text-xs tabular-nums'>P50 {fmtMs(r.p50_ms)} · P95 {fmtMs(r.p95_ms)} · 最慢 {fmtMs(r.max_ms)}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
             {((data.errs?.items || data.errs?.recent || []) as any[]).slice(0, 30).map((e: any, i: number) => (
               <div key={i} className='py-3'>
                 <div className='flex items-center gap-2'>
@@ -1025,6 +976,7 @@ export function ChatPage() {
   const memberNamesRef = useRef(memberNames)
   memberNamesRef.current = memberNames
   const [newPrivateId, setNewPrivateId] = useState('')
+  const [showNewPrivate, setShowNewPrivate] = useState(false)
   const startPrivateChat = () => {
     const uid = newPrivateId.trim()
     if (!/^\d{5,20}$/.test(uid)) { toast.error('请输入正确的 QQ 号（5–20 位数字）'); return }
@@ -1338,11 +1290,11 @@ export function ChatPage() {
   }
 
   return (
-    <div className='grid h-[calc(100dvh-7.75rem-env(safe-area-inset-bottom))] min-h-[380px] grid-cols-1 grid-rows-[minmax(0,1fr)] overflow-hidden rounded-xl border bg-card md:h-[calc(100svh-8.5rem)] md:min-h-[540px] md:grid-cols-[300px_1fr]'>
+    <div className='grid h-[calc(100dvh-6.9rem-env(safe-area-inset-bottom))] min-h-[380px] grid-cols-1 grid-rows-[minmax(0,1fr)] overflow-hidden rounded-xl border bg-card md:h-[calc(100svh-8.5rem)] md:min-h-[540px] md:grid-cols-[300px_1fr]'>
       <div className={cn('h-full max-h-full min-h-0 min-w-0 flex-col overflow-hidden border-b bg-muted/20 md:flex md:border-r md:border-b-0', mobileView === 'chat' ? 'hidden' : 'flex')}>
         <div className='space-y-1.5 border-b p-2'>
           <div className='flex items-center gap-1.5'>
-          <div className='grid w-[132px] shrink-0 grid-cols-2 md:w-[116px] gap-0.5 rounded-lg bg-muted p-0.5'>
+          <div className='grid w-[118px] shrink-0 grid-cols-2 md:w-[116px] gap-0.5 rounded-lg bg-muted p-0.5'>
             <button type='button' onClick={() => { setKind('group'); if (window.innerWidth < 768) { setMobileView('list') } else { const f = chats.find((c) => c.kind === 'group'); if (f) openChat(f) } }}
               className={cn('relative rounded-md py-1 text-xs font-medium transition-colors', kind === 'group' ? 'bg-background text-foreground shadow-xs' : 'text-muted-foreground')}>
               群聊 ({groupCount}){groupUnread > 0 && <span className='ml-1 rounded-full bg-rose-500 px-1.5 py-px text-[10px] font-bold text-white'>{groupUnread > 99 ? '99+' : groupUnread}</span>}
@@ -1357,8 +1309,12 @@ export function ChatPage() {
             <Input value={search} onChange={(e) => setSearch(e.target.value)} onKeyDown={(e) => { if (e.key === 'Escape') setSearch('') }} placeholder='搜会话…' className='h-8 min-h-8 pl-8 pr-7 text-xs' />
             {search && <button type='button' aria-label='清除搜索' className='absolute right-2 top-1 text-muted-foreground' onClick={() => setSearch('')}>×</button>}
           </div>
-          </div>
           {kind === 'private' && (
+            <button type='button' aria-label='新建私聊' title='新建私聊' onClick={() => setShowNewPrivate((v) => !v)}
+              className='flex size-8 shrink-0 items-center justify-center rounded-full bg-muted text-base leading-none text-muted-foreground'>+</button>
+          )}
+          </div>
+          {kind === 'private' && showNewPrivate && (
             <div className='flex gap-1.5'>
               <Input value={newPrivateId} onChange={(e) => setNewPrivateId(e.target.value.replace(/[^0-9]/g, ''))}
                 onKeyDown={(e) => { if (e.key === 'Enter' && !(e.nativeEvent as any).isComposing) startPrivateChat() }}
@@ -1368,7 +1324,7 @@ export function ChatPage() {
           )}
         </div>
         <div className='min-h-0 flex-1 overflow-y-auto overflow-x-hidden'>
-          <div className='space-y-0.5 p-2'>
+          <div className='space-y-0 p-1.5'>
             {visibleChats.map((c, ci) => {
               const showPinHead = !!c.pinned && ci === 0
               const showRestHead = !c.pinned && ci > 0 && !!visibleChats[ci - 1]?.pinned
@@ -1380,7 +1336,7 @@ export function ChatPage() {
                 {showPinHead && <div className='px-2 pb-1 pt-1.5 text-[11px] font-semibold text-muted-foreground'>置顶</div>}
                 {showRestHead && <div className='px-2 pb-1 pt-2 text-[11px] font-semibold text-muted-foreground'>全部会话</div>}
                 <div onClick={() => openChat(c)} title={decodeEntities(c.name || cid)}
-                  className={cn('group flex min-w-0 cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 transition-colors',
+                  className={cn('group flex min-w-0 cursor-pointer items-center gap-2 rounded-lg px-1.5 py-1 transition-colors',
                     active ? 'bg-background shadow-xs ring-1 ring-border' : 'hover:bg-muted/60')}>
                   <span className='relative shrink-0'>
                     <QQAvatar id={cid} name={c.name} group={c.kind === 'group'} />
@@ -1433,8 +1389,8 @@ export function ChatPage() {
           </div>
         </div>
         {hiddenCount > 0 && (
-          <div className='border-t p-2'>
-            <Button variant='ghost' size='sm' className='w-full text-xs text-muted-foreground'
+          <div className='border-t px-2 py-0.5'>
+            <Button variant='ghost' size='sm' className='h-7 w-full text-[11px] text-muted-foreground'
               onClick={async () => { await fmPost('/api/v2/chats/delete', { action: 'restore_all' }); toast.success('已恢复全部对话'); loadChats() }}>
               恢复已删除的 {hiddenCount} 个对话
             </Button>
@@ -1536,8 +1492,8 @@ export function ChatPage() {
                   ) : (
                     <div onClick={() => setInspectMsg(m)}
                       className={cn('w-fit max-w-full cursor-pointer text-sm leading-relaxed whitespace-pre-wrap break-words [overflow-wrap:anywhere] transition-shadow hover:shadow-sm',
-                        imgOnly ? '' : 'rounded-2xl border px-3.5 py-2 shadow-2xs',
-                        !imgOnly && (mine ? 'rounded-tr-sm border-primary/80 bg-gradient-to-br from-primary to-indigo-600 text-primary-foreground' : 'rounded-tl-sm border-border/80 bg-card text-card-foreground'))}>
+                        imgOnly ? '' : 'rounded-[24px] px-4 py-2.5',
+                        !imgOnly && (mine ? 'bg-[#5e2a35] text-white' : 'bg-[#1c1c1e] text-card-foreground'))}>
                       {txt ? <RichText text={txt} /> : (imgs.length || isVoiceMsg(m) ? null : <span className='text-muted-foreground'>[多媒体消息]</span>)}
                       {url && <LinkPreviewCard url={url} />}
                       <VoiceBubble msg={m} />
@@ -1584,7 +1540,7 @@ export function ChatPage() {
           </button>
         )}
 
-        <div className='fm-chat-composer relative shrink-0 border-t bg-card p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]'>
+        <div className='fm-chat-composer relative shrink-0 bg-black p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]'>
           {atCandidates.length > 0 && (
             <div className='absolute bottom-full left-3 z-20 mb-1 w-56 overflow-hidden rounded-xl border bg-popover shadow-lg'>
               <div className='border-b px-3 py-1.5 text-[11px] text-muted-foreground'>选择要 @ 的成员{groupMembers.length ? '' : '（群成员接口无数据，来自历史发言者）'}</div>
@@ -1612,9 +1568,9 @@ export function ChatPage() {
             </div>
           )}
           {emojiOpen && (
-            <div className='mb-2 grid grid-cols-10 gap-1 rounded-xl border bg-popover p-2 shadow-sm sm:grid-cols-10'>
+            <div className='fm-emoji-panel mb-2 grid grid-cols-8 gap-1 rounded-3xl border bg-popover p-2 shadow-sm sm:grid-cols-10'>
               {EMOJIS.map((e) => (
-                <button key={e} type='button' className='rounded p-1.5 text-xl hover:bg-muted' aria-label={'表情 ' + e}
+                <button key={e} type='button' className='rounded-full p-1.5 text-xl hover:bg-muted' aria-label={'表情 ' + e}
                   onClick={() => { setDraft(draft + e); textareaRef.current?.focus() }}>{e}</button>
               ))}
             </div>
@@ -2158,9 +2114,6 @@ export function ReportPage() {
             >
               <ShieldCheck className='mr-1.5 size-3.5 text-emerald-600' />
               {excludeBots ? `已滤机器人${botFiltered > 0 ? ` (${botFiltered})` : ''}` : '包含机器人'}
-            </Button>
-            <Button size='sm' variant='outline' className='h-9' onClick={load}>
-              <RefreshCw className='mr-1.5 size-3.5' />刷新
             </Button>
             {d && (
               <>

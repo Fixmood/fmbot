@@ -28,7 +28,15 @@ def chat_command(text: str) -> tuple[str, str] | None:
         return "recall", "all" if _RECALL[compact] else ""
     if compact in _REPEAT:
         return "repeat", "1" if _REPEAT[compact] else "0"
-    if compact in ("复读状态", "跟风复读状态"):
+    compact = compact.rstrip("。！!")
+    # 主人自然语言：「fm 关闭这个群的复读」「把本群复读关了」等规则直达，不走模型。
+    m = re.fullmatch(r"(?:请|帮我|麻烦)?(关闭|关掉|开启|打开)(?:这个群|本群|该群|群里|群)?(?:的)?(?:跟风)?复读(?:功能)?", compact)
+    if m:
+        return "repeat", "0" if m.group(1) in ("关闭", "关掉") else "1"
+    m = re.fullmatch(r"(?:请|帮我|麻烦)?(?:把)?(?:这个群|本群|该群|群里|群)?(?:的)?(?:跟风)?复读(?:功能)?(关掉|关闭|关了|关|开启|打开|开了|开)", compact)
+    if m:
+        return "repeat", "0" if m.group(1).startswith("关") else "1"
+    if compact in ("复读状态", "跟风复读状态") or re.fullmatch(r"(?:这个群|本群|该群)?(?:的)?(?:跟风)?复读(?:开着吗|开了吗|状态)", compact):
         return "repeat", ""
     return None
 

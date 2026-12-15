@@ -2,7 +2,7 @@ import { Component, Suspense, useCallback, useEffect, useRef, useState, type Err
 import { Toaster, toast } from 'sonner'
 import {
   Activity, Bell, BookOpen, Brain, Compass, Cpu, FileText, Globe, History, Inbox, LayoutDashboard, LogOut,
-  MessagesSquare, Moon, PanelLeftClose, PanelLeftOpen, Puzzle, QrCode, ScrollText, Search, Settings, ShieldCheck, Sparkles,
+  Menu, MessagesSquare, Moon, PanelLeftClose, PanelLeftOpen, Puzzle, QrCode, ScrollText, Search, Settings, ShieldCheck, Sparkles,
   RefreshCw, Sun, Trophy, Tv, Undo2, UserRound, Users, Video,
 } from 'lucide-react'
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar'
@@ -156,16 +156,13 @@ export function QQAvatar({ id, name, group, className }: { id?: any; name?: stri
   )
 }
 
-export function PageHeader({ title, desc, actions, compact }: { title: string; desc?: ReactNode; actions?: ReactNode; compact?: boolean }) {
+export function PageHeader({ title, desc, actions }: { title: string; desc?: ReactNode; actions?: ReactNode; compact?: boolean }) {
+  if (!desc && !actions) return null
   return (
-    <div className={compact
-      ? 'fm-page-header flex flex-wrap items-center justify-between gap-2 border-b border-border/60 pb-2'
-      : 'fm-page-header mb-5 flex flex-wrap items-end justify-between gap-4 border-b border-border/60 pb-4'}>
-      <div className='fm-page-header-title min-w-0'>
-        <h1 className={compact ? 'text-lg font-bold leading-tight tracking-tight text-foreground lg:text-xl' : 'text-2xl font-bold leading-tight tracking-tight text-foreground lg:text-[1.7rem]'}>{title}</h1>
-        {desc && !compact ? <p className='mt-1.5 text-sm text-muted-foreground'>{desc}</p> : null}
-      </div>
-      {actions ? <div className='fm-page-header-actions flex flex-wrap items-center gap-2'>{actions}</div> : null}
+    <div className='fm-page-header mb-3 flex min-w-0 items-center gap-2'>
+      <h1 className='sr-only'>{title}</h1>
+      {desc ? <div className='min-w-0 flex-1 truncate text-[13px] text-muted-foreground'>{desc}</div> : <div className='flex-1' />}
+      {actions ? <div className='fm-page-header-actions flex shrink-0 items-center gap-1.5 overflow-x-auto [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden'>{actions}</div> : null}
     </div>
   )
 }
@@ -494,7 +491,8 @@ function AuditDrawer({ open, onOpenChange }: { open: boolean; onOpenChange: (o: 
 export function FmApp() {
   const route = useHashRoute()
   const navKey = NAV_ALIAS[route] || route
-  const [dark, setDark] = useState(() => (localStorage.getItem('fm-v6-theme') || localStorage.getItem('fm-admin-theme')) === 'dark')
+  const [dark, setDark] = useState(true)
+  const [drawerOpen, setDrawerOpen] = useState(false)
   const [collapsed, setCollapsed] = useState(() => localStorage.getItem('fm-v6-sidebar') === '1')
   const [online, setOnline] = useState(true)
   const [syncAt, setSyncAt] = useState<number | null>(null)
@@ -508,12 +506,29 @@ export function FmApp() {
   const [cmdResults, setCmdResults] = useState<{ chats: any[]; members: any[]; messages: any[] }>({ chats: [], members: [], messages: [] })
   const chatsCache = useRef<{ at: number; items: any[] }>({ at: 0, items: [] })
   const [auditOpen, setAuditOpen] = useState(false)
+  const [notifyOpen, setNotifyOpen] = useState(false)
+  const [notifyRead, setNotifyRead] = useState<Record<string, string>>(() => {
+    try { const v = JSON.parse(localStorage.getItem('fm-notify-read-v1') || '{}'); return v && typeof v === 'object' ? v : {} } catch { return {} }
+  })
+  const [notify, setNotify] = useState<any>({ errs: null, quota: null, loading: false, at: 0 })
+  const quotaAt = useRef(0)
   const [pageNonce, setPageNonce] = useState(0)
   const prevRoute = useRef('')
   const [confirmReq, setConfirmReq] = useState<ConfirmReq | null>(null)
   const assetVer = useRef('')
 
   useEffect(() => { pushConfirm = setConfirmReq; return () => { pushConfirm = null } }, [])
+  // 通知已读：服务端为准（跨浏览器），localStorage 仅兜底
+  useEffect(() => {
+    fmGet('/api/v2/notify/read', 8000).then((r: any) => {
+      const read = r?.read
+      if (read && typeof read === 'object') setNotifyRead((prev) => {
+        const next = { ...prev, ...read }
+        try { localStorage.setItem('fm-notify-read-v1', JSON.stringify(next)) } catch {}
+        return next
+      })
+    }).catch(() => {})
+  }, [])
   useEffect(() => { installLastChatObserver() }, [])
   // 进入聊天页前同步种子「上次会话」，ChatPage 挂载时即恢复（⌘K 跳转已设目标时不覆盖）
   if (route === 'chat' && prevRoute.current !== 'chat' && window.innerWidth >= 768) { // 手机点聊天先选会话；明确入口已设目标不受影响
@@ -541,6 +556,11 @@ export function FmApp() {
         setAlerts(Array.isArray(st?.alerts) ? st.alerts : [])
         setSocialPending(Number(st?.badges?.pending ?? (Number(st?.fmbot?.social_pending || 0) + Number(st?.fmbot?.pending_approvals || 0))))
       }).catch(() => {})
+      fmGet('/api/errors/stats', 8000).then((e: any) => setNotify((n: any) => ({ ...n, errs: e, at: Date.now() }))).catch(() => {})
+      if (Date.now() - quotaAt.current > 120000) {
+        quotaAt.current = Date.now()
+        fmGet('/api/v2/models/quota', 20000).then((q: any) => setNotify((n: any) => ({ ...n, quota: q }))).catch(() => {})
+      }
       if (h?.active_model) setActiveModel(String(h.active_model))
       // 版本更新由 UpdateChecker 处理（有未发送输入时不强制刷新）
       if (h?.asset_ver) assetVer.current = String(h.asset_ver)
@@ -632,7 +652,37 @@ export function FmApp() {
   const sysAlerts = alertCount - channelAlerts
   const badgeFor = (key: string): number =>
     key === 'skills' ? socialPending : key === 'sys_ops' ? sysAlerts : key === 'channels' ? channelAlerts : 0
-  const badgeTotal = socialPending + alertCount
+  const errTrend: any[] = notify.errs?.trend || []
+  const errToday = errTrend.length ? Number(errTrend[errTrend.length - 1].count) || 0 : 0
+  const err7 = errTrend.reduce((a: number, d: any) => a + (Number(d.count) || 0), 0)
+  const slowToday = Number(notify.errs?.slow_today || 0)
+  const quotaWarnBars = (notify.quota?.account_cards || []).flatMap((c: any) => (c.bars || []).filter((b: any) => b.status === 'warn' || b.status === 'danger').map((b: any) => ({ ...b, card: c.title || c.name || c.id || '' })))
+  const slowTop = (notify.errs?.slow_by_path || [])[0]
+  const notifyItems: { key: string; title: string; desc: string; tone: string; goKey: string }[] = [
+    ...(socialPending > 0 ? [{ key: 'pending', title: `待审 ${socialPending} 条`, desc: '好友/入群/高危操作待批准', tone: 'amber', goKey: 'skills' }] : []),
+    ...(!online ? [{ key: 'offline', title: '与后台连接断开', desc: '正在自动重连', tone: 'rose', goKey: 'sys_ops' }] : []),
+    ...alerts.map((a: any, i: number) => ({ key: 'alert' + i, title: String(a.message || '服务异常'), desc: String(a.service || '异常告警'), tone: 'rose', goKey: a.service === 'onebot' ? 'channels' : 'sys_ops' })),
+    ...(errToday > 0 ? [{ key: 'err', title: `今日异常 ${errToday} 条`, desc: `7 日共 ${err7} 条，点开看明细`, tone: 'rose', goKey: 'overview' }] : []),
+    ...(slowToday > 0 ? [{ key: 'slow', title: `慢接口 ${slowToday} 条`, desc: slowTop ? `最频 ${slowTop.path} ×${slowTop.count} · P95 ${Math.round((slowTop.p95_ms || 0) / 100) / 10}s，点开看排行` : '今日慢请求，点开看明细', tone: 'muted', goKey: 'overview' }] : []),
+    ...quotaWarnBars.map((b: any) => ({ key: `quota:${b.card}:${b.label || ''}`, title: `额度告警 · ${b.label || b.card}`, desc: `${b.card} 剩余 ${b.pct_text || ''}`, tone: b.status === 'danger' ? 'rose' : 'amber', goKey: 'models' })),
+  ]
+  const notifyFp = (it: { key: string; title: string; desc: string }) => `${it.title}|${it.desc}`
+  const unreadNotify = notifyItems.filter((it) => notifyRead[it.key] !== notifyFp(it))
+  const badgeTotal = unreadNotify.length
+  // 打开通知面板即已读：持久化每条指纹，同条目（含数量未变）不再亮红点，新条目/数量变化才再亮
+  useEffect(() => {
+    if (!notifyOpen || notifyItems.length === 0) return
+    setNotifyRead((prev) => {
+      let changed = false
+      const next = { ...prev }
+      for (const it of notifyItems) { const fp = notifyFp(it); if (next[it.key] !== fp) { next[it.key] = fp; changed = true } }
+      if (!changed) return prev
+      try { localStorage.setItem('fm-notify-read-v1', JSON.stringify(next)) } catch {}
+      fmPost('/api/v2/notify/read', { read: next }, 8000).catch(() => {})
+      return next
+    })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [notifyOpen, notifyItems.map((it) => it.key + notifyFp(it)).join('\n')])
   const NavBadge = ({ n, collapsedDot }: { n: number; collapsedDot?: boolean }) => n <= 0 ? null : collapsedDot ? (
     <span className='absolute top-1 right-1 size-2 rounded-full bg-rose-500 ring-2 ring-sidebar' aria-label={`${n} 条待处理`} />
   ) : (
@@ -642,12 +692,12 @@ export function FmApp() {
   return (
     <div className='flex min-h-dvh w-full bg-sidebar'>
       {/* 侧边栏 */}
-      <aside className={cn('sticky top-0 hidden h-svh shrink-0 flex-col border-r border-sidebar-border/60 transition-[width] duration-200 md:flex', collapsed ? 'w-[68px] xl:w-[74px]' : 'w-60 xl:w-64')}>
-        <div className={cn('flex h-14 items-center gap-3 border-b border-sidebar-border/50 px-4 md:h-16', collapsed && 'justify-center px-2')}>
-          <img src='/static/images/fm-avatar-256.webp' srcSet='/static/images/fm-avatar-128.webp 128w, /static/images/fm-avatar-256.webp 256w' alt='FM' className='size-10 shrink-0 rounded-xl object-cover shadow-sm ring-1 ring-border/60' />
+      <aside className={cn('fm-sidebar sticky top-0 hidden h-svh shrink-0 flex-col transition-[width] duration-200 md:flex', collapsed ? 'w-[68px] xl:w-[74px]' : 'w-60 xl:w-64')}>
+        <div className={cn('flex h-14 items-center gap-3 px-4 md:h-16', collapsed && 'justify-center px-2')}>
+          <img src='/static/images/fm-avatar-256.webp' srcSet='/static/images/fm-avatar-128.webp 128w, /static/images/fm-avatar-256.webp 256w' alt='FM' className='size-10 shrink-0 rounded-full object-cover' />
           {!collapsed && (
             <div className='min-w-0 flex-1 leading-tight'>
-              <div className='truncate text-base font-semibold tracking-tight'>FM Studio</div>
+              <div className='truncate text-xl font-semibold tracking-tight'>FM</div>
               <div className='truncate text-[11px] font-medium tracking-wider text-muted-foreground uppercase'>FMBot Agent</div>
             </div>
           )}
@@ -665,16 +715,14 @@ export function FmApp() {
                   return (
                     <a key={it.key} ref={(el) => { if (el && it.key === navKey) el.scrollIntoView({ block: 'nearest', inline: 'center' }) }} href={'#/' + it.key} title={collapsed ? it.title : undefined}
                       className={cn(
-                        'group relative flex h-10 items-center gap-3 rounded-lg px-3 text-sm transition-all',
+                        'group relative flex h-11 items-center gap-3.5 rounded-full px-4 text-[15px] transition-all',
                         collapsed && 'justify-center px-0',
                         active
-                          ? 'bg-primary/[0.10] font-semibold text-primary ring-1 ring-primary/20'
-                          : 'text-muted-foreground hover:bg-background/80 hover:text-foreground',
+                          ? 'bg-[#2c2c2e] font-semibold text-white'
+                          : 'text-foreground/85 hover:bg-[#1c1c1e] hover:text-white',
                       )}>
-                      {active && !collapsed && (
-                        <span className='absolute left-0 top-2.5 bottom-2.5 w-[3px] rounded-r-full bg-primary' />
-                      )}
-                      <Icon className={cn('size-[18px] shrink-0 transition-transform duration-150 group-hover:scale-105', active ? 'text-primary' : 'text-muted-foreground group-hover:text-foreground')} />
+                      
+                      <Icon className={cn('size-[22px] shrink-0', active ? 'text-white' : 'text-foreground/85')} />
                       {!collapsed && <span className='truncate'>{it.title}</span>}
                       <NavBadge n={badgeFor(it.key)} collapsedDot={collapsed} />
                     </a>
@@ -684,8 +732,8 @@ export function FmApp() {
             </div>
           ))}
         </nav>
-        <div className='border-t border-sidebar-border/60 p-2.5'>
-          <div className={cn('flex items-center gap-2.5 rounded-xl bg-background/60 p-2 ring-1 ring-border/60', collapsed && 'justify-center p-1.5')}>
+        <div className='p-2.5'>
+          <div className={cn('flex items-center gap-2.5 rounded-full bg-[#1c1c1e] p-2', collapsed && 'justify-center p-1.5')}>
             <div className='relative shrink-0'>
               <QQAvatar id='3471095459' name='FM' className='size-9 ring-1 ring-border' />
               <span className={cn('absolute -right-0.5 -bottom-0.5 size-2.5 rounded-full ring-2 ring-background', online ? 'bg-emerald-500' : 'bg-rose-500')} />
@@ -711,13 +759,17 @@ export function FmApp() {
       </aside>
 
       {/* 主内容 */}
-      <div className='flex min-w-0 flex-1 flex-col md:py-2 md:pr-2'>
-        <main className='fm-main flex min-h-full flex-1 flex-col bg-background md:rounded-2xl md:border md:border-border/80 md:shadow-sm'>
-          <header className='fm-topbar sticky top-0 z-20 flex h-11 items-center gap-1.5 border-b border-border/70 bg-background/80 px-2.5 pt-[env(safe-area-inset-top)] backdrop-blur-md sm:gap-3 sm:px-4 md:h-16 md:rounded-t-2xl md:px-6 xl:px-8'>
+      <div className='flex min-w-0 flex-1 flex-col'>
+        <main className='fm-main flex min-h-full flex-1 flex-col bg-black'>
+          <header className='fm-topbar sticky top-0 z-20 flex h-14 items-center gap-1.5 px-2.5 pt-[env(safe-area-inset-top)] sm:gap-3 sm:px-4 md:h-16 md:px-6 xl:px-8'>
             <Button variant='ghost' size='icon' className='hidden size-8 text-muted-foreground hover:text-foreground md:inline-flex'
               onClick={() => setCollapsed((c) => !c)} title={collapsed ? '展开侧栏' : '收起侧栏'}>
               {collapsed ? <PanelLeftOpen className='size-4' /> : <PanelLeftClose className='size-4' />}
             </Button>
+            <Button variant='ghost' size='icon' aria-label='打开菜单' className='size-10 shrink-0 rounded-full bg-[#1c1c1e] text-white md:hidden' onClick={() => setDrawerOpen(true)}>
+              <Menu className='size-5' />
+            </Button>
+            <img src='/static/images/fm-avatar-128.webp' alt='FM' className='size-9 shrink-0 rounded-full object-cover md:hidden' />
             <div className='flex min-w-0 items-center gap-1.5 text-sm md:text-[15px]'>
               <span className='hidden text-muted-foreground sm:inline'>{currentGroup?.label || 'FM Studio'}</span>
               <span className='hidden text-muted-foreground/40 sm:inline'>/</span>
@@ -730,14 +782,15 @@ export function FmApp() {
               )}
             </div>
             <div className='ml-auto flex items-center gap-1 sm:gap-2'>
-              <Button variant='outline' size='sm' aria-label='快速跳转页面' className='size-8 justify-center gap-2 rounded-lg border-border/80 bg-muted/35 text-muted-foreground hover:bg-muted/60 md:h-9 md:w-64 md:justify-start' onClick={() => setCmdOpen(true)}>
+              <Button variant='outline' size='sm' aria-label='快速跳转页面' className='hidden justify-center gap-2 rounded-lg border-border/80 bg-muted/35 text-muted-foreground hover:bg-muted/60 md:inline-flex md:h-9 md:w-64 md:justify-start' onClick={() => setCmdOpen(true)}>
                 <Search className='size-4 md:size-3.5' /><span className='hidden text-[13px] md:inline'>搜群 / 人 / 消息…</span>
                 <kbd className='ml-auto hidden rounded border bg-background px-1.5 font-mono text-[10px] shadow-2xs md:inline'>⌘K</kbd>
               </Button>
-              <Button variant='outline' size='icon' className='relative size-8 rounded-lg border-border/80 bg-muted/35 hover:bg-muted/60 md:size-9'
-                title={badgeTotal > 0 ? `待审批 ${socialPending} · 异常 ${alertCount}` : '暂无待审批与异常'}
-                aria-label={badgeTotal > 0 ? `待审批 ${socialPending}，异常 ${alertCount}` : '暂无待审批与异常'}
-                onClick={() => go(socialPending > 0 ? 'skills' : 'ops')}>
+              <Button variant='outline' size='icon' className='relative size-8 rounded-full border-transparent bg-[#1c1c1e] hover:bg-[#2c2c2e] md:size-9'
+                title={badgeTotal > 0 ? `待处理通知 ${badgeTotal} 条` : '待处理通知：暂无'}
+                aria-label={badgeTotal > 0 ? `待处理通知 ${badgeTotal} 条` : '待处理通知，暂无'}
+                data-testid='fm-notify-bell'
+                onClick={() => { setNotifyOpen(true); ping() }}>
                 <Bell className='size-4' />
                 {badgeTotal > 0 && (
                   <span className='absolute -top-1.5 -right-1.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-rose-500 px-1 text-[10px] font-bold text-white ring-2 ring-background'>
@@ -745,17 +798,13 @@ export function FmApp() {
                   </span>
                 )}
               </Button>
-              <Button variant='outline' size='icon' className='hidden size-8 rounded-lg border-border/80 bg-muted/35 hover:bg-muted/60 md:inline-flex md:size-9'
+              <Button variant='outline' size='icon' className='hidden size-8 rounded-full border-transparent bg-[#1c1c1e] hover:bg-[#2c2c2e] md:inline-flex md:size-9'
                 title='后台操作留痕' aria-label='后台操作留痕' onClick={() => setAuditOpen(true)}>
                 <ScrollText className='size-4' />
               </Button>
-              <span className='hidden text-[11px] text-muted-foreground lg:inline' title='最后同步时间'>{online ? (syncAt ? `已同步 ${new Date(syncAt).toLocaleTimeString('zh-CN', { hour12: false })}` : '同步中…') : '连接断开，自动重连中…'}</span>
-              <Button variant='outline' size='icon' className='size-8 rounded-lg border-border/80 bg-muted/35 hover:bg-muted/60 md:size-9' title='立即刷新当前页数据'
+              <Button variant='outline' size='icon' className='size-8 rounded-full border-transparent bg-[#1c1c1e] hover:bg-[#2c2c2e] md:size-9' title='立即刷新当前页数据'
                 onClick={() => { ping(); window.dispatchEvent(new Event('fm:refresh')) }}>
                 <RefreshCw className='size-4' />
-              </Button>
-              <Button variant='outline' size='icon' className='size-8 rounded-lg border-border/80 bg-muted/35 hover:bg-muted/60 md:size-9' onClick={() => setDark((d) => !d)} title='切换主题'>
-                {dark ? <Sun className='size-4 text-amber-400' /> : <Moon className='size-4' />}
               </Button>
             </div>
           </header>
@@ -767,14 +816,14 @@ export function FmApp() {
               {socialPending > 0 && <button type='button' className='underline underline-offset-2' onClick={() => go('skills')}>待审批 {socialPending}</button>}
             </div>
           )}
-          <div key={navKey + '-' + pageNonce} data-fm-page={navKey} className='fm-page-body fm-page-enter flex-1 px-3 pt-3 pb-[calc(3.5rem+env(safe-area-inset-bottom)+0.75rem)] sm:px-4 sm:pt-6 md:px-6 md:py-6 xl:px-8 2xl:px-10'>
+          <div key={navKey + '-' + pageNonce} data-fm-page={navKey} className='fm-page-body fm-page-enter flex-1 px-3 pt-3 pb-[calc(5.5rem+env(safe-area-inset-bottom))] sm:px-4 sm:pt-6 md:px-6 md:py-6 xl:px-8 2xl:px-10'>
             <PageErrorBoundary resetKey={route} onBack={() => go('overview')}><Suspense fallback={<PageSkeleton />}><Page /></Suspense></PageErrorBoundary>
           </div>
         </main>
       </div>
 
       {/* 手机底部导航 */}
-      <nav aria-label='底部导航' className='fixed inset-x-0 bottom-0 z-30 border-t border-border/80 bg-background/95 pb-[env(safe-area-inset-bottom)] backdrop-blur-md md:hidden'>
+      <nav aria-label='底部导航' className='fm-bottomnav fixed z-30 backdrop-blur-xl md:hidden'>
         <div className='flex h-14 items-stretch'>
           {[
             { key: 'overview', title: '概览', icon: LayoutDashboard },
@@ -782,6 +831,7 @@ export function FmApp() {
             { key: 'history', title: '历史', icon: History },
             { key: 'groups_hub', title: '群友', icon: Users },
             { key: 'skills', title: '技能', icon: Sparkles },
+            { key: 'explore', title: '冲浪', icon: Compass },
             { key: 'sys_ops', title: '运维', icon: Settings },
           ].map((it) => {
             const Icon = it.icon
@@ -790,7 +840,7 @@ export function FmApp() {
             return (
               <a key={it.key} href={'#/' + it.key} aria-current={active ? 'page' : undefined}
                 className={cn('relative flex min-w-0 flex-1 flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors',
-                  active ? 'text-primary' : 'text-muted-foreground active:bg-muted/60')}>
+                  active ? 'text-white' : 'text-muted-foreground')}>
                 <span className='relative'>
                   <Icon className='size-5' />
                   {n > 0 && (
@@ -800,12 +850,66 @@ export function FmApp() {
                   )}
                 </span>
                 {it.title}
-                {active && <span className='absolute top-0 h-0.5 w-8 rounded-full bg-primary' />}
+                
               </a>
             )
           })}
         </div>
       </nav>
+
+
+      <Sheet open={drawerOpen} onOpenChange={setDrawerOpen}>
+        <SheetContent side='left' className='fm-drawer w-[86vw] max-w-sm gap-0 overflow-y-auto bg-black p-5'>
+          <SheetHeader className='p-0 pb-2 text-left'>
+            <SheetTitle className='text-[28px] font-semibold'>FM</SheetTitle>
+          </SheetHeader>
+          {NAV.map((g) => (
+            <div key={g.label} className='mt-6'>
+              <div className='pb-2 text-sm text-muted-foreground'>{g.label}</div>
+              <div className='space-y-1'>
+                {g.items.map((it) => {
+                  const Icon = it.icon
+                  const active = it.key === navKey
+                  return (
+                    <a key={it.key} href={'#/' + it.key} onClick={() => setDrawerOpen(false)}
+                      className={cn('flex h-12 items-center gap-4 rounded-full px-4 text-[17px]', active ? 'bg-[#2c2c2e] font-semibold text-white' : 'text-foreground/90')}>
+                      <Icon className='size-6 shrink-0' /><span className='truncate'>{it.title}</span>
+                      <NavBadge n={badgeFor(it.key)} />
+                    </a>
+                  )
+                })}
+              </div>
+            </div>
+          ))}
+        </SheetContent>
+      </Sheet>
+
+      <Sheet open={notifyOpen} onOpenChange={setNotifyOpen}>
+        <SheetContent side='right' className='w-[92vw] max-w-sm gap-0 overflow-y-auto bg-black p-5' data-testid='fm-notify-panel'>
+          <SheetHeader className='p-0 pb-3 text-left'>
+            <SheetTitle className='text-xl font-semibold'>待处理通知</SheetTitle>
+            <SheetDescription>{notifyItems.length > 0 ? `${notifyItems.length} 条需要留意` : '暂无待处理'}</SheetDescription>
+          </SheetHeader>
+          {notifyItems.length === 0 ? (
+            <div className='rounded-3xl bg-[#1c1c1e] px-4 py-8 text-center text-sm text-muted-foreground'>暂无待处理消息</div>
+          ) : (
+            <div className='space-y-2'>
+              {notifyItems.map((it) => (
+                <button key={it.key} type='button' data-testid='fm-notify-item'
+                  className='flex w-full items-center gap-3 rounded-3xl bg-[#1c1c1e] px-4 py-3.5 text-left active:bg-[#2c2c2e]'
+                  onClick={() => { setNotifyOpen(false); go(it.goKey); if (it.key === 'err' || it.key === 'slow') window.setTimeout(() => window.dispatchEvent(new Event('fm:open-errors')), 120) }}>
+                  <span className={cn('size-2.5 shrink-0 rounded-full', it.tone === 'rose' ? 'bg-rose-500' : it.tone === 'amber' ? 'bg-amber-500' : 'bg-zinc-500')} />
+                  <span className='min-w-0 flex-1'>
+                    <span className='block truncate text-[15px] font-medium text-white'>{it.title}</span>
+                    <span className='block truncate text-[13px] text-muted-foreground'>{it.desc}</span>
+                  </span>
+                  <span className='shrink-0 text-muted-foreground'>›</span>
+                </button>
+              ))}
+            </div>
+          )}
+        </SheetContent>
+      </Sheet>
 
       <AuditDrawer open={auditOpen} onOpenChange={setAuditOpen} />
 

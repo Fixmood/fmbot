@@ -133,6 +133,22 @@ def _log_like_skip(gid: str, uid: str, target: str, reason: str, detail: str = "
     print(line, flush=True)
 
 
+_CONTINUE_EXPLAIN = (
+    "自动续段只认喊文的那个人发的成绩：谁喊的文，谁打完发成绩才会自动发下一段；"
+    "别人打的成绩不会触发。想接着打，让喊文的人喊「FM 下」或「fm续段」，"
+    "或者自己重新喊一段、自己打完发成绩就能自动续了。"
+)
+_CONTINUE_ASK_RE = re.compile(
+    r"(?:不自动|没自动|不会自动|怎么不|为什么不|为啥不|咋不)[^，。！？!?]{0,6}(?:发(?:文|段|下一段|了|呢|吗|$)|续(?:段|发|了|呢|吗|$))"
+    r"|自动(?:发|续)(?:吗|么|的吗)"
+    r"|(?:不续发|没续发|不续段|没续段|不发下一段|没发下一段)"
+)
+
+
+def _continue_explain_request(text: str) -> bool:
+    return bool(_CONTINUE_ASK_RE.search(re.sub(r"\s+", "", text or "")))
+
+
 class OneBotClient:
     def __init__(self, cfg: BotConfig, vault: CredentialVault, react: ReactEngine):
         self.cfg = cfg
@@ -167,7 +183,40 @@ class OneBotClient:
         try:
             payload = {"action": action, "params": params, "echo": echo_id}
             await self._ws.send(json.dumps(payload, ensure_ascii=False))
-            return await asyncio.wait_for(fut, timeout=timeout_s)
+            result = await asyncio.wait_for(fut, timeout=timeout_s)
+            # 私聊出站统一归档：通知主人/自我介绍/发文/戳一戳/定时等直发路径
+            # 以前绕过 _send_reply_chunks 不进 room_logs，后台列表就不同步。
+            if action in ("send_private_msg", "send_private_forward_msg") and isinstance(result, dict) and result.get("status") == "ok":
+                try:
+                    uid = str(params.get("user_id") or "")
+                    room = f"qq_priv_{uid}"
+                    data = result.get("data") if isinstance(result.get("data"), dict) else {}
+                    mid = str(data.get("message_id") or "")
+                    if uid and mid:
+                        self.react.store.record_sent(room, mid)
+                    texts = []
+                    def _collect(v):
+                        if isinstance(v, str):
+                            texts.append(v)
+                        elif isinstance(v, dict):
+                            if v.get("type") == "text":
+                                texts.append(str((v.get("data") or {}).get("text") or ""))
+                            elif v.get("type") == "image":
+                                texts.append("[图片]")
+                            else:
+                                for x in v.values(): _collect(x)
+                        elif isinstance(v, list):
+                            for x in v: _collect(x)
+                    _collect(params.get("message") if action == "send_private_msg" else params.get("messages"))
+                    txt = "\n".join(t for t in texts if t and t.strip())
+                    txt = re.sub(r"\[CQ:image,[^\]]*\]", "[图片]", txt)
+                    txt = re.sub(r"\[CQ:at,qq=[^\]]*\]", "", txt)
+                    txt = re.sub(r"\[CQ:[^\]]*\]", "", txt).strip()
+                    if uid and txt:
+                        self.react.store.add_room_log(room, str(self.cfg.bot_qq or "fm"), "FM", txt, message_id=mid)
+                except Exception as exc:
+                    print(f"[fmbot-onebot] private out archive failed: {type(exc).__name__}", flush=True)
+            return result
         except Exception as exc:
             return {"status": "failed", "error": str(exc)}
         finally:
@@ -349,6 +398,25 @@ class OneBotClient:
                 if chat in (self.cfg.active_groups if group else self.cfg.active_users):
                     self.react.store.stop_agents(room, sender=sender, message_id=message_id)
             return False, "", False, []
+        if evt.get("post_type") == "message" and evt.get("message_type") == "private":
+            # 私聊先归档再判是否处理：新好友未启用/被守卫时后台也要能看到记录。
+            _uid0 = str(evt.get("user_id") or "")
+            if _uid0 and _uid0 != str(self.cfg.bot_qq) and not evt.get("_fm_priv_archived"):
+                try:
+                    _clean0, _imgs0, _ = self._extract_text_and_images(evt)
+                    _txt0 = (_clean0 + (" [图片]" if _imgs0 and "[图片]" not in _clean0 else "")).strip()
+                    if _txt0:
+                        _sender0 = evt.get("sender") if isinstance(evt.get("sender"), dict) else {}
+                        _name0 = str(_sender0.get("card") or _sender0.get("nickname") or _uid0)
+                        _log_id0 = self.react.store.add_room_log(
+                            f"qq_priv_{_uid0}", _uid0, _name0, _txt0,
+                            image_urls=_imgs0, message_id=str(evt.get("message_id") or ""))
+                        evt["_fm_priv_archived"] = True
+                        if _imgs0 and _log_id0:
+                            _ARCHIVE_WORKERS.submit(self._archive_room_images, _log_id0, _imgs0,
+                                                    str(evt.get("message_id") or ""))
+                except Exception as exc:
+                    print(f"[fmbot-onebot] private in archive failed: {type(exc).__name__}", flush=True)
         if evt.get("post_type") != "message" or not self.is_claimed_event(evt):
             return False, "", False, []
         uid = str(evt.get("user_id") or "")
@@ -373,7 +441,7 @@ class OneBotClient:
             evt["_fm_reply_id"] = reply_id
         gid = str(evt.get("group_id") or "")
         online = mtype != "group" or room_online(self.react.store, f"qq_group_{gid}")
-        if (mtype == "group" and gid) or mtype == "private":
+        if (mtype == "group" and gid) or (mtype == "private" and not evt.get("_fm_priv_archived")):
             log_txt = (clean_raw + (" [图片]" if img_urls and "[图片]" not in clean_raw else "")).strip()
             if log_txt:
                 sender = evt.get("sender") if isinstance(evt.get("sender"), dict) else {}
@@ -413,6 +481,15 @@ class OneBotClient:
         ):
             evt["_fm_codex_quota"] = True
             return True, command_text, is_owner, []
+        if is_owner and mtype == "private" and command_text in ("同意", "批准", "拒绝", "不同意"):
+            try:
+                _pend = [e for e in self.react.store.list_social_events("pending", 20)
+                         if e.get("kind") in ("group_invite", "friend_request") and not e.get("simulated")]
+            except Exception:
+                _pend = []
+            if _pend:
+                evt["_fm_social_decide"] = command_text in ("同意", "批准")
+                return True, command_text, is_owner, []
         command = None if _at_others_only else chat_command(command_text)
         if command is not None:
             evt["_fm_admin_command"] = command
@@ -494,6 +571,10 @@ class OneBotClient:
                 _log_like_skip(gid, uid, "", "missing_target")
             if addressed or not mentions or is_typing_score(clean_raw):
                 typing_command = typing_quick_command(cleaned, addressed=addressed)
+                if typing_command is None and _continue_explain_request(cleaned):
+                    typing_command = {"action": "library_continue_explain"}
+                if typing_command is None and addressed and re.sub(r"\s+", "", cleaned) in ("下", "下段", "下一段"):
+                    typing_command = {"action": "library_continue_same"}
                 if typing_command is not None:
                     evt["_fm_typing_command"] = typing_command
                     return True, cleaned, is_owner, []
@@ -525,6 +606,10 @@ class OneBotClient:
                 evt["_fm_task_halt"] = halt
                 return True, command_text, is_owner, []
             typing_command = typing_quick_command(command_text, addressed=True)
+            if typing_command is None and _continue_explain_request(command_text):
+                typing_command = {"action": "library_continue_explain"}
+            if typing_command is None and re.sub(r"\s+", "", re.sub(r"^@?fm(?:bot)?[,，:：]*", "", command_text, flags=re.IGNORECASE)) in ("下", "下段", "下一段"):
+                typing_command = {"action": "library_continue_same"}
             if typing_command is not None:
                 evt["_fm_typing_command"] = typing_command
                 return True, command_text, is_owner, []
@@ -562,6 +647,61 @@ class OneBotClient:
         print(f"[fmbot-onebot] group_registered gid={gid} source={source} active={active}", flush=True)
         return True
 
+
+    def _domain_post(self, path: str, payload: dict) -> dict:
+        try:
+            req = Request(self.cfg.domain_url.rstrip("/") + path,
+                          data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                          headers={"Content-Type": "application/json"}, method="POST")
+            with urlopen(req, timeout=4.0) as resp:
+                return json.loads(resp.read().decode("utf-8", errors="ignore") or "{}")
+        except Exception as exc:
+            print(f"[fmbot-onebot] domain_post {path} failed: {exc}", flush=True)
+            return {}
+
+    def _enable_group_all(self, gid: str) -> None:
+        """New/manually-added group: every per-group capability on except humanlike (opt-in only, never default)."""
+        gid = str(gid); room = f"qq_group_{gid}"; store = self.react.store
+        for key in (f"online:{room}", f"agent:{room}", f"repeat:{room}",
+                    f"saved_image:{room}", f"auto_collect:{room}"):
+            store.set_kv(key, "1")
+        caps = ("agent", "library", "contest", "ai_contest", "scores", "recall",
+                "repeat", "poke", "score_archive")
+        for cap in caps:
+            store.set_kv(f"capability:{room}:{cap}", "1")
+        self._domain_post("/group-state", {"group_id": gid, "online": True})
+        self._domain_post("/repeat-follow/state", {"group_id": gid, "enabled": True})
+        for cap in caps:
+            self._domain_post("/group-capability", {"group_id": gid, "capability": cap, "enabled": True})
+
+    def _enable_friend_all(self, uid: str) -> None:
+        """New/manually-added friend: all capabilities on except humanlike (opt-in only)."""
+        uid = str(uid); room = f"qq_priv_{uid}"; store = self.react.store
+        for key in (f"online:{room}", f"agent:{room}", f"saved_image:{room}"):
+            store.set_kv(key, "1")
+        if uid not in self.cfg.active_users:
+            self.cfg.active_users.append(uid)
+            try:
+                save_runtime_overrides({"active_users": list(self.cfg.active_users)})
+            except Exception as exc:
+                print(f"[fmbot-onebot] persist active_users failed: {exc}", flush=True)
+
+    def _send_intro_once(self, kind: str, target: str) -> bool:
+        key = f"intro_sent:{kind}:{target}"
+        if self.react.store.get_kv(key):
+            return False
+        if kind == "group":
+            res = self.send_action_sync("send_group_msg", {"group_id": int(target),
+                "message": "大家好，我是 FM。@我 就能聊天，也能发文、存图、点赞，群里有事喊我就行。"}, timeout_s=10.0)
+        else:
+            res = self.send_action_sync("send_private_msg", {"user_id": int(target),
+                "message": "你好，我是 FM。以后想聊天、查东西、发文存图，直接私聊我就行。"}, timeout_s=10.0)
+        ok = isinstance(res, dict) and res.get("status") == "ok"
+        if ok:
+            self.react.store.set_kv(key, str(time.time()))
+        print(f"[fmbot-onebot] intro {kind} {target} ok={ok}", flush=True)
+        return ok
+
     def _group_display_name(self, gid: str) -> str:
         try:
             res = self.send_action_sync("get_group_info", {"group_id": int(gid)}, timeout_s=5.0)
@@ -595,6 +735,7 @@ class OneBotClient:
             if ok:
                 name = self._group_display_name(gid)
                 self._register_group(gid, source="owner_invite", name=name, active=True)
+                self._enable_group_all(gid); self._send_intro_once("group", gid)
                 self.notify_owner(f"已同意加入群「{name or gid}」（{gid}），新群已启用，可以直接 @我 说话。")
             else:
                 self.notify_owner(f"同意加入群 {gid} 失败：{res}，麻烦手动处理一下。")
@@ -608,7 +749,7 @@ class OneBotClient:
             self._social("group_invite", status="pending", user_id=uid, group_id=gid, flag=flag,
                          sub_type="invite", source="stranger_invite", detail="陌生人邀请入群，后台待审批可批准或拒绝")
             print(f"[fmbot-onebot] group_invite stranger gid={gid} inviter={uid} pending", flush=True)
-            self.notify_owner(f"有人邀请我加入群 {gid}（邀请人 {uid}），不是主人邀请，我先没同意，后台待审批里可处理。")
+            self.notify_owner(f"有人邀请我加入群 {gid}（邀请人 {uid}），不是主人邀请，我先没同意。回复「同意」我就进群，回复「拒绝」就不进；后台也能处理。")
 
     def _handle_group_increase(self, evt: dict) -> None:
         """FM itself joined a group (invite card accepted, manual join, ...)."""
@@ -618,19 +759,13 @@ class OneBotClient:
         operator = str(evt.get("operator_id") or "")
         if not gid:
             return
-        trusted = operator in set(self.cfg.owner_ids) or operator in ("", "0", str(self.cfg.bot_qq))
         name = self._group_display_name(gid)
-        self._register_group(gid, source="group_increase", name=name, active=trusted)
-        if trusted:
-            if not self._social_recent("group_joined", group_id=gid):
-                self._social("group_joined", status="info", group_id=gid, group_name=name, user_id=operator, source="group_increase", detail="已加入并启用")
-        else:
-            self._social("group_joined_inactive", status="pending", group_id=gid, group_name=name, user_id=operator,
-                         source="group_increase", detail="被陌生人拉入群，已登记未启用；后台批准后启用发言，拒绝则保持未启用")
-        if trusted:
-            self.notify_owner(f"我已加入群「{name or gid}」（{gid}），新群已启用，可以直接 @我 说话。")
-        else:
-            self.notify_owner(f"我被拉进了群「{name or gid}」（{gid}，操作人 {operator}），已登记但未启用发言，后台可开。")
+        self._register_group(gid, source="group_increase", name=name, active=True)
+        self._enable_group_all(gid)
+        if not self._social_recent("group_joined", group_id=gid):
+            self._social("group_joined", status="info", group_id=gid, group_name=name, user_id=operator, source="group_increase", detail="已加入，全部能力已开启（拟人除外）")
+        self._send_intro_once("group", gid)
+        self.notify_owner(f"我已加入群「{name or gid}」（{gid}），全部能力已开启（拟人除外）并已自我介绍。")
 
 
     def _social(self, kind: str, **kw) -> dict:
@@ -666,16 +801,18 @@ class OneBotClient:
             self._social("friend_request", status="pending", user_id=uid, flag=flag, source="stranger",
                          detail=f"陌生人好友申请{('：'+comment) if comment else ''}，后台「技能与盯梢/概览待审批」可批准或拒绝")
             print(f"[fmbot-onebot] friend_request stranger uid={uid} pending", flush=True)
-            self.notify_owner(f"有人加我好友（{uid}{('，留言：'+comment) if comment else ''}），我先没同意，后台待审批里可处理。")
+            self.notify_owner(f"有人加我好友（{uid}{('，留言：'+comment) if comment else ''}），我先没同意。回复「同意」我就加，回复「拒绝」就不加；后台也能处理。")
     def _handle_social_notice(self, evt: dict) -> None:
         nt = str(evt.get("notice_type") or ""); sub = str(evt.get("sub_type") or "")
         gid = str(evt.get("group_id") or ""); uid = str(evt.get("user_id") or "")
         operator = str(evt.get("operator_id") or "")
         bot = str(self.cfg.bot_qq)
         if nt == "friend_add":
+            self.react.store.set_kv(f"friend_registry:{uid}", json.dumps({"user_id": uid, "nickname": "", "source": "friend_add", "updated_at": time.time()}, ensure_ascii=False))
+            self._enable_friend_all(uid)
             if not self._social_recent("friend_added", user_id=uid):
-                self._social("friend_added", status="info", user_id=uid, source="notice", detail="已成为好友")
-                self.react.store.set_kv(f"friend_registry:{uid}", json.dumps({"user_id": uid, "nickname": "", "source": "friend_add", "updated_at": time.time()}, ensure_ascii=False))
+                self._social("friend_added", status="info", user_id=uid, source="notice", detail="已成为好友，全部能力已开启（拟人除外）")
+            self._send_intro_once("friend", uid)
             return
         if nt == "friend_delete":
             if not self._social_recent("friend_deleted", user_id=uid):
@@ -800,16 +937,37 @@ class OneBotClient:
 
 
     async def _sync_loop(self) -> None:
-        """Startup full sync + 30min reconcile: group/friend names & registry.
-        Unknown joined groups are registered inactive (never auto-enable speaking)."""
+        """Reconcile every 5min: manually added groups/friends (no request
+        event, or approved in QQ itself) are registered, fully enabled,
+        pending social events cleared, and intro sent once. First run is a
+        baseline: existing stock gets all capabilities on without intro
+        spam, except inactive/pending ones which count as manual adds."""
         await asyncio.sleep(3)
         while self._running and self._ws is not None:
             try:
+                store = self.react.store
+                baseline = not store.get_kv("sync:manual_baseline_v1")
+                pending = [e for e in store.list_social_events("pending", 50) if not e.get("simulated")]
                 result = {"ok": True, "groups_seen": 0, "groups_registered": 0, "groups_renamed": 0,
-                          "friends_seen": 0, "friends_registered": 0, "errors": [], "at": time.time(), "source": "onebot_loop"}
+                          "friends_seen": 0, "friends_registered": 0, "new_enabled": 0,
+                          "pending_cleared": 0, "intros_sent": 0, "baseline": baseline,
+                          "errors": [], "at": time.time(), "source": "onebot_loop"}
+                def clear_pending(kind, group_id="", user_id=""):
+                    n = 0
+                    for e in pending:
+                        if e.get("kind") != kind:
+                            continue
+                        if group_id and str(e.get("group_id") or "") != group_id:
+                            continue
+                        if user_id and str(e.get("user_id") or "") != user_id:
+                            continue
+                        store.decide_social_event(e["id"], "approved", decided_by="manual_sync")
+                        n += 1
+                    return n
                 gr = await self.send_action("get_group_list", {}, timeout_s=15.0)
                 glist = gr.get("data") if isinstance(gr, dict) else None
-                if isinstance(glist, list):
+                groups_ok = isinstance(glist, list)
+                if groups_ok:
                     result["groups_seen"] = len(glist)
                     for g in glist:
                         if not isinstance(g, dict):
@@ -818,48 +976,89 @@ class OneBotClient:
                         if not gid.isdigit():
                             continue
                         try:
-                            prev = json.loads(self.react.store.get_kv(f"group_registry:{gid}") or "{}")
+                            prev = json.loads(store.get_kv(f"group_registry:{gid}") or "{}")
                         except Exception:
                             prev = {}
-                        active = bool(prev.get("active")) or gid in self.cfg.active_groups
-                        if not prev:
+                        is_new = not prev
+                        was_inactive = bool(prev) and not prev.get("active") and gid not in self.cfg.active_groups
+                        pend = any(e.get("kind") in ("group_invite", "group_joined_inactive")
+                                   and str(e.get("group_id") or "") == gid for e in pending)
+                        if is_new:
                             result["groups_registered"] += 1
                         elif gname and prev.get("name") != gname:
                             result["groups_renamed"] += 1
-                        self.react.store.set_kv(f"group_registry:{gid}", json.dumps(
+                        store.set_kv(f"group_registry:{gid}", json.dumps(
                             {"group_id": gid, "name": gname or prev.get("name") or "",
-                             "source": prev.get("source") or "sync_reconcile", "active": active,
+                             "source": prev.get("source") or "sync_reconcile", "active": True,
                              "member_count": g.get("member_count"),
                              "registered_at": prev.get("registered_at") or time.time(), "updated_at": time.time()},
                             ensure_ascii=False))
+                        if gid not in self.cfg.active_groups:
+                            self.cfg.active_groups.append(gid)
+                            try:
+                                save_runtime_overrides({"active_groups": list(self.cfg.active_groups)})
+                            except Exception:
+                                pass
+                        manual = is_new or was_inactive or pend
+                        if baseline and not manual:
+                            await asyncio.to_thread(self._enable_group_all, gid)
+                            if not store.get_kv(f"intro_sent:group:{gid}"):
+                                store.set_kv(f"intro_sent:group:{gid}", f"baseline:{time.time()}")
+                        elif manual:
+                            await asyncio.to_thread(self._enable_group_all, gid)
+                            result["new_enabled"] += 1
+                            result["pending_cleared"] += clear_pending("group_invite", group_id=gid)
+                            result["pending_cleared"] += clear_pending("group_joined_inactive", group_id=gid)
+                            if await asyncio.to_thread(self._send_intro_once, "group", gid):
+                                result["intros_sent"] += 1
+                            self.notify_owner(f"已同步新群「{gname or gid}」（{gid}）：全部能力开启（拟人除外），后台已更新。")
                 else:
                     result["errors"].append(f"get_group_list: {str(gr)[:200]}")
                 fr = await self.send_action("get_friend_list", {}, timeout_s=15.0)
                 flist = fr.get("data") if isinstance(fr, dict) else None
-                if isinstance(flist, list):
+                friends_ok = isinstance(flist, list)
+                if friends_ok:
                     result["friends_seen"] = len(flist)
                     for f in flist:
                         if not isinstance(f, dict):
                             continue
                         uid = str(f.get("user_id") or "")
-                        if not uid.isdigit():
+                        if not uid.isdigit() or uid == str(self.cfg.bot_qq):
                             continue
-                        if not self.react.store.get_kv(f"friend_registry:{uid}"):
+                        prev_raw = store.get_kv(f"friend_registry:{uid}")
+                        is_new = not prev_raw
+                        pend = any(e.get("kind") == "friend_request"
+                                   and str(e.get("user_id") or "") == uid for e in pending)
+                        if is_new:
                             result["friends_registered"] += 1
-                        self.react.store.set_kv(f"friend_registry:{uid}", json.dumps(
+                        store.set_kv(f"friend_registry:{uid}", json.dumps(
                             {"user_id": uid, "nickname": str(f.get("nickname") or ""),
                              "remark": str(f.get("remark") or ""), "source": "sync_reconcile", "updated_at": time.time()},
                             ensure_ascii=False))
+                        manual = is_new or pend
+                        if baseline and not manual:
+                            await asyncio.to_thread(self._enable_friend_all, uid)
+                            if not store.get_kv(f"intro_sent:friend:{uid}"):
+                                store.set_kv(f"intro_sent:friend:{uid}", f"baseline:{time.time()}")
+                        elif manual:
+                            await asyncio.to_thread(self._enable_friend_all, uid)
+                            result["new_enabled"] += 1
+                            result["pending_cleared"] += clear_pending("friend_request", user_id=uid)
+                            if await asyncio.to_thread(self._send_intro_once, "friend", uid):
+                                result["intros_sent"] += 1
+                            self.notify_owner(f"已同步新好友 {f.get('nickname') or uid}（{uid}）：全部能力开启（拟人除外），后台已更新。")
                 else:
                     result["errors"].append(f"get_friend_list: {str(fr)[:200]}")
+                if baseline and groups_ok and friends_ok:
+                    store.set_kv("sync:manual_baseline_v1", str(time.time()))
                 result["ok"] = not result["errors"]
-                self.react.store.set_kv("sync:last_reconcile", json.dumps(result, ensure_ascii=False))
-                print(f"[fmbot-onebot] sync_reconcile groups={result['groups_seen']} friends={result['friends_seen']} errors={result['errors']}", flush=True)
+                store.set_kv("sync:last_reconcile", json.dumps(result, ensure_ascii=False))
+                print(f"[fmbot-onebot] sync_reconcile groups={result['groups_seen']} friends={result['friends_seen']} new_enabled={result['new_enabled']} pending_cleared={result['pending_cleared']} intros={result['intros_sent']} baseline={baseline} errors={result['errors']}", flush=True)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 print(f"[fmbot-onebot] sync_reconcile failed: {exc}", flush=True)
-            await asyncio.sleep(1800)
+            await asyncio.sleep(300)
 
     async def run_forever(self) -> None:
         if not self.cfg.onebot_enabled:
@@ -986,8 +1185,6 @@ class OneBotClient:
                     mid = str(((r.get("data") or {}).get("message_id")) or "")
                     if mid:
                         self.react.store.record_sent(room, mid)
-                    if mtype != "group":
-                        self._archive_private_reply(room, chunks, mid)
                     return
                 print(f"[fmbot-onebot] forward fallback ({action}): {r}", flush=True)
 
@@ -1000,8 +1197,6 @@ class OneBotClient:
                 mid = str(((r.get("data") or {}).get("message_id")) or "")
                 if mid and r.get("status") == "ok":
                     self.react.store.record_sent(room, mid)
-                if r.get("status") == "ok" and mtype != "group":
-                    self._archive_private_reply(room, [chunk], mid)
                 if r.get("status") != "ok":
                     print(f"[fmbot-onebot] send error: {r}", flush=True)
             await asyncio.sleep(0.35)
@@ -1416,6 +1611,51 @@ class OneBotClient:
             await self._send_reply_chunks(mtype, target_id, [format_codex_quota(result)])
             return
 
+        if "_fm_social_decide" in evt and is_owner and mtype == "private":
+            approve = bool(evt["_fm_social_decide"])
+            pend = [e for e in self.react.store.list_social_events("pending", 20)
+                    if e.get("kind") in ("group_invite", "friend_request") and not e.get("simulated")]
+            if not pend:
+                await self._send_reply_chunks(mtype, target_id, ["现在没有待处理的好友申请或入群邀请。"])
+                return
+            ev = pend[0]
+            if ev["kind"] == "group_invite":
+                params = {"flag": ev.get("flag") or "", "sub_type": ev.get("sub_type") or "invite",
+                          "approve": approve, "reason": ""}
+                res = await self.send_action("set_group_add_request", params, timeout_s=10.0)
+                if not (isinstance(res, dict) and res.get("status") == "ok"):
+                    legacy = "invite:%s:%s" % (ev.get("group_id") or "", ev.get("user_id") or "")
+                    res2 = await self.send_action("set_group_add_request", {**params, "flag": legacy}, timeout_s=10.0)
+                    if isinstance(res2, dict) and res2.get("status") == "ok":
+                        res = res2
+                label = f"入群邀请（群 {ev.get(chr(103)+chr(114)+chr(111)+chr(117)+chr(112)+chr(95)+chr(105)+chr(100))}）"
+            else:
+                res = await self.send_action("set_friend_add_request",
+                    {"flag": ev.get("flag") or "", "approve": approve, "remark": ""}, timeout_s=10.0)
+                label = f"好友申请（{ev.get(chr(117)+chr(115)+chr(101)+chr(114)+chr(95)+chr(105)+chr(100))}）"
+            if isinstance(res, dict) and res.get("status") == "ok":
+                self.react.store.decide_social_event(ev["id"], "approved" if approve else "rejected",
+                                                     decided_by="owner_qq_private")
+                if approve and ev["kind"] == "group_invite":
+                    self._register_group(str(ev.get("group_id") or ""), source="owner_qq_approve",
+                                         name=self._group_display_name(str(ev.get("group_id") or "")), active=True)
+                if approve:
+                    _ik = ("intro_sent:group:" + str(ev.get("group_id") or "")) if ev["kind"] == "group_invite" else ("intro_sent:friend:" + str(ev.get("user_id") or ""))
+                    if not self.react.store.get_kv(_ik):
+                        self.react.store.set_kv(_ik, str(time.time()))
+                        if ev["kind"] == "group_invite":
+                            await self.send_action("send_group_msg", {"group_id": int(ev["group_id"]),
+                                "message": "大家好，我是 FM。@我 就能聊天，也能发文、存图、点赞，群里有事喊我就行。"})
+                        else:
+                            await self.send_action("send_private_msg", {"user_id": int(ev["user_id"]),
+                                "message": "你好，我是 FM。以后想聊天、查东西、发文存图，直接私聊我就行。"})
+                await self._send_reply_chunks(mtype, target_id,
+                    [f"好，{label}已{同意 if approve else 拒绝}，后台状态已同步。"])
+            else:
+                await self._send_reply_chunks(mtype, target_id,
+                    [f"{label}{同意 if approve else 拒绝}没执行成功，QQ 侧拒绝了（邀请可能已失效），请让对方重新邀请，或在 QQ 里手动处理。后台仍是待审批。"])
+            return
+
         if evt.get("_fm_progress"):
             await self._send_reply_chunks(mtype, target_id, [task_progress(self.react.store, conv_key, uid, is_owner)])
             return
@@ -1599,6 +1839,9 @@ class OneBotClient:
             return
 
         typing_command = evt.get("_fm_typing_command")
+        if typing_command is not None and typing_command.get("action") == "library_continue_explain":
+            await self._send_reply_chunks(mtype, target_id, [_CONTINUE_EXPLAIN])
+            return
         if typing_command is not None:
             await self._dispatch_typing_quick(typing_command, target_id, {
                 "is_owner": is_owner, "conv_key": conv_key, "chat_kind": chat_kind,

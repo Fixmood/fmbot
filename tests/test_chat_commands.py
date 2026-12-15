@@ -109,7 +109,11 @@ def test_qq_management_commands_and_whitelist(tmp_path, monkeypatch):
         assert await issue("好耶", sender=20002) == "好耶"
         assert "关闭" in await issue("复读关")
         assert not ob._should_handle(qq_event("好耶", sender=20002))[0]
+        assert "开启" in await issue("fm 开启这个群的复读")
+        assert "仅主人" in await issue("fm 关闭这个群的复读", sender=20002)
+        assert "关闭" in await issue("fm 关闭这个群的复读")
         assert [item[1] for item in domain if item[0].endswith("/repeat-follow/state")] == [
+            {"group_id": "90001", "enabled": True}, {"group_id": "90001", "enabled": False},
             {"group_id": "90001", "enabled": True}, {"group_id": "90001", "enabled": False},
         ]
         assert not ob._should_handle(qq_event("/not-a-command"))[0]

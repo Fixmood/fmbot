@@ -588,6 +588,61 @@ class RetainedSnapshotImportTest(unittest.TestCase):
             finally:
                 db.close()
 
+    def test_library_session_expires_after_two_hours_idle(self):
+        with tempfile.TemporaryDirectory() as root:
+            db = connect(str(Path(root) / "fm.sqlite3"))
+            try:
+                content = "春风吹过小路，树叶轻轻摇晃。大家沿着河边慢慢散步。" * 12
+                for text_id, title in (("text-1", "测试文章"), ("text-2", "第二篇文章")):
+                    db.execute(
+                        "INSERT INTO library_texts VALUES (?, ?, ?, ?, ?, ?)",
+                        (text_id, "fm_texts", f"fm_texts/{text_id}.txt", title, content, len(content)),
+                    )
+                db.commit()
+                identity = {
+                    "platform": "qq", "chat_id": "20001", "requester_id": "10001",
+                    "requester_name": "tester",
+                }
+                started = start_library_session(db, {**identity, "query": "春风吹过小路", "length": 80})
+                self.assertEqual(started["status"], "segment")
+                # 2 小时无活动：成绩不再续段，会话真结束，状态/统计一致
+                db.execute(
+                    "UPDATE library_sessions SET updated_at=? WHERE session_id=?",
+                    (time.time() - 2 * 3600 - 60, started["session_id"]),
+                )
+                db.commit()
+                result = continue_library_session_from_score(db, {
+                    **identity,
+                    "text": f"第{started['segment_id']}段 速度140.01 击键6.61 键准91.69% 字数80",
+                })
+                self.assertEqual(result["status"], "ignored")
+                self.assertEqual(
+                    db.execute(
+                        "SELECT status FROM library_sessions WHERE session_id=?",
+                        (started["session_id"],),
+                    ).fetchone()[0],
+                    "stopped",
+                )
+                self.assertEqual(library_session_status(db, identity)["status"], "idle")
+                self.assertEqual(continue_library_session(db, identity)["status"], "idle")
+                self.assertEqual(library_stats(db)["active_sessions"], 0)
+
+                # 未到 2 小时：成绩照常续段
+                fresh = start_library_session(db, {**identity, "query": "春风吹过小路", "length": 80})
+                self.assertEqual(fresh["status"], "segment")
+                db.execute(
+                    "UPDATE library_sessions SET updated_at=? WHERE session_id=?",
+                    (time.time() - 2 * 3600 + 120, fresh["session_id"]),
+                )
+                db.commit()
+                continued = continue_library_session_from_score(db, {
+                    **identity,
+                    "text": f"第{fresh['segment_id']}段 速度140.01 击键6.61 键准91.69% 字数80",
+                })
+                self.assertEqual(continued["status"], "segment")
+            finally:
+                db.close()
+
     def test_library_classification_is_persisted_and_keeps_genre_on_continuation(self):
         horror = "午夜鬼屋里，阴森的走廊传来脚步声，怨灵在门后低声哭泣。"
         cultivation = "修仙者引灵气入丹田，在宗门中炼成金丹，准备渡劫飞升。"
@@ -698,9 +753,28 @@ class RetainedSnapshotImportTest(unittest.TestCase):
                 third = repeat_check(db, {
                     "group_id": "20001", "sender_id": "10003", "text": "同一句", "occurred_at": 106,
                 })
+                fourth = repeat_check(db, {
+                    "group_id": "20001", "sender_id": "10001", "text": "同一句", "occurred_at": 107,
+                })
+                fifth = repeat_check(db, {
+                    "group_id": "20001", "sender_id": "10002", "text": "同一句", "occurred_at": 108,
+                })
+                sixth = repeat_check(db, {
+                    "group_id": "20001", "sender_id": "10003", "text": "同一句", "occurred_at": 109,
+                })
                 self.assertFalse(first["repeat"])
-                self.assertTrue(second["repeat"])
+                self.assertFalse(second["repeat"])
                 self.assertFalse(third["repeat"])
+                self.assertFalse(fourth["repeat"])
+                self.assertTrue(fifth["repeat"])
+                self.assertFalse(sixth["repeat"])
+                # 中间断链后重新计数，不到第 5 条不复读。
+                repeat_check(db, {"group_id": "20001", "sender_id": "10001", "text": "插一句", "occurred_at": 110})
+                for i in range(4):
+                    broken = repeat_check(db, {
+                        "group_id": "20001", "sender_id": "10001", "text": "同一句", "occurred_at": 111 + i,
+                    })
+                    self.assertFalse(broken["repeat"])
                 set_group_capability(db, "20001", "repeat", False)
                 disabled = repeat_check(db, {
                     "group_id": "20001", "sender_id": "10004", "text": "另一句", "occurred_at": 200,

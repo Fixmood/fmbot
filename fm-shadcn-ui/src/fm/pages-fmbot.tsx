@@ -780,9 +780,6 @@ export function FmbotPage() {
             <Button variant='outline' size='sm' className={isPlay ? 'hidden sm:inline-flex' : undefined} onClick={runHeartbeat} disabled={busy}>
               <Zap className='mr-1.5 size-3.5' /> {busy ? '巡检中…' : '立即巡检'}
             </Button>
-            <Button size='sm' onClick={() => load(true)} disabled={busy}>
-              <RefreshCw className='mr-1.5 size-3.5' /> 刷新
-            </Button>
           </>
         }
       />
@@ -1509,10 +1506,10 @@ export function FmbotPage() {
               <div data-fm-play-messages className='flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto rounded-xl border bg-muted/10 p-3'>
                 {!askMsgs.length && <div className='m-auto w-full'><Empty>发一句话开始，多轮上下文会保留；清空重开换新会话</Empty></div>}
                 {askMsgs.map((m, i) => m.role === 'user' ? (
-                  <div key={i} className='flex justify-end'><div className='max-w-[85%] rounded-2xl rounded-br-sm bg-primary px-3.5 py-2 text-sm text-primary-foreground'>{m.text}</div></div>
+                  <div key={i} className='flex justify-end'><div className='max-w-[85%] rounded-[24px] bg-[#5e2a35] px-4 py-2.5 text-sm text-white'>{m.text}</div></div>
                 ) : (
                   <div key={i} className='flex justify-start'>
-                    <div className='w-full max-w-[92%] space-y-2 rounded-2xl rounded-bl-sm border bg-background px-3.5 py-2.5'>
+                    <div className='w-full max-w-[92%] space-y-2 rounded-[24px] bg-[#1c1c1e] px-4 py-2.5'>
                       <div className='flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground'>
                         <Badge variant={m.res?.ok === false || m.res?.error ? 'destructive' : 'default'} className='text-[10px]'>
                           {m.res?.ok === false || m.res?.error ? '失败' : `${fmtMs(m.res?.duration_ms || 0)} · ${shortModel(m.res?.provider || '') || modelLabel(m.modelVal)}`}

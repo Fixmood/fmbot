@@ -334,6 +334,9 @@ LIBRARY_DIFFICULTY_ALIASES = {
 LIBRARY_DEFAULT_MIN_LENGTH = 200
 LIBRARY_DEFAULT_MAX_LENGTH = 400
 LIBRARY_MAX_LENGTH = 1400
+# 发文会话无活动超时：与后台「进行中」计数口径一致（2 小时）。
+# 到期真结束（status='stopped'），之后成绩不再续段、手动续段也按无会话处理。
+LIBRARY_SESSION_IDLE_SECONDS = 2 * 3600
 SINGLE_DEFAULT_LENGTH = 100
 SINGLE_SET_NAMES = [
     "前500", "中500", "后500", "前1500", "黄500", "玄500",
@@ -3057,6 +3060,29 @@ def clean_historical_contest_body(value: str, title: str) -> str:
     return "\n".join(lines).strip()
 
 
+
+def expire_idle_library_sessions(db: sqlite3.Connection, now: float | None = None) -> int:
+    """把超过 2 小时无活动的发文会话真结束掉，返回结束数量。
+
+    判定与 library_stats 的「进行中」计数一致：updated_at 早于 now-2h
+    即过期（恰好 2 小时仍算进行中）。只改 status、不动 updated_at，
+    保留最后活动时间。成绩续段/手动续段/状态/统计入口都会先调用，
+    所以过期会话不会再被成绩续上，后台计数与真实状态也一致。
+    """
+    cutoff = (time.time() if now is None else now) - LIBRARY_SESSION_IDLE_SECONDS
+    expired = 0
+    for table in ("library_sessions", "single_sessions", "contest_sessions"):
+        db.execute(
+            f"UPDATE {table} SET status='stopped' "
+            "WHERE status='active' AND updated_at<?",
+            (cutoff,),
+        )
+        expired += int(db.execute("SELECT changes()").fetchone()[0])
+    if expired:
+        db.commit()
+    return expired
+
+
 def contest_session_id(platform: str, chat_id: str, requester_id: str) -> str:
     value = f"contest:{platform}:{chat_id}:{requester_id}".encode("utf-8")
     return hashlib.sha256(value).hexdigest()[:32]
@@ -3108,6 +3134,7 @@ def format_contest_segment(db: sqlite3.Connection, session: dict, row) -> tuple[
 
 def start_contest_session(db: sqlite3.Connection, payload: dict) -> dict:
     platform, chat_id, requester_id, requester_name = library_payload_identity(payload)
+    expire_idle_library_sessions(db)
     query = str(payload.get("query") or "").strip()
     source_group = str(payload.get("source") or "").strip()
     competition_date = str(payload.get("date") or "").strip()
@@ -3147,6 +3174,7 @@ def start_contest_session(db: sqlite3.Connection, payload: dict) -> dict:
 
 def continue_contest_session(db: sqlite3.Connection, payload: dict) -> dict:
     platform, chat_id, requester_id, requester_name = library_payload_identity(payload)
+    expire_idle_library_sessions(db)
     row = db.execute(
         "SELECT * FROM contest_sessions WHERE platform=? AND chat_id=? "
         "AND requester_id=? AND status='active'",
@@ -3254,6 +3282,7 @@ def save_previous_library_session(
 
 def start_library_session(db: sqlite3.Connection, payload: dict) -> dict:
     platform, chat_id, requester_id, requester_name = library_payload_identity(payload)
+    expire_idle_library_sessions(db)
     query = str(payload.get("query") or "").strip()
     difficulty = normalize_library_difficulty(payload.get("difficulty"))
     requested_genre = resolve_library_genre(payload.get("genre")) or resolve_library_genre(query)
@@ -3340,6 +3369,7 @@ def start_library_session(db: sqlite3.Connection, payload: dict) -> dict:
 
 def continue_library_session(db: sqlite3.Connection, payload: dict) -> dict:
     platform, chat_id, requester_id, _ = library_payload_identity(payload)
+    expire_idle_library_sessions(db)
     row = db.execute(
         "SELECT s.*,l.content FROM library_sessions s JOIN library_texts l ON l.text_id=s.text_id "
         "WHERE s.platform=? AND s.chat_id=? AND s.requester_id=? AND s.status='active'",
@@ -3368,6 +3398,7 @@ def continue_library_session(db: sqlite3.Connection, payload: dict) -> dict:
 
 def continue_same_library_session(db: sqlite3.Connection, payload: dict) -> dict:
     platform, chat_id, requester_id, _ = library_payload_identity(payload)
+    expire_idle_library_sessions(db)
     row = db.execute(
         "SELECT s.*,l.content FROM library_sessions s JOIN library_texts l ON l.text_id=s.text_id "
         "WHERE s.platform=? AND s.chat_id=? AND s.requester_id=? AND s.status='active'",
@@ -3428,6 +3459,7 @@ def continue_same_library_session(db: sqlite3.Connection, payload: dict) -> dict
 
 def continue_previous_library_session(db: sqlite3.Connection, payload: dict) -> dict:
     platform, chat_id, requester_id, _ = library_payload_identity(payload)
+    expire_idle_library_sessions(db)
     current = db.execute(
         "SELECT * FROM library_sessions WHERE platform=? AND chat_id=? "
         "AND requester_id=? AND status='active'",
@@ -3491,6 +3523,7 @@ def continue_library_session_from_score(db: sqlite3.Connection, payload: dict) -
     if not parsed or not str(parsed["segment_id"]).isdigit():
         return {"status": "ignored"}
     segment_id = int(parsed["segment_id"])
+    expire_idle_library_sessions(db)
     row = db.execute(
         "SELECT m.session_id, 'article' AS session_kind FROM library_segment_sessions m "
         "JOIN library_sessions s ON s.session_id=m.session_id "
@@ -3594,6 +3627,7 @@ def format_single_segment(
 
 def start_single_session(db: sqlite3.Connection, payload: dict) -> dict:
     platform, chat_id, requester_id, requester_name = library_payload_identity(payload)
+    expire_idle_library_sessions(db)
     name = str(payload.get("name") or "").strip()
     if name not in SINGLE_SET_NAMES:
         raise ValueError("unknown single-character set")
@@ -3658,6 +3692,7 @@ def start_single_session(db: sqlite3.Connection, payload: dict) -> dict:
 
 def continue_single_session(db: sqlite3.Connection, payload: dict) -> dict:
     platform, chat_id, requester_id, requester_name = library_payload_identity(payload)
+    expire_idle_library_sessions(db)
     row = db.execute(
         "SELECT * FROM single_sessions WHERE platform=? AND chat_id=? "
         "AND requester_id=? AND status='active'",
@@ -3693,6 +3728,7 @@ def continue_single_session(db: sqlite3.Connection, payload: dict) -> dict:
 
 def stop_library_session(db: sqlite3.Connection, payload: dict) -> dict:
     platform, chat_id, requester_id, _ = library_payload_identity(payload)
+    expire_idle_library_sessions(db)
     owner = bool(payload.get("owner"))
     candidates = []
     for table in ("library_sessions", "single_sessions", "contest_sessions"):
@@ -3740,7 +3776,8 @@ def acknowledge_library_message(db: sqlite3.Connection, payload: dict) -> dict:
         if not session:
             continue
         db.execute(
-            f"UPDATE {table} SET last_message_id=?,updated_at=? WHERE session_id=?",
+            f"UPDATE {table} SET last_message_id=?,updated_at=? "
+            "WHERE session_id=? AND status='active'",
             (message_id, now, session_id),
         )
         changed = bool(db.execute("SELECT changes()").fetchone()[0]) or changed
@@ -3798,6 +3835,7 @@ def mark_library_messages_recalled(db: sqlite3.Connection, payload: dict) -> dic
 
 
 def library_stats(db: sqlite3.Connection) -> dict:
+    expire_idle_library_sessions(db)
     categories = {
         row["category"]: row["count"]
         for row in db.execute("SELECT category,COUNT(*) AS count FROM library_texts GROUP BY category")
@@ -3810,7 +3848,7 @@ def library_stats(db: sqlite3.Connection) -> dict:
     active = sum(
         db.execute(
             f"SELECT COUNT(*) FROM {table} WHERE status='active' AND updated_at>=?",
-            (time.time() - 2 * 3600,),
+            (time.time() - LIBRARY_SESSION_IDLE_SECONDS,),
         ).fetchone()[0]
         for table in ("library_sessions", "single_sessions")
     )
@@ -3833,6 +3871,7 @@ def library_stats(db: sqlite3.Connection) -> dict:
 
 def library_session_status(db: sqlite3.Connection, payload: dict) -> dict:
     platform, chat_id, requester_id, _ = library_payload_identity(payload)
+    expire_idle_library_sessions(db)
     article = db.execute(
         "SELECT s.*,m.requested_difficulty,m.requested_length FROM library_sessions s "
         "LEFT JOIN library_session_modes m ON m.session_id=s.session_id "
@@ -4096,25 +4135,27 @@ def repeat_check(db: sqlite3.Connection, payload: dict) -> dict:
         return {"repeat": False, "enabled": True}
     text, normalized = candidate
     now = float(payload.get("occurred_at") or time.time())
-    db.execute("DELETE FROM repeat_recent WHERE occurred_at < ?", (now - 20,))
-    senders = {
-        row["sender_id"]
-        for row in db.execute(
-            "SELECT DISTINCT sender_id FROM repeat_recent WHERE group_id=? AND normalized=? AND occurred_at>=?",
-            (group_id, normalized, now - 10),
-        )
-    }
-    senders.add(sender_id)
+    # 连续相同第 5 条才复读一次：第 1-4 条不跟，第 6 条起不再跟；
+    # 中间出现不同的候选消息即断链。保留一天并只留每群最近 100 条候选。
+    db.execute("DELETE FROM repeat_recent WHERE occurred_at < ?", (now - 86400,))
     db.execute(
         "INSERT INTO repeat_recent(group_id,sender_id,normalized,text,occurred_at) VALUES (?,?,?,?,?)",
         (group_id, sender_id, normalized, text, now),
     )
-    row = db.execute(
-        "SELECT repeated_at FROM repeat_cooldowns WHERE group_id=? AND normalized=?",
-        (group_id, normalized),
-    ).fetchone()
-    cooldown_ready = row is None or now - float(row["repeated_at"]) >= 600
-    should_repeat = len(senders) >= 2 and cooldown_ready
+    db.execute(
+        "DELETE FROM repeat_recent WHERE group_id=? AND id NOT IN "
+        "(SELECT id FROM repeat_recent WHERE group_id=? ORDER BY id DESC LIMIT 100)",
+        (group_id, group_id),
+    )
+    run = 0
+    for row in db.execute(
+        "SELECT normalized FROM repeat_recent WHERE group_id=? ORDER BY id DESC LIMIT 50",
+        (group_id,),
+    ):
+        if row["normalized"] != normalized:
+            break
+        run += 1
+    should_repeat = run == 5
     if should_repeat:
         db.execute(
             "INSERT INTO repeat_cooldowns VALUES (?,?,?) ON CONFLICT(group_id,normalized) DO UPDATE SET repeated_at=excluded.repeated_at",

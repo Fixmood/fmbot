@@ -434,14 +434,16 @@ export function ConfigPage() {
   const [saveBusy, setSaveBusy] = useState(false)
   const [hot, setHot] = useState<any>({ reply_prefix: '', trigger_sensitivity: 'normal', reply_timeout_sec: 1800, log_level: 'info' })
   const [nightlyOn, setNightlyOn] = useState(true)
+  const [quotaAlert, setQuotaAlert] = useState<any>({ warn_pct: 60, danger_pct: 20 })
   const [hotBusy, setHotBusy] = useState(false)
   const saveHot = async (patch: any) => {
     setHotBusy(true)
     try {
       const r: any = await fmPost('/api/v2/config/hot', patch)
       if (r?.config) setHot(r.config)
+      if (r?.quota_alert) setQuotaAlert(r.quota_alert)
       if (typeof r?.nightly_enabled === 'boolean') setNightlyOn(r.nightly_enabled)
-      toast.success('已热生效（下一条消息起）')
+      toast.success('已热生效')
     } catch (e: any) { toast.error('保存失败：' + e.message) } finally { setHotBusy(false) }
   }
   const loadAll = useCallback(() => {
@@ -453,6 +455,7 @@ export function ConfigPage() {
     }).catch((e: any) => setCfgErr(e.message))
     fmGet('/api/v2/config/hot').then((r) => {
       if (r?.config) setHot(r.config)
+      if (r?.quota_alert) setQuotaAlert(r.quota_alert)
       if (typeof r?.nightly_enabled === 'boolean') setNightlyOn(r.nightly_enabled)
     }).catch(() => {})
     fmGet('/api/v2/prefix').then((r) => {
@@ -581,6 +584,22 @@ export function ConfigPage() {
             </select>
             <span className='block text-xs text-muted-foreground'>运维页日志的详细程度</span>
           </label>
+          <div className='space-y-1.5 text-sm'>
+            <span className='font-medium'>额度告警阈值（剩余 %）</span>
+            <span className='flex items-center gap-2'>
+              <Input type='number' min={2} max={99} value={quotaAlert.warn_pct ?? 60} aria-label='告警阈值'
+                onChange={(e) => setQuotaAlert({ ...quotaAlert, warn_pct: Number(e.target.value) })} className='h-8 w-20 text-xs' />
+              <span className='text-xs text-muted-foreground'>告警</span>
+              <Input type='number' min={1} max={98} value={quotaAlert.danger_pct ?? 20} aria-label='危险阈值'
+                onChange={(e) => setQuotaAlert({ ...quotaAlert, danger_pct: Number(e.target.value) })} className='h-8 w-20 text-xs' />
+              <span className='text-xs text-muted-foreground'>危险</span>
+              <Button size='sm' disabled={hotBusy} onClick={() => {
+                if (!(Number(quotaAlert.danger_pct) < Number(quotaAlert.warn_pct))) return toast.error('危险阈值必须小于告警阈值')
+                saveHot({ quota_alert: { warn_pct: Number(quotaAlert.warn_pct), danger_pct: Number(quotaAlert.danger_pct) } })
+              }}>保存</Button>
+            </span>
+            <span className='block text-xs text-muted-foreground'>剩余额度低于告警值进通知/概览告警，低于危险值标红；默认 60/20。周配额长期约 39% 常挂时可把告警调到 35。</span>
+          </div>
           <div className='space-y-1.5 text-sm'>
             <span className='font-medium'>夜间任务总开关</span>
             <span className='flex items-center gap-2'>
@@ -926,7 +945,6 @@ export function SecurityPage() {
             <CardTitle className='text-base'>在线登录会话 ({sessions.length})</CardTitle>
             <CardDescription>30 天免登录持久化会话列表，支持踢出异常会话</CardDescription>
           </div>
-          <Button variant='outline' size='sm' onClick={load}><RefreshCw className='mr-1.5 size-3.5' />刷新</Button>
         </CardHeader>
         <CardContent className='divide-y'>
           {[...sessions].sort((a: any, b: any) => Number(b.current || 0) - Number(a.current || 0)).map((s: any, i: number) => (
@@ -1189,7 +1207,6 @@ export function ProxyPage() {
       <PageHeader title='代理节点' desc='独立控制 Gemini (7890) 与 Codex (7891) 出口节点，支持双协议测速与真机可用性校验'
         actions={
           <div className='flex flex-wrap items-center gap-2'>
-            <Button variant='outline' size='sm' onClick={load}><RefreshCw className='mr-1.5 size-3.5' />刷新状态</Button>
             <Button variant='outline' size='sm' disabled={testingDelay} onClick={() => testDelay('', 'both')}>
               <Zap className={`mr-1.5 size-3.5 ${testingDelay ? 'animate-pulse' : ''}`} />{testingDelay ? '测速中…' : '全节点双测速'}
             </Button>
@@ -3270,9 +3287,6 @@ export function WorldPage() {
             </Button>
             <Button variant='outline' size='sm' disabled={busy} onClick={stepNow}>
               <Play className='mr-1.5 size-3.5' />走一步
-            </Button>
-            <Button variant='outline' size='sm' onClick={loadAll}>
-              <RefreshCw className='mr-1.5 size-3.5' />刷新
             </Button>
           </div>
         }

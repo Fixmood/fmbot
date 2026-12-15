@@ -41,11 +41,39 @@ def test_private_inbound_and_reply_archived(tmp_path, monkeypatch):
     assert any("私聊同步测试" in str(x.get("text") or x.get("content") or "") for x in logs), logs
 
     sent = []
-    async def fake_send(action, params, timeout_s=15.0):
-        sent.append((action, params))
-        return {"status": "ok", "data": {"message_id": 99}}
-    monkeypatch.setattr(ob, "send_action", fake_send)
+    class FakeWS:
+        async def send(self, payload):
+            import json as _json
+            req = _json.loads(payload); sent.append((req["action"], req["params"]))
+            fut = ob._pending[req["echo"]]
+            fut.set_result({"status": "ok", "data": {"message_id": 99}})
+    ob._ws = FakeWS()
     asyncio.run(ob._send_reply_chunks("private", 20001, ["收到啦"]))
     assert sent and sent[0][0] == "send_private_msg"
     logs = store.recent_room_logs("qq_priv_20001", limit=10)
     assert any("收到啦" in str(x.get("text") or x.get("content") or "") for x in logs), logs
+
+
+def test_private_inactive_inbound_still_archived(tmp_path, monkeypatch):
+    cfg, store, ob = make_ob(tmp_path, monkeypatch)
+    evt = {"post_type": "message", "message_type": "private", "user_id": 29999,
+           "raw_message": "新好友私聊", "message_id": 43,
+           "sender": {"nickname": "新人"}}
+    ok, *_ = ob._should_handle(evt)
+    assert not ok  # 未启用不处理，但要同步进后台
+    logs = store.recent_room_logs("qq_priv_29999", limit=10)
+    assert any("新好友私聊" in str(x.get("text") or x.get("content") or "") for x in logs), logs
+
+
+def test_direct_private_send_archived(tmp_path, monkeypatch):
+    cfg, store, ob = make_ob(tmp_path, monkeypatch)
+    class FakeWS:
+        async def send(self, payload):
+            import json as _json
+            req = _json.loads(payload)
+            ob._pending[req["echo"]].set_result({"status": "ok", "data": {"message_id": 100}})
+    ob._ws = FakeWS()
+    # notify_owner/自我介绍/发文等直发路径走 send_action，必须归档
+    asyncio.run(ob.send_action("send_private_msg", {"user_id": 20002, "message": "直发通知"}))
+    logs = store.recent_room_logs("qq_priv_20002", limit=10)
+    assert any("直发通知" in str(x.get("text") or x.get("content") or "") for x in logs), logs

@@ -26,6 +26,22 @@ _ALIASES = (*_CONTESTS, ("777", "晴分身"), ("777", "777"), ("666", "666"),
             ("groupmatch", "groupmatch"), ("999", "赛文"), ("999", "寒文"))
 
 
+CONTINUE_EXPLAIN = (
+    "自动续段只认喊文的那个人发的成绩：谁喊的文，谁打完发成绩才会自动发下一段；"
+    "别人打的成绩不会触发。想接着打，让喊文的人喊「FM 下」或「fm续段」，"
+    "或者自己重新喊一段、自己打完发成绩就能自动续了。"
+)
+_CONTINUE_ASK = re.compile(
+    r"(?:不自动|没自动|不会自动|怎么不|为什么不|为啥不|咋不)[^，。！？!?]{0,6}(?:发(?:文|段|下一段|了|呢|吗|$)|续(?:段|发|了|呢|吗|$))"
+    r"|自动(?:发|续)(?:吗|么|的吗)"
+    r"|(?:不续发|没续发|不续段|没续段|不发下一段|没发下一段)"
+)
+
+
+def continue_explain_request(text: str) -> bool:
+    return bool(_CONTINUE_ASK.search(re.sub(r"\s+", "", text or "")))
+
+
 def is_typing_score(text: str) -> bool:
     return bool(_SCORE.search(text))
 
@@ -111,8 +127,10 @@ def typing_quick_command(text: str, *, addressed: bool = False) -> dict | None:
         return {"action": "ai_contest_text"}
     if compact == "文库":
         return {"action": "library_stats"}
-    if compact in ("续", "续发", "续段"):
+    if compact in ("续", "续发", "续段") or (addressed and compact in ("下", "下段", "下一段")):
         return {"action": "library_continue_same"}
+    if continue_explain_request(compact):
+        return {"action": "library_continue_explain"}
     if compact == "停止发文" or (compact == "停" and addressed):
         return {"action": "library_stop"}
     match = _SINGLE.fullmatch(compact)
@@ -335,6 +353,9 @@ async def _dispatch_typing_quick(tools, command: dict, ctx: dict, send, recall, 
             await send("图表发送失败，请稍后再试。")
 
     act = command["action"]
+    if act == "library_continue_explain":
+        await send(CONTINUE_EXPLAIN)
+        return post
     if act == "all_ranks":
         boards = [(key, "", title) for key, title in _CONTESTS] + [
             ("999", gid, _GROUP_NAMES[gid][0] + "群赛文") for gid in _GROUP_CONTESTS

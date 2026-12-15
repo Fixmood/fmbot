@@ -468,8 +468,17 @@ def create_http_server(
                         if not callable(getattr(tools, "ws_action", None)):
                             self._send_json(HTTPStatus.BAD_GATEWAY, {"ok": False, "error": "OneBot 未连接，无法执行真实审批"}); return
                         _applied = tools.ws_action(_act, _params)
+                        if (not isinstance(_applied, dict) or _applied.get("status") != "ok") and _ev["kind"] == "group_invite":
+                            # SnowLuma canonical slreq flag can carry a sequence QQ rejects
+                            # (OIDB 120161001); legacy flag re-derives via invite card/inbox.
+                            _legacy = "invite:%s:%s" % (_ev.get("group_id") or "", _ev.get("user_id") or "")
+                            _retry = tools.ws_action(_act, {**_params, "flag": _legacy})
+                            if isinstance(_retry, dict) and _retry.get("status") == "ok":
+                                _applied = _retry
                         if not isinstance(_applied, dict) or _applied.get("status") != "ok":
-                            self._send_json(HTTPStatus.BAD_GATEWAY, {"ok": False, "error": f"OneBot 执行失败：{_applied}", "applied": _applied}); return
+                            _word = str((_applied or {}).get("wording") or "") if isinstance(_applied, dict) else ""
+                            _human = "QQ 侧拒绝了这次批准（邀请可能已失效或被处理），请让对方重新邀请，或在 QQ 里手动同意" if "120161001" in _word or "handle async" in _word else "批准没执行成功，请稍后重试；一直不行就让对方重新邀请"
+                            self._send_json(HTTPStatus.BAD_GATEWAY, {"ok": False, "error": _human, "applied": _applied}); return
                         if _approve and _ev["kind"] == "group_invite" and str(_ev.get("group_id") or "").isdigit():
                             _gid2 = str(_ev["group_id"])
                             store.set_kv(f"group_registry:{_gid2}", json.dumps(
@@ -486,6 +495,19 @@ def create_http_server(
                             store.set_kv(f"friend_registry:{_ev['user_id']}", json.dumps(
                                 {"user_id": str(_ev["user_id"]), "nickname": _ev.get("user_name") or "", "source": "admin_approved",
                                  "updated_at": time.time()}, ensure_ascii=False))
+                if _approve and not _ev.get("simulated") and _ev["kind"] in ("group_invite", "friend_request"):
+                    _ik2 = ("intro_sent:group:" + str(_ev.get("group_id") or "")) if _ev["kind"] == "group_invite" else ("intro_sent:friend:" + str(_ev.get("user_id") or ""))
+                    if not store.get_kv(_ik2):
+                        store.set_kv(_ik2, str(time.time()))
+                        try:
+                            if _ev["kind"] == "group_invite":
+                                tools.ws_action("send_group_msg", {"group_id": int(_ev["group_id"]),
+                                    "message": "大家好，我是 FM。@我 就能聊天，也能发文、存图、点赞，群里有事喊我就行。"})
+                            else:
+                                tools.ws_action("send_private_msg", {"user_id": int(_ev["user_id"]),
+                                    "message": "你好，我是 FM。以后想聊天、查东西、发文存图，直接私聊我就行。"})
+                        except Exception:
+                            pass
                 _dec = store.decide_social_event(_eid, "approved" if _approve else "rejected",
                     decided_by=str(body.get("actor") or "admin"),
                     detail=("模拟事件已" + ("批准" if _approve else "拒绝") + "（未发送真实请求）") if _ev.get("simulated") else "")

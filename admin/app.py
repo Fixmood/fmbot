@@ -105,7 +105,7 @@ SLOW_REQUEST_MS = float(os.environ.get("FM_ADMIN_SLOW_MS", "5000") or 5000)
 SLOW_PATH_SKIP = ("logs/stream", "export/", "selftest")
 COLLECTIONS = {"groups", "triggers", "personas", "models"}
 VERSION_LIMIT = 100
-ERROR_LIMIT = 100
+ERROR_LIMIT = 300
 DOMAIN_READS = {
     "groups": "/groups",
     # v3: recent-messages 不再转发 domain（domain 没有 /recent_messages 路由，历史 404）；
@@ -547,12 +547,84 @@ def record_error(component: str, error: object, actor: str = "system", path: str
         state["recent_errors"].append(item)
         if component == "slow":
             _slow = [x for x in state["recent_errors"] if x.get("component") == "slow"]
-            if len(_slow) > 50:
-                _drop = set(id(x) for x in _slow[:len(_slow)-50])
+            if len(_slow) > 200:
+                _drop = set(id(x) for x in _slow[:len(_slow)-200])
                 state["recent_errors"] = [x for x in state["recent_errors"] if id(x) not in _drop]
         state["recent_errors"] = state["recent_errors"][-ERROR_LIMIT:]
         write_state(state)
 
+
+
+# ── 通知已读指纹 / 额度告警阈值（服务端持久化，跨浏览器生效）──────────────
+# 独立文件而非 state：read_state() 只保留已知键，塞进 state 会被其它写路径丢掉。
+NOTIFY_READ_PATH = STATE_PATH.parent / "notify-read.json"
+QUOTA_ALERT_PATH = STATE_PATH.parent / "quota-alert.json"
+QUOTA_ALERT_DEFAULT = {"warn_pct": 60, "danger_pct": 20}
+
+
+def _admin_json_load(path: Path, default):
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return default
+    return value if isinstance(value, type(default)) else default
+
+
+def _admin_json_save(path: Path, value) -> None:
+    with LOCK:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_suffix(path.suffix + ".tmp")
+        temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
+        temporary.replace(path)
+        try:
+            path.chmod(0o600)
+        except OSError:
+            pass
+
+
+def quota_alert_config() -> dict:
+    """额度告警阈值（剩余百分比）：低于 warn 告警、低于 danger 危险。默认 60/20 与旧写死一致。"""
+    raw = _admin_json_load(QUOTA_ALERT_PATH, {})
+    out = dict(QUOTA_ALERT_DEFAULT)
+    for key in out:
+        try:
+            out[key] = max(1, min(99, int(round(float(raw.get(key))))))
+        except (TypeError, ValueError):
+            pass
+    if out["danger_pct"] >= out["warn_pct"]:
+        out["danger_pct"] = max(1, out["warn_pct"] - 1)
+    return out
+
+
+def quota_alert_save(patch: dict) -> dict:
+    cur = quota_alert_config()
+    for key in ("warn_pct", "danger_pct"):
+        if key in patch:
+            try:
+                cur[key] = max(1, min(99, int(round(float(patch[key])))))
+            except (TypeError, ValueError):
+                raise ValueError(f"{key} 必须是 1-99 的数字")
+    if cur["danger_pct"] >= cur["warn_pct"]:
+        raise ValueError("危险阈值必须小于告警阈值")
+    _admin_json_save(QUOTA_ALERT_PATH, cur)
+    _QUOTA_CACHE.update(ts=0.0, data=None)  # 热生效：清 60s 额度缓存，下一次采集按新阈值标 status
+    return cur
+
+
+def notify_read_load() -> dict:
+    raw = _admin_json_load(NOTIFY_READ_PATH, {})
+    return {str(k)[:80]: str(v)[:500] for k, v in list(raw.items())[:100]}
+
+
+def notify_read_save(patch: dict) -> dict:
+    cur = notify_read_load()
+    for k, v in list(patch.items())[:100]:
+        key = str(k)[:80].strip()
+        if key:
+            cur[key] = str(v)[:500]
+    cur = dict(list(cur.items())[-100:])
+    _admin_json_save(NOTIFY_READ_PATH, cur)
+    return cur
 
 
 # ── 后台自发消息落盘 ─────────────────────────────────────────────
@@ -1839,25 +1911,55 @@ def score_user_fm_detail(username: str, days: int = 30) -> dict:
     return {"ok": True, "data": {"username": username, "attempts": len(matches), "best_speed": max(speeds, default=0), "average_speed": round(sum(speeds) / len(speeds), 2) if speeds else 0, "best_accuracy": max(accuracy, default=0), "average_accuracy": round(sum(accuracy) / len(accuracy), 2) if accuracy else 0, "total": len(matches), "trend": matches, "history": matches, "categories": categories}}
 
 
+def _percentile_nearest(values: list, pct: float) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    idx = max(0, min(len(ordered) - 1, int(-(-pct * len(ordered) // 100)) - 1))
+    return float(ordered[idx])
+
+
 def error_stats() -> dict:
     errors = list(read_state().get("recent_errors", []))
     by_component = {}
     daily = {}
     slow_daily = {}
+    slow_by_path: dict[str, dict] = {}
+    today = time.strftime("%Y-%m-%d")
     for item in errors:
+        stamp = float(item.get("at", 0) or 0)
+        day = time.strftime("%Y-%m-%d", time.localtime(stamp)) if stamp else "未知"
         if str(item.get("component") or "") == "slow":
-            stamp = float(item.get("at", 0) or 0)
-            day = time.strftime("%Y-%m-%d", time.localtime(stamp)) if stamp else "x"
             slow_daily[day] = slow_daily.get(day, 0) + 1
+            text = str(item.get("error") or "")
+            m_ms = re.search(r"慢接口\s*([0-9]+(?:\.[0-9]+)?)ms", text)
+            path = str(item.get("path") or "").strip()
+            if not path and "：" in text:
+                path = text.rsplit("：", 1)[-1].strip()
+            path = path.split("?")[0][:160] or "未知接口"
+            agg = slow_by_path.setdefault(path, {"path": path, "count": 0, "today": 0, "ms": [], "last_at": 0.0})
+            agg["count"] += 1
+            if day == today:
+                agg["today"] += 1
+            if m_ms:
+                agg["ms"].append(float(m_ms.group(1)))
+            agg["last_at"] = max(agg["last_at"], stamp)
             continue
         component = str(item.get("component") or "system")
         by_component[component] = by_component.get(component, 0) + 1
-        stamp = float(item.get("at", 0) or 0)
-        day = time.strftime("%Y-%m-%d", time.localtime(stamp)) if stamp else "未知"
         daily[day] = daily.get(day, 0) + 1
     now = time.time()
     trend = [{"date": time.strftime("%Y-%m-%d", time.localtime(now - 86400 * i)), "count": daily.get(time.strftime("%Y-%m-%d", time.localtime(now - 86400 * i)), 0)} for i in range(6, -1, -1)]
-    return {"ok": True, "data": {"by_component": [{"name": k, "count": v} for k, v in sorted(by_component.items())], "trend": trend, "slow_today": slow_daily.get(time.strftime(chr(37)+"Y-"+chr(37)+"m-"+chr(37)+"d"), 0), "items": list(reversed(errors))[:100]}}
+    slow_rank = []
+    for agg in slow_by_path.values():
+        ms = agg.pop("ms")
+        slow_rank.append({**agg,
+                          "p50_ms": round(_percentile_nearest(ms, 50)),
+                          "p95_ms": round(_percentile_nearest(ms, 95)),
+                          "max_ms": round(max(ms)) if ms else 0,
+                          "avg_ms": round(sum(ms) / len(ms)) if ms else 0})
+    slow_rank.sort(key=lambda x: (-x["count"], -x["p95_ms"], -x["max_ms"]))
+    return {"ok": True, "data": {"by_component": [{"name": k, "count": v} for k, v in sorted(by_component.items())], "trend": trend, "slow_today": slow_daily.get(today, 0), "slow_total": sum(slow_daily.values()), "slow_threshold_ms": SLOW_REQUEST_MS, "slow_by_path": slow_rank[:15], "items": list(reversed(errors))[:100]}}
 
 
 def model_stats() -> dict:
@@ -2548,12 +2650,14 @@ def _collect_models_quota_uncached(force: bool = False) -> dict:
     account_cards = []
     cur_tier = str(agy_accs.get("current_tier") or agy_accs.get("primary") or "acc1")
 
+    _qa = quota_alert_config()
+
     def _bar_status(pct_val):
         if pct_val is None:
             return "abundant"
-        if pct_val < 20:
+        if pct_val < _qa["danger_pct"]:
             return "danger"
-        if pct_val < 60:
+        if pct_val < _qa["warn_pct"]:
             return "warn"
         return "ok"
 
@@ -2699,6 +2803,7 @@ def _collect_models_quota_uncached(force: bool = False) -> dict:
     })
     return {
         "fallback": agy_fb,
+        "quota_alert": quota_alert_config(),
         "account_cards": account_cards,
         "analytics_7d": {
             "turns": tok_stats.get("turns", 0),
@@ -5421,6 +5526,18 @@ class Api(BaseHTTPRequestHandler):
                 record_audit("restart", "qq",
                              "%s%s" % (payload.get("target") or "-",
                                        ":dry-run" if data.get("dry_run") else ""), actor)
+            elif route == "notify/read":
+                # 通知已读指纹服务端持久化：GET 读（已登录），POST 写（上方已 require_admin）
+                if self.command == "GET":
+                    data = {"ok": True, "read": notify_read_load()}
+                elif self.command == "POST":
+                    payload = self.read_json()
+                    if not isinstance(payload, dict) or not isinstance(payload.get("read"), dict):
+                        raise v2.ApiError("请求体必须是 {read: {key: fingerprint}}")
+                    data = {"ok": True, "read": notify_read_save(payload["read"])}
+                else:
+                    method_not_allowed("GET, POST")
+                    return
             elif route == "config/hot":
                 if self.command == "POST":
                     payload = self.read_json()
@@ -5433,12 +5550,19 @@ class Api(BaseHTTPRequestHandler):
                         sw = {k: on for k in ("memory", "compress", "diagnose", "qc", "code_review", "image_tag", "scout_audit", "daily_copy", "search_compress")}
                         sw["typing_gen"] = False
                         v2.apifuli_nightly_update({"switches": sw})
+                    if isinstance(payload.get("quota_alert"), dict):
+                        try:
+                            quota_alert_save(payload["quota_alert"])
+                        except ValueError as exc:
+                            raise v2.ApiError(str(exc))
                     record_audit("set", "hot-config", ",".join(sorted(payload.keys())), actor)
                     data = {"ok": True, "config": (data or {}).get("config") or {},
+                            "quota_alert": quota_alert_config(),
                             "nightly_enabled": any(v for k, v in v2.apifuli_nightly_status().get("switches", {}).items() if k != "typing_gen")}
                 elif self.command == "GET":
                     fb = _fmbot_req("GET", "/v1/hot-config", None, 8.0)
                     data = {"ok": True, "config": (fb or {}).get("config") or {},
+                            "quota_alert": quota_alert_config(),
                             "nightly_enabled": any(v for k, v in v2.apifuli_nightly_status().get("switches", {}).items() if k != "typing_gen")}
                 else:
                     method_not_allowed("GET, POST")
@@ -6304,6 +6428,7 @@ class Api(BaseHTTPRequestHandler):
             ".css": "text/css; charset=utf-8",
             ".js": "application/javascript; charset=utf-8",
             ".json": "application/json; charset=utf-8",
+            ".webmanifest": "application/manifest+json; charset=utf-8",
             ".map": "application/json; charset=utf-8",
             ".png": "image/png",
             ".jpg": "image/jpeg",
