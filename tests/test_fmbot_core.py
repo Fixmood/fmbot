@@ -2269,13 +2269,13 @@ def test_ai_draw_python310_loader_b64_send_proactive_light_and_qzone_throttle(tm
     png_bytes = b"\x89PNG\r\n\x1a\n" + b"0" * 32
     sent_calls = []
     monkeypatch.setattr(tools_mod, "load_image_providers", lambda *a, **k: merged)
-    monkeypatch.setattr(
-        tools_mod,
-        "_http_json",
-        lambda url, payload, headers=None, timeout_s=45.0: {
-            "data": [{"b64_json": base64.b64encode(png_bytes).decode()}]
-        },
-    )
+    seen_timeouts = []
+    def _fake_http(url, payload, headers=None, timeout_s=45.0):
+        seen_timeouts.append((payload.get("model"), timeout_s))
+        if payload.get("model") == "gemini-3.1-flash-image":
+            return {"data": [{"b64_json": base64.b64encode(png_bytes).decode()}]}
+        raise RuntimeError("simulated timeout")
+    monkeypatch.setattr(tools_mod, "_http_json", _fake_http)
     store = StateStore(tmp_path / "fmbot.db")
     reg = ToolRegistry(BotConfig(), CredentialVault(), store, SkillForge(tmp_path / "sk", tmp_path / "ws"))
     monkeypatch.setattr(reg, "_send_media_to_ctx", lambda ctx, kind, data, filename="", mime="": sent_calls.append((kind, filename, mime, len(data))) or {"ok": True})
@@ -2288,6 +2288,18 @@ def test_ai_draw_python310_loader_b64_send_proactive_light_and_qzone_throttle(tm
     card_txt = capability_card_block(str(Path(__file__).resolve().parents[1] / "plugins"), ttl=0.0)
     assert "生图通道" in card_txt and "gemini-3.1-flash-image" in card_txt
     assert sent_calls == [("image", "ai_draw.png", "image/png", len(png_bytes))]
+    assert seen_timeouts[-1] == ("gemini-3.1-flash-image", 45.0)
+    # Verify Codex fallback uses 120.0s timeout
+    codex_timeouts = []
+    def _fake_codex(url, payload, headers=None, timeout_s=45.0):
+        codex_timeouts.append((url, timeout_s))
+        if "18787" in url:
+            return {"data": [{"b64_json": base64.b64encode(png_bytes).decode()}]}
+        raise RuntimeError("failover")
+    monkeypatch.setattr(tools_mod, "_http_json", _fake_codex)
+    c_res = reg.execute("ai_draw", {"prompt": "cute cat"}, ctx={"is_owner": True})
+    assert c_res["ok"] is True and c_res["provider"] == "Codex"
+    assert any("18787" in u and t == 120.0 for u, t in codex_timeouts)
 
     # 3. _proactive_rooms skips #light scopes
     worker = ChatBackground.__new__(ChatBackground)

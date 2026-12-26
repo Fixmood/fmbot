@@ -1970,8 +1970,9 @@ class ToolRegistry:
                     continue
                 url = base + ("/images/generations" if base.endswith("/v1") else "/v1/images/generations")
                 try:
+                    per_timeout = 120.0 if name == "Codex" else 45.0
                     res = _http_json(url, {"model": model, "prompt": prompt, "n": 1, "size": "1024x1024"},
-                                     headers={"Authorization": f"Bearer {key}"} if key else None, timeout_s=45.0)
+                                     headers={"Authorization": f"Bearer {key}"} if key else None, timeout_s=per_timeout)
                 except Exception as exc:
                     errors.append(f"{name}: {exc}")
                     continue
