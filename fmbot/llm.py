@@ -120,7 +120,14 @@ class LLMRouter:
         # (name, url, api_key, model)
         ds_model = (getattr(self.cfg, "deepseek_model", "") or "").strip() or "deepseek-chat"
         agy_override = (getattr(self.cfg, "agy_model", "") or "").strip()
-        agy_model = agy_override or ("gemini-4-hydrogen-low" if tier == "fast" else "gemini-4-hydrogen-medium")
+        if agy_override:
+            agy_model = agy_override
+        elif tier == "fast":
+            agy_model = "gemini-4-hydrogen-low"
+        elif tier == "deep":
+            agy_model = "gemini-4-neon-high"
+        else:
+            agy_model = "gemini-4-neon-medium"
         codex_model = (getattr(self.cfg, "codex_model", "") or "").strip() or BotConfig.codex_model
         if tier == "fast":
             fast_override = (self.cfg.agy_fast_model or "").strip()
@@ -128,8 +135,15 @@ class LLMRouter:
                 agy_model = fast_override
             elif agy_model.endswith("-medium"):
                 agy_model = agy_model[:-len("-medium")] + "-low"
+            elif agy_model.endswith("-high"):
+                agy_model = agy_model[:-len("-high")] + "-low"
             codex_model = (self.cfg.codex_fast_model or "").strip() or codex_model
             ds_model = (self.cfg.deepseek_fast_model or "").strip() or ds_model
+        elif tier == "deep":
+            if agy_model.endswith("-medium"):
+                agy_model = agy_model[:-len("-medium")] + "-high"
+            elif agy_model.endswith("-low"):
+                agy_model = agy_model[:-len("-low")] + "-high"
         chain_map = {
             "agy": [
                 ("agy", self.cfg.agy_url.rstrip("/") + "/v1/chat/completions", "", agy_model),
@@ -163,6 +177,18 @@ class LLMRouter:
 
     def _chat_routes(self, tier, profile):
         selected = profile if profile is not None else selected_model(self.store, tier)
+        if profile is None and tier == "deep" and not selected:
+            base_smart = selected_model(self.store, "smart")
+            if base_smart:
+                sel_m = str(base_smart.get("model") or "")
+                if base_smart.get("provider") == "agy":
+                    if sel_m.endswith("-medium"):
+                        sel_m = sel_m[:-len("-medium")] + "-high"
+                    elif sel_m.endswith("-low"):
+                        sel_m = sel_m[:-len("-low")] + "-high"
+                    selected = {**base_smart, "model": sel_m, "effort": "high"}
+                else:
+                    selected = {**base_smart, "effort": "high"}
         chain = self._provider_chain(tier)
         if selected:
             provider = selected["provider"]
@@ -193,7 +219,7 @@ class LLMRouter:
             payload: dict = {
                 "model": model,
                 "messages": _sanitize_messages_for_provider(messages, pname),
-                "temperature": 0.4 if tier == "smart" else 0.2,
+                "temperature": 0.4 if tier in ("smart", "deep") else 0.2,
                 "stream": False,
             }
             effort = (chosen.get("effort") if chosen.get("provider") == pname else None) or (self.cfg.reasoning_effort or "").strip()

@@ -2160,3 +2160,71 @@ def test_agent_capability_card_and_tool_recovery_hint(tmp_path: Path):
     assert res == {"ok": False, "error": "request timed out"}
     enriched = _enrich_tool_result_for_llm(res)
     assert enriched["ok"] is False and "recovery_hint" in enriched and "超时" in enriched["recovery_hint"]
+
+
+def test_smart_dialogue_upgrade_routing_profiles_slang_and_life_context(tmp_path: Path):
+    from fmbot.config import BotConfig, CredentialVault
+    from fmbot.llm import LLMRouter
+    from fmbot.persona import build_persona_context
+    from fmbot.react import ReactEngine, _pick_turn1_tier, select_tool_schemas
+    from fmbot.scoped_memory import search_cross_group_slang, search_memory
+    from fmbot.skill_forge import SkillForge
+    from fmbot.store import StateStore
+    from fmbot.tools import ToolRegistry
+
+    # 1. Default tier models: smart=neon-medium, deep=neon-high, fast=hydrogen-low
+    default_router = LLMRouter(BotConfig(), CredentialVault())
+    assert next(r[3] for r in default_router._provider_chain("smart") if r[0] == "agy") == "gemini-4-neon-medium"
+    assert next(r[3] for r in default_router._provider_chain("deep") if r[0] == "agy") == "gemini-4-neon-high"
+    assert next(r[3] for r in default_router._provider_chain("fast") if r[0] == "agy") == "gemini-4-hydrogen-low"
+
+    # 2. Precise turn-1 tier routing (only pure greeting goes fast)
+    assert _pick_turn1_tier("在吗", "smart", [], False, None) == "fast"
+    assert _pick_turn1_tier("什么意思", "smart", [{"function": {"name": "web_search"}}], False, None) == "smart"
+    assert _pick_turn1_tier("[引用 FM] 你好", "smart", [], False, None) == "smart"
+    assert _pick_turn1_tier("帮我分析一下架构对比方案", "smart", [{"function": {"name": "web_search"}}], False, None) == "deep"
+    assert _pick_turn1_tier("看图", "smart", [], True, None) == "vision"
+
+    # 3. sender_profiles.json native injection + on-demand life context
+    mem_qq = tmp_path / "qq"
+    mem_self = tmp_path / "self"
+    mem_qq.mkdir(parents=True)
+    mem_self.mkdir(parents=True)
+    (mem_qq / "sender_profiles.json").write_text(
+        json.dumps({"1677972550": {"name": "Fore", "aliases": ["简单兔"], "summary": "重度AI与逆向用户"}}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    (mem_self / "cross_group_slang.md").write_text(
+        "- **简单兔 / 方醒**（QQ `1677972550`）：重度B站与AI模型用户，喜欢猫咪。\n"
+        "- **赛文**：打字群每日固定练习文本。\n",
+        encoding="utf-8",
+    )
+    cfg = BotConfig(memory_dir=str(tmp_path))
+    p_tech = build_persona_context(cfg, "group", "776227233", "1677972550", "哥老官是啥意思", False, sender_name="Fore")
+    assert "重度AI与逆向用户" in p_tech
+    assert "位置与作息" not in p_tech
+    assert "自然成段说人话" in p_tech
+
+    # 4. Cross-group slang & 2-gram Chinese scoped memory (with strict isolation)
+    slang_hits = search_cross_group_slang(tmp_path, "今天赛文怎么打", "", max_items=3)
+    assert any("赛文" in h for h in slang_hits)
+    slang_ctx = search_cross_group_slang(tmp_path, "他为啥这么强", "刚才简单兔发了个工具", max_items=3)
+    assert any("简单兔" in h for h in slang_ctx)
+
+    sender_dir = mem_qq / "sender"
+    sender_dir.mkdir(parents=True)
+    (sender_dir / "1677972550.md").write_text("偏好使用 Rime 声笔输入法\n", encoding="utf-8")
+    (sender_dir / "9999999999.md").write_text("秘密声笔配置\n", encoding="utf-8")
+    m_hits = search_memory(tmp_path, {"source": "qq", "chat_kind": "group", "chat_id": "776227233", "sender_id": "1677972550"}, "声笔")
+    assert len(m_hits) == 1 and "Rime" in m_hits[0]["snippet"]
+    assert all("秘密" not in h["snippet"] for h in m_hits)
+
+    # 5. sender_memory resident in _CONTEXT_TOOLS without breaking small-talk shortcut
+    store = StateStore(tmp_path / "fmbot.db")
+    tools = ToolRegistry(cfg, CredentialVault(), store, SkillForge(tmp_path / "skills", tmp_path / "ws"))
+    schemas = tools.openai_schemas(is_owner=False)
+    assert select_tool_schemas("在吗", schemas) == []
+    assert "sender_memory" in {s["function"]["name"] for s in select_tool_schemas("以后我都用双拼", schemas)}
+    eng = ReactEngine(cfg, CredentialVault(), store, default_router, tools)
+    sp = eng._build_system_prompt(False, "group", "776227233", "1677972550", "今天赛文好难", False, conv_key="qq_group_776227233", sender_name="Fore")
+    assert "先悟再答" in sp and "重度AI与逆向用户" in sp and "赛文" in sp
