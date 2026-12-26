@@ -236,7 +236,7 @@ mark.fm-hit { background: color-mix(in oklab, var(--primary) 28%, transparent); 
 @media (min-width: 768px) {
   /* 顶栏与内容区背景分层：内容区中性灰、卡片纯白、顶栏半透明 */
   .fm-main { background: color-mix(in oklab, var(--muted) 45%, var(--background)); }
-  .fm-topbar { background: color-mix(in oklab, var(--background) 86%, transparent); }
+  .fm-topbar { background: var(--background); }
 }
 @media (min-width: 1280px) { html { font-size: 17px; } }
 @media (min-width: 1920px) { html { font-size: 18px; } }
@@ -520,7 +520,7 @@ mark.fm-hit { background: color-mix(in oklab, var(--primary) 28%, transparent); 
 :root { color-scheme: dark; }
 body { background:#000; }
 .fm-main { background:#000 !important; border:0 !important; box-shadow:none !important; border-radius:0 !important; }
-.fm-topbar { background:rgb(0 0 0/.72) !important; border-bottom:0 !important; backdrop-filter:blur(18px) saturate(1.4); }
+.fm-topbar { background:#000 !important; border-bottom:0 !important; backdrop-filter:none; -webkit-backdrop-filter:none; }
 .fm-sidebar { background:#000; border-right:0 !important; }
 .fm-sidebar nav a { border-radius:999px; height:2.75rem; font-size:15px; padding-inline:1rem; }
 [data-slot='card'] { background:#1c1c1e; border-color:transparent !important; border-radius:24px; box-shadow:none !important; }
@@ -556,7 +556,7 @@ input::placeholder, textarea::placeholder { color:#6e6e73; }
   .fm-page-body:not([data-fm-page='models']) select { border-radius:999px; }
   .fm-page-body:not([data-fm-page='models']) textarea { border-radius:24px; }
   .fm-page-body:not([data-fm-page='models']) [data-slot='button'] { border-radius:999px; }
-  .fm-bottomnav { left:.75rem; right:.75rem; bottom:calc(.625rem + env(safe-area-inset-bottom)); border:1px solid rgb(255 255 255/.08); border-radius:999px; background:rgb(28 28 30/.92); box-shadow:0 16px 40px rgb(0 0 0/.55); padding:4px; }
+  .fm-bottomnav { left:.75rem; right:.75rem; bottom:calc(.625rem + env(safe-area-inset-bottom)); border:1px solid rgb(255 255 255/.08); border-radius:999px; background:#1c1c1e; box-shadow:0 16px 40px rgb(0 0 0/.55); padding:4px; }
   .fm-bottomnav a { border-radius:999px; }
   .fm-bottomnav a[aria-current='page'] { background:#3a3a3c; color:#fff; }
 }
@@ -669,4 +669,20 @@ input::placeholder, textarea::placeholder { color:#6e6e73; }
 @media(min-width:768px){
  .fm-page-body{padding-top:18px}
  .fm-page-body [data-slot='card']{padding-block:16px;gap:12px}
+}
+
+/* fm-noblur 2026-12-15: no backdrop blur anywhere, solid surfaces */
+*,*::before,*::after{backdrop-filter:none!important;-webkit-backdrop-filter:none!important}
+[data-slot=sheet-overlay],[data-slot=dialog-overlay]{background:rgb(0 0 0/.72)!important}
+
+/* fm-topbarsharp 2026-12-15: iOS WebKit sticky topbar rasterized blurry under
+   html overflow-x:hidden (whole row fuzzy, fixed bottomnav sharp).
+   overflow-x:clip does not create a scroll container; mobile topbar fixed
+   like bottomnav; title uses system font, no shadow/filter/transform. */
+html,body{overflow-x:clip!important}
+.fm-topbar{filter:none!important;transform:none!important;opacity:1!important;text-shadow:none!important;will-change:auto!important}
+.fm-topbar .truncate.font-semibold{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Noto Sans SC",sans-serif!important;font-weight:600;letter-spacing:0!important;-webkit-font-smoothing:auto;text-rendering:optimizeLegibility;text-shadow:none!important;filter:none!important;transform:none!important;opacity:1!important}
+@media(max-width:767px){
+ .fm-topbar{position:fixed!important;top:0;left:0;right:0}
+ .fm-main{padding-top:calc(3.75rem + env(safe-area-inset-top))}
 }

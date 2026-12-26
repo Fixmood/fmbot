@@ -183,7 +183,7 @@ def test_migrated_ecosystem_tools_registered(tmp_path: Path):
     forge = SkillForge(tmp_path / "skills", tmp_path / "ws")
     tools = ToolRegistry(cfg, vault, store, forge)
     owner_tools = {s["function"]["name"] for s in tools.openai_schemas(is_owner=True)}
-    for expected in ("humanlike_mode", "qq_like_max", "qzone_publish", "qzone_read", "qzone_interact", "world_where", "world_go", "bili_hot", "bili_search", "douyin_hot", "douyin_inspect", "typing_domain", "memory_save", "forge_skill"):
+    for expected in ("humanlike_mode", "qq_like_max", "qzone_publish", "qzone_read", "qzone_interact", "world_where", "world_go", "bili_hot", "bili_search", "typing_domain", "memory_save", "forge_skill"):
         assert expected in owner_tools, f"missing {expected}"
 
 
@@ -343,6 +343,58 @@ def test_matrix_to_qq_bridge_mirror_and_echo_guard(tmp_path: Path):
     asyncio.run(mx._mirror_to_qq("!moran:example.org", "@owner:example.org", "你好 **Fix哥**", is_hl=False))
     assert sent_qq[0][1]["message"] == "😼 Fixmood：fm hi"
     assert sent_qq[1][1]["message"] == "你好 Fix哥"
+
+    # MX quote reply -> QQ CQ reply (mapped event), fallback quote stripped
+    sent_qq.clear()
+    mx._remember_event_qq("$quoted1", "424242")
+    asyncio.run(mx._relay_owner_to_qq("!moran:example.org", "@owner:example.org", {
+        "type": "m.room.message", "event_id": "$ownq1",
+        "content": {"msgtype": "m.text", "body": "> <@fm:example.org> 旧内容\n\n断开了怎么",
+                    "m.relates_to": {"m.in_reply_to": {"event_id": "$quoted1"}}}}))
+    assert sent_qq[0][1]["message"] == "[CQ:reply,id=424242]😼 Fixmood：断开了怎么"
+    # FM mirror quoting owner event carries QQ reply too
+    sent_qq.clear()
+    asyncio.run(mx._mirror_to_qq("!moran:example.org", "@owner:example.org", "收到", is_hl=False, reply_event_id="$quoted1"))
+    assert sent_qq[0][1]["message"] == "[CQ:reply,id=424242]收到"
+
+    # 映射部署前的旧消息：FM 本体/老大转发不在 QQ 归档里，按正文+发送者+时间窗
+    # 走群历史反查并回填映射
+    import time as _time
+    now = _time.time()
+    history = [
+        {"message_id": 555001, "user_id": 999888777, "time": int(now) + 5,
+         "raw_message": "Fix哥，你是话发一半被截断了"},
+        {"message_id": 555009, "user_id": 999888777, "time": int(now) - 90000,
+         "raw_message": "Fix哥，你是话发一半被截断了"},
+        {"message_id": 555002, "user_id": 999888777, "time": int(now) + 3,
+         "raw_message": "😼 Fixmood：fm test"},
+        {"message_id": 555003, "user_id": 123456, "time": int(now) + 4,
+         "raw_message": "😼 Fixmood：fm test"},
+    ]
+    mx.onebot.send_action_sync = lambda action, params, timeout_s=15.0: (  # type: ignore[attr-defined]
+        {"status": "ok", "data": {"messages": history}} if action == "get_group_msg_history"
+        else {"status": "failed"})
+    events = {
+        "$oldfm": {"sender": "@fm:example.org", "origin_server_ts": int(now * 1000),
+                   "content": {"msgtype": "m.text", "body": "Fix哥，你是话发一半被截断了"}},
+        "$oldowner": {"sender": "@owner:example.org", "origin_server_ts": int(now * 1000),
+                      "content": {"msgtype": "m.text", "body": "fm test"}},
+    }
+    mx._api_sync = lambda method, path, body=None, timeout_s=35.0: events["$" + path.rsplit("%24", 1)[-1]]  # type: ignore[method-assign]
+    # 老大引用 FM 旧消息 -> 转发带真引用，且映射回填
+    sent_qq.clear()
+    asyncio.run(mx._relay_owner_to_qq("!moran:example.org", "@owner:example.org", {
+        "type": "m.room.message", "event_id": "$ownq2",
+        "content": {"msgtype": "m.text", "body": "> <@fm:example.org> Fix哥\n\nfm test",
+                    "m.relates_to": {"m.in_reply_to": {"event_id": "$oldfm"}}}}))
+    assert sent_qq[0][1]["message"] == "[CQ:reply,id=555001]😼 Fixmood：fm test"
+    assert mx._qq_id_for_event("$oldfm") == "555001"
+    # FM mirror 引用老大旧消息（映射未命中）-> 反查老大转发带引用
+    sent_qq.clear()
+    asyncio.run(mx._mirror_to_qq("!moran:example.org", "@owner:example.org", "在呢", is_hl=False,
+                                 reply_event_id="$oldowner"))
+    assert sent_qq[0][1]["message"] == "[CQ:reply,id=555002]在呢"
+    assert mx._qq_id_for_event("$oldowner") == "555002"
 
 
 def test_room_log_passive_capture_and_chat_log_tool(tmp_path: Path):
@@ -688,10 +740,17 @@ def test_gemini_native_personality_and_paragraph_splitting(tmp_path):
     assert "\n\n\n" not in qq_chunks[0]
     assert "# second line inside code" in qq_chunks[0]
 
-    # 3. Extra-long QQ reply (>550 chars) splits into at most 2 clean bubbles
+    # 3. Long QQ reply within QQ limit stays ONE bubble (no mid break at code block)
     long_msg = ("1. 正经干活：" + "这是一些详细说明文本。" * 35) + "\n\n" + ("2. 创作与多媒体：" + "这里继续补充另外的实用功能介绍。" * 35)
     long_chunks = format_qq_reply(long_msg, is_hl=False)
-    assert len(long_chunks) == 2
+    assert len(long_chunks) == 1
+    # 3b. Truly over-limit splits by paragraph without dropping content
+    huge = "\n\n".join(f"第{i}段" + "内容填充。" * 200 for i in range(6))
+    huge_chunks = format_qq_reply(huge, is_hl=False)
+    assert len(huge_chunks) >= 2 and all(len(c) <= 3500 for c in huge_chunks)
+    assert "".join(huge_chunks).replace("\n", "") == huge.replace("\n", "")
+    mx_huge = format_reply(huge, is_hl=False, platform="matrix")
+    assert "".join(mx_huge).replace("\n", "") == huge.replace("\n", "")
 
     # 4. Matrix keeps single Markdown block under 1600 chars
     mx_chunks = format_reply(msg, is_hl=False, platform="matrix")
@@ -1003,7 +1062,12 @@ def test_unaddressed_group_like_and_qzone_retry(tmp_path):
     import asyncio
     from fmbot.config import BotConfig, CredentialVault
     from fmbot.llm import LLMRouter
-    from fmbot.onebot import OneBotClient, _is_pure_like_request
+    from fmbot.onebot import OneBotClient
+    import importlib.util, pathlib
+    _spec = importlib.util.spec_from_file_location(
+        "card_like_main", pathlib.Path(__file__).parent.parent / "plugins/card-like/main.py")
+    _mod = importlib.util.module_from_spec(_spec); _spec.loader.exec_module(_mod)
+    _is_pure_like_request = _mod.is_pure_like_request
     from fmbot.react import ReactEngine
     from fmbot.skill_forge import SkillForge
     from fmbot.store import StateStore
@@ -1049,7 +1113,7 @@ def test_unaddressed_group_like_and_qzone_retry(tmp_path):
     ob._send_reply_chunks = fake_send_chunks  # type: ignore[method-assign]
     evt = {"post_type": "message", "message_type": "group", "group_id": 906230260, "user_id": 1234567, "sender": {"nickname": "路人"}, "raw_message": "赞我", "message": "赞我"}
     ok, txt, _, _ = ob._should_handle(evt)
-    assert ok is True and evt["_fm_like_target"] == "1234567"
+    assert ok is True and evt["_fm_plugin"][0] == "card-like" and evt["_fm_plugin"][1]["target"] == "1234567"
     asyncio.run(ob._dispatch(evt, txt, False, []))
     like_calls = [p for act, p in sent_actions if act == "send_like"]
     assert {p["user_id"] for p in like_calls} == {1234567}
@@ -1141,7 +1205,7 @@ def test_group_card_like_targets(tmp_path, monkeypatch, capsys):
 
     async def send(raw_message, message=None, **context):
         event, accepted, text, is_owner, images = route(raw_message, message, **context)
-        assert accepted and event.get("_fm_like_target"), event
+        assert accepted and event.get("_fm_plugin", (None, {}))[1].get("target"), event
         await client._dispatch(event, text, is_owner, images)
 
     async def exercise():
@@ -1178,13 +1242,13 @@ def test_group_card_like_targets(tmp_path, monkeypatch, capsys):
         await send("[CQ:at,qq=10000] 赞 [CQ:at,qq=30001]", user_id=20003)
         assert likes == previous and "群名片" in replies[-1]
         # 限频窗口过后，无 @ 再次求赞已点满对象也要明确回复，不沉默
-        client._like_notice_at.clear()
+        client.plugins.plugins["card-like"]._notice_at.clear()
         await send("赞 [CQ:at,qq=30001]", user_id=20003)
         assert likes == previous and replies[-1] == "今天已经帮 群名片 点满啦，明天再来～"
         assert callers == ["20001", "20001", "20001", "20002"]
 
         reply_count = len(replies)
-        client._liking.add("30003")
+        client.plugins.plugins["card-like"]._liking.add("30003")
         await send("赞[CQ:at,qq=30003]", text_segments)
         assert likes == previous and len(replies) == reply_count
         # 接口返回 0（已点满/没开陌生人点赞）无 @ 也要回复，不沉默
@@ -1212,16 +1276,16 @@ def test_group_card_like_targets(tmp_path, monkeypatch, capsys):
         "[CQ:at,qq=10000] 赞 [CQ:at,qq=all] [CQ:at,qq=30001]",
     ):
         event, accepted, *_ = route(text)
-        assert not accepted and "_fm_like_target" not in event, text
+        assert not accepted and "_fm_plugin" not in event, text
     event, accepted, *_ = route("赞 [CQ:at,qq=30001]", group_id=90002)
-    assert not accepted and "_fm_like_target" not in event
+    assert not accepted and "_fm_plugin" not in event
 
     for qq in ("", "30002"):
         segments = [{"type": "at", "data": {"qq": qq}}]
         event, accepted, *_ = route("赞[CQ:at,qq=30001]", segments)
-        assert accepted and event["_fm_like_target"] == (qq or "30001")
+        assert accepted and event["_fm_plugin"][1]["target"] == (qq or "30001")
     event, accepted, *_ = route("赞[CQ:at,qq=30001]", [{"type": "at", "data": {"qq": "all"}}])
-    assert not accepted and "_fm_like_target" not in event
+    assert not accepted and "_fm_plugin" not in event
 
     asyncio.run(exercise())
     logged = capsys.readouterr().out.splitlines()
@@ -1275,7 +1339,7 @@ def test_owner_unaddressed_like_failure_replies_and_batch_fallback(tmp_path):
            "user_id": 2822751355, "sender": {"nickname": "Fixmood"},
            "raw_message": "赞我", "message": "赞我"}
     ok, txt, is_owner, _ = ob._should_handle(evt)
-    assert ok is True and is_owner is True and evt["_fm_like_target"] == "2822751355"
+    assert ok is True and is_owner is True and evt["_fm_plugin"][1]["target"] == "2822751355"
     asyncio.run(ob._dispatch(evt, txt, is_owner, []))
     like_calls = [p for act, p in calls if act == "send_like"]
     assert like_calls[0]["times"] == 10  # batch tried first
@@ -1380,7 +1444,7 @@ def test_group_typing_quick_commands(tmp_path, monkeypatch):
     assert not client._should_handle(event("今天打了 555"))[0]
     asyncio.run(exercise())
     assert replies == [
-        "[FM/AI赛文·普] 《题目》 [字数4]\n赛文正文\n-----第555段 2026-12-10-FM赛文",
+        "[FM/AI赛文·普] 《题目》 [字数4]\n赛文正文\n-----第555段 2026-12-10-FM发文",
         "库文正文", "库文正文", "单次发文最多 1400 字。", "本群未开启文库发文。",
     ]
     identity = {"platform": "qq", "chat_id": "90001", "requester_id": "20001", "requester_name": "群名片", "query": ""}
@@ -1400,10 +1464,15 @@ def test_group_typing_quick_commands(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize(("text", "action", "query"), [
     ("fm jb", "rank_table_image", "100000"),
+    ("fm jbs", "rank_table_image", "100000"),
     ("fm jsb", "rank_table_image", "99999"),
     ("FM HB", "rank_table_image", "HB"),
-    ("虎杯前三", "rank_table_image", "HB"),
-    ("谁最快", "rank_table_image", "999"),
+    ("fm 555", "rank_table_image", "555"),
+    ("fm cj", "rank_table_image", "555"),
+    ("555 cj", "rank_table_image", "555"),
+    ("fm 555cj", "rank_table_image", "555"),
+    ("fm 555 cj", "rank_table_image", "555"),
+    ("fm sb", "double_ranks", None),
     ("全部排行榜", "all_ranks", None),
     ("成绩曲线", "contest_chart_image", "all"),
     ("FM 我的近2周虎杯成绩走势", "contest_chart_image", "HB"),
@@ -1427,7 +1496,38 @@ def test_typing_shortcut_parameters_and_false_matches():
     assert typing_quick_command("中500")["order"] == "乱"
     assert "error" in typing_quick_command("前50099999")
     assert typing_quick_command("FM 我的近2周虎杯成绩走势")["days"] == 14
-    for text in ("停", "jb", "今天打了555", "FM 为什么我的成绩曲线不对", "FM 明天的成绩曲线"):
+    assert typing_quick_command("555") == {"action": "ai_contest_text"}
+    for text, query in (("fm 555成绩曲线", "555"), ("fm 虎杯成绩曲线", "HB"), ("fm 锦标赛成绩曲线", "100000"), ("成绩曲线", "all")):
+        chart = typing_quick_command(text)
+        assert chart["query"] == query and chart["self"] is True and "user" not in chart
+        assert chart["days"] == 0  # 默认全部历史
+    for text, query, days in (("fm 555成绩曲线 7", "555", 7), ("fm 555成绩曲线30", "555", 30),
+                              ("fm 虎杯成绩曲线 7天", "HB", 7), ("锦标赛成绩曲线 90", "100000", 90),
+                              ("成绩曲线 14", "all", 14)):
+        chart = typing_quick_command(text)
+        assert chart["query"] == query and chart["days"] == days and chart["self"] is True
+    assert typing_quick_command("FM 「南山」的虎杯成绩曲线")["self"] is False
+    named = typing_quick_command("FM 「南山」的虎杯成绩曲线 7")
+    assert named["self"] is False and named["days"] == 7
+    # 查别人：名字在前 / 名字在后 / QQ 号 / @某人，天数都在最后
+    for text, query, user, days in (
+        ("fm leaf的555成绩曲线", "555", "leaf", 0),
+        ("fm leaf的555成绩曲线 7", "555", "leaf", 7),
+        ("fm leaf的虎杯成绩曲线 30", "HB", "leaf", 30),
+        ("fm leaf的锦标赛成绩曲线", "100000", "leaf", 0),
+        ("fm leaf的成绩曲线 14", "all", "leaf", 14),
+        ("fm 虎杯成绩曲线 leaf", "HB", "leaf", 0),
+        ("fm 虎杯成绩曲线 leaf 7", "HB", "leaf", 7),
+        ("fm 555成绩曲线 123456", "555", "123456", 0),
+        ("fm 555成绩曲线 123456 7", "555", "123456", 7),
+    ):
+        chart = typing_quick_command(text)
+        assert chart["query"] == query and chart["user"] == user
+        assert chart["days"] == days and chart["self"] is False
+    mentioned = typing_quick_command("fm 555成绩曲线 7", addressed=True, mention_user_id="123456")
+    assert mentioned["user"] == "123456" and mentioned["days"] == 7 and mentioned["self"] is False
+    assert typing_quick_command("leaf的555成绩曲线") is None  # 没喊 FM 不触发
+    for text in ("停", "jb", "jbs", "cj", "sb", "今天打了555", "虎杯前三", "锦标赛前十", "极速杯排行榜", "虎杯谁最快", "谁最快", "FM 为什么我的成绩曲线不对", "FM 明天的成绩曲线"):
         assert typing_quick_command(text) is None
 
 
@@ -1478,10 +1578,30 @@ def test_typing_score_quick_continues_and_sends_555_feedback(tmp_path, monkeypat
     assert accepted
     asyncio.run(client._dispatch(event, text, owner, imgs))
     paths = [path for path, _ in calls if not path.startswith("/group-capability")]
-    # Archive and score now run concurrently; ack still follows the score.
-    assert sorted(paths) == ["/events/message", "/library/session/score", "/library/session/sent"]
-    assert paths.index("/library/session/sent") > paths.index("/library/session/score")
+    # 555 is a contest segment: archive + 555 rank image, no auto-continue.
+    assert paths == ["/events/message"]
     assert len(media) == 1 and media[0][0] == "send_group_msg"
+
+    # Regular library segment still archives + continues session concurrently.
+    calls.clear()
+    norm_event = {"post_type": "message", "message_type": "group", "message_id": 44, "group_id": 90001,
+                  "user_id": 20001, "raw_message": "第12段\n速度 120 字数 250"}
+    acc2, txt2, own2, img2 = client._should_handle(norm_event)
+    assert acc2
+    monkeypatch.setattr(tools_module, "_http_json", lambda url, body=None, **_: (
+        calls.append((url.removeprefix(cfg.domain_url), body)),
+        {"score_archived": True} if url.endswith("/events/message") else (
+            {"status": "segment", "message": "下一段", "session_id": "session"} if url.endswith("/library/session/score") else {"status": "ok"} if url.endswith("/library/session/sent") else {"enabled": True}
+        ),
+    )[1])
+    async def send_norm(action, params):
+        assert action == "send_group_msg" and params["message"] == "下一段"
+        return {"status": "ok", "data": {"message_id": 45}}
+    monkeypatch.setattr(client, "send_action", send_norm)
+    asyncio.run(client._dispatch(norm_event, txt2, own2, img2))
+    paths2 = [path for path, _ in calls if not path.startswith("/group-capability")]
+    assert sorted(paths2) == ["/events/message", "/library/session/score", "/library/session/sent"]
+    assert paths2.index("/library/session/sent") > paths2.index("/library/session/score")
 
 
 def test_matrix_typing_shortcuts_delivery_and_recall(tmp_path, monkeypatch):
@@ -1580,9 +1700,9 @@ def test_intent_tool_selection_and_blank_codex_model(tmp_path):
     assert select_tool_schemas("你好呀！", schemas) == []
     image_tools = {schema["function"]["name"] for schema in select_tool_schemas("你好", schemas, has_images=True)}
     assert "tool_enable" in image_tools and "ai_draw" not in image_tools
-    selected = select_tool_schemas("帮我查虎杯赛文和抖音", schemas)
+    selected = select_tool_schemas("帮我查虎杯赛文和B站", schemas)
     names = {schema["function"]["name"] for schema in selected}
-    assert {"typing_domain", "douyin_inspect"} <= names
+    assert {"typing_domain", "bili_search"} <= names
     assert "ai_draw" not in names and "code_exec" not in names
     plain = {schema["function"]["name"] for schema in select_tool_schemas("秋天适合吃什么", schemas)}
     assert "tool_enable" in plain and "ai_draw" not in plain and len(plain) < len(schemas)
@@ -1644,6 +1764,29 @@ def test_all_typing_ranks_and_text_fallback():
                                     {"chat_id": "90"}, send)
         assert requests[-1] == {"action": "contest_top", "query": "HB", "limit": 3}
         assert replies == ["虎杯前三"]
+        seen = []
+        def double_execute(tool, args, ctx):
+            seen.append((args["action"], args["query"]))
+            return {"ok": args["query"] == "100000" and args["action"] == "rank_table_image"}
+        replies.clear()
+        await dispatch_typing_quick(SimpleNamespace(execute=double_execute), {"action": "double_ranks"}, {"chat_id": "90"}, send)
+        assert seen == [("rank_table_image", "HB"), ("contest_top", "HB"), ("rank_table_image", "100000")]
+        assert replies == ["虎杯排行榜发送失败，请稍后再试。"]
+        chart_seen = []
+        def chart_execute(tool, args, ctx):
+            chart_seen.append(dict(args))
+            return {"ok": False, "not_found": True}
+        for query, expected_user in (("555", "101"), ("HB", "群友"), ("100000", "群友")):
+            replies.clear()
+            await dispatch_typing_quick(SimpleNamespace(execute=chart_execute),
+                {"action": "contest_chart_image", "query": query, "mode": "trend", "self": True, "days": 0},
+                {"chat_id": "90", "sender_id": "101", "sender_name": "群友"}, send)
+            assert chart_seen[-1]["user"] == expected_user and "全部历史" in replies[-1]
+        replies.clear()
+        await dispatch_typing_quick(SimpleNamespace(execute=chart_execute),
+            {"action": "contest_chart_image", "query": "555", "mode": "trend", "self": True, "days": 7},
+            {"chat_id": "90", "sender_id": "101", "sender_name": "群友"}, send)
+        assert "近7天" in replies[-1]
 
     asyncio.run(exercise())
 
@@ -1681,3 +1824,339 @@ def test_bridged_qq_message_captured_in_mx_log_but_not_handled(tmp_path: Path):
     # Global search must not double-count the bridged copy
     assert store.search_room_logs(keyword="群里刚聊了什么", conv_key="all")["total"] == 0
     assert store.search_room_logs(keyword="群里刚聊了什么", conv_key="mx_room_!moran:example.org")["total"] == 1
+
+
+def test_qq_to_mx_self_bridge_relay(tmp_path: Path):
+    from fmbot.matrix import MatrixClient
+    cfg = BotConfig(bot_qq="999888777", matrix_enabled=True,
+                    matrix_bot_id="@fm:matrix.fcxxz.com",
+                    matrix_homeserver="https://matrix.fcxxz.com",
+                    matrix_superusers=["@owner:matrix.fcxxz.com"],
+                    matrix_active_rooms=["!yYDaMFzBUVAVayzPcb:matrix.fcxxz.com"],
+                    matrix_direct_rooms=["!yYDaMFzBUVAVayzPcb:matrix.fcxxz.com"])
+    vault = CredentialVault()
+    store = StateStore(tmp_path / "mxq2.db")
+    forge = SkillForge(tmp_path / "skills", tmp_path / "ws")
+    tools = ToolRegistry(cfg, vault, store, forge)
+    react = ReactEngine(cfg, vault, store, None, tools)  # type: ignore[arg-type]
+    mx = MatrixClient(cfg, vault, react, onebot=None)
+    # bridge merged, direct removed
+    assert cfg.matrix_qq_bridges["!yYDaMFzBUVAVayzPcb:matrix.fcxxz.com"] == "158408350"
+    assert cfg.matrix_direct_rooms == []
+    sent = []
+    mx.send_text_sync = lambda room, text, reply_to="", markdown=True: sent.append((room, text, reply_to)) or {"event_id": "$relayed1"}  # type: ignore[method-assign]
+    mx._remember_event_qq("$quotedmx", "777001")
+    mx.relay_qq_to_mx("!yYDaMFzBUVAVayzPcb:matrix.fcxxz.com", "123456", "群友甲", "你好", [], "777001", "777002")
+    assert sent == [("!yYDaMFzBUVAVayzPcb:matrix.fcxxz.com", "群友甲：你好", "$quotedmx")]
+    # relayed event mapped both ways for later MX quote reply
+    assert mx._qq_id_for_event("$relayed1") == "777002"
+    assert store.get_kv("qq_mx_msg:777002", "") == "$relayed1"
+
+
+def test_forward_log_archive_at_prefix_and_inspect_chat_image(tmp_path: Path, monkeypatch):
+    import asyncio
+    import base64
+    import sqlite3
+    from fmbot import onebot
+    from fmbot.config import BotConfig, CredentialVault
+    from fmbot.media_bridge import archive_image
+    from fmbot.react import ReactEngine, select_tool_schemas
+    from fmbot.skill_forge import SkillForge
+    from fmbot.store import StateStore
+    from fmbot.tools import ToolRegistry
+
+    legacy_db = tmp_path / "legacy.sqlite3"
+    with sqlite3.connect(legacy_db) as conn:
+        conn.execute(
+            "CREATE TABLE media_files ("
+            "file_id TEXT PRIMARY KEY, digest TEXT, mime_type TEXT, path TEXT, "
+            "size_bytes INTEGER, created_at_unix INTEGER, last_used_at_unix INTEGER)"
+        )
+    media_root = tmp_path / "media_root"
+    cfg = BotConfig(
+        bot_qq="3471095459",
+        owner_ids=["2822751355"],
+        active_groups=["819641961"],
+        active_users=["2822751355"],
+        group_gate_enabled=False,
+        legacy_db_path=str(legacy_db),
+        legacy_media_root=str(media_root),
+        memory_dir=str(tmp_path / "mem"),
+        domain_url="http://127.0.0.1:9",
+    )
+    vault = CredentialVault()
+    store = StateStore(tmp_path / "fmbot.db")
+    tools = ToolRegistry(cfg, vault, store, SkillForge(tmp_path / "sk", tmp_path / "ws"))
+
+    vision_calls = []
+
+    class FakeVisionLLM:
+        def chat(self, messages, tools=None, tier="smart", timeout_s=60.0, profile=None):
+            vision_calls.append({"messages": messages, "tier": tier})
+            return {"ok": True, "provider": "mock:vision", "content": "图里写着：测试文字123"}
+
+    llm = FakeVisionLLM()
+    react = ReactEngine(cfg, vault, store, llm, tools)
+    ob = onebot.OneBotClient(cfg, vault, react)
+    monkeypatch.setattr(onebot, "report_domain_event", lambda *args, **kwargs: None)
+
+    # 1. Pure forward message gets logged and expanded into room_logs
+    fwd_evt = {
+        "post_type": "message",
+        "message_type": "group",
+        "group_id": 819641961,
+        "user_id": 3023825202,
+        "message_id": 1001,
+        "sender": {"card": "活性黄铜"},
+        "message": [{"type": "forward", "data": {"id": "fwd_123"}}],
+        "raw_message": "[CQ:forward,id=fwd_123]",
+    }
+    handled, _, _, _ = ob._should_handle(fwd_evt)
+    assert handled is False
+    logs = store.recent_room_logs("qq_group_819641961", limit=10)
+    assert len(logs) == 1 and "[转发消息]" in logs[0]["content"]
+    lid_fwd = logs[0]["id"]
+
+    async def fake_send_action(action, params, timeout_s=8.0):
+        assert action == "get_forward_msg"
+        return {
+            "status": "ok",
+            "data": {
+                "messages": [
+                    {"sender": {"nickname": "nanako"}, "content": "发给你的常用模型"},
+                    {"sender": {"nickname": "Fore"}, "content": "看到了"},
+                ]
+            },
+        }
+
+    monkeypatch.setattr(ob, "send_action", fake_send_action)
+    asyncio.run(ob._archive_forward_log(lid_fwd, "fwd_123"))
+    updated = store.get_room_log(lid_fwd)
+    assert updated is not None and "发给你的常用模型" in updated["content"]
+
+    # 2. fm@someone and reply+@FM both trigger correctly
+    at_evt = {
+        "post_type": "message",
+        "message_type": "group",
+        "group_id": 819641961,
+        "user_id": 1677972550,
+        "message_id": 1002,
+        "sender": {"card": "Fore"},
+        "message": "fm[CQ:at,qq=3023825202] 他说的什么",
+        "raw_message": "fm[CQ:at,qq=3023825202] 他说的什么",
+    }
+    ok1, body1, _, _ = ob._should_handle(at_evt)
+    assert ok1 is True and body1 == "他说的什么"
+
+    reply_only_evt = {
+        "post_type": "message",
+        "message_type": "group",
+        "group_id": 819641961,
+        "user_id": 1677972550,
+        "message_id": 1003,
+        "sender": {"card": "Fore"},
+        "message": [
+            {"type": "reply", "data": {"id": "1001"}},
+            {"type": "at", "data": {"qq": "3471095459"}},
+        ],
+        "raw_message": "[CQ:reply,id=1001][CQ:at,qq=3471095459]",
+    }
+    ok2, body2, _, _ = ob._should_handle(reply_only_evt)
+    assert ok2 is True and body2 == "请看一下我引用的这条消息"
+
+    # 3. Archived image shows log_id in chat_log / chat_search and inspect_chat_image reads it
+    png_1x1 = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    )
+    ref = archive_image(cfg, png_1x1)
+    assert ref.startswith("media:fm_archive_")
+    img_lid = store.add_room_log("qq_group_819641961", "3023825202", "活性黄铜", "[图片]", image_urls=[ref])
+    assert img_lid is not None
+
+    cl_res = tools.execute("chat_log", {"limit": 10}, ctx={"is_owner": False, "conv_key": "qq_group_819641961"})
+    assert any(f"[可查历史图 log_id={img_lid}, 共1张]" in ln for ln in cl_res["lines"])
+    cs_res = tools.execute("chat_search", {"keyword": "图片"}, ctx={"is_owner": False, "conv_key": "qq_group_819641961"})
+    assert any(f"[可查历史图 log_id={img_lid}, 共1张]" in ln for ln in cs_res["lines"])
+
+    # Context tool schema always includes inspect_chat_image
+    selected_names = {s["function"]["name"] for s in select_tool_schemas("刚才群里那张图写的啥", tools.openai_schemas(is_owner=False))}
+    assert "inspect_chat_image" in selected_names
+
+    # Non-owner from another group is denied
+    deny = tools.execute("inspect_chat_image", {"log_id": img_lid}, ctx={"is_owner": False, "conv_key": "qq_group_999999"})
+    assert deny["ok"] is False and "无权" in deny["error"]
+
+    # Same group member succeeds and invokes tier="vision"
+    ok_res = tools.execute("inspect_chat_image", {"log_id": img_lid, "question": "图中文字"}, ctx={"is_owner": False, "conv_key": "qq_group_819641961"})
+    assert ok_res["ok"] is True and ok_res["image_count"] == 1 and "测试文字123" in ok_res["description"]
+    assert vision_calls and vision_calls[0]["tier"] == "vision"
+    parts = vision_calls[0]["messages"][0]["content"]
+    assert any(isinstance(pt, dict) and pt.get("type") == "image_url" for pt in parts)
+
+
+def test_web_browse_fast_http_image_archive_fallback_and_wide_chat_log(tmp_path: Path, monkeypatch):
+    import asyncio
+    import base64
+    import time
+    from fmbot import onebot as onebot_mod
+    from fmbot import sandbox as sandbox_mod
+    from fmbot.config import BotConfig, CredentialVault
+    from fmbot.media_bridge import archive_image
+    from fmbot.onebot import OneBotClient
+    from fmbot.skill_forge import SkillForge
+    from fmbot.store import StateStore
+    from fmbot.tools import ToolRegistry
+
+    # 1. browse_url_sandbox fast HTTP path returns without launching Playwright
+    class _FakeResp:
+        def __init__(self, body: bytes):
+            self._body = body
+
+        def read(self, _n: int = -1) -> bytes:
+            return self._body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+    sample_html = (
+        "<html><head><title>Fast Page &amp; Title</title></head>"
+        "<body><script>var secret=1;</script><p>"
+        + ("这是一段足够长的静态网页正文内容用于验证HTTP直抓无需拉起浏览器。" * 12)
+        + "</p></body></html>"
+    ).encode("utf-8")
+
+    monkeypatch.setattr("urllib.request.urlopen", lambda _req, timeout=7.0: _FakeResp(sample_html))
+    monkeypatch.setattr(
+        sandbox_mod.subprocess,
+        "run",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("Playwright should not run for static HTML")),
+    )
+    bres = sandbox_mod.browse_url_sandbox("https://example.com/article", tmp_path, timeout_s=10)
+    assert bres["ok"] is True and bres["via"] == "http"
+    assert bres["title"] == "Fast Page & Title"
+    assert "secret=1" not in bres["text"] and "HTTP直抓" in bres["text"]
+
+    # 2. _download_image_data_uri reads media:fm_archive_* directly from disk
+    legacy_root = tmp_path / "legacy"
+    legacy_root.mkdir(parents=True, exist_ok=True)
+    legacy_db = legacy_root / "cosmobot.sqlite3"
+    import sqlite3
+    with sqlite3.connect(legacy_db) as conn:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS media_files "
+            "(file_id TEXT PRIMARY KEY, digest TEXT, mime_type TEXT, path TEXT, size_bytes INTEGER, created_at_unix INTEGER, last_used_at_unix INTEGER)"
+        )
+    cfg = BotConfig(legacy_db_path=str(legacy_db), legacy_media_root=str(legacy_root))
+    png_bytes = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="
+    )
+    ref = archive_image(cfg, png_bytes)
+    assert ref.startswith("media:fm_archive_")
+    uri = onebot_mod._download_image_data_uri(ref, cfg)
+    assert uri and uri.startswith("data:image/png;base64,")
+
+    # 3. _fetch_quoted_context falls back to room_log_image_refs when get_msg lacks URL
+    store = StateStore(tmp_path / "fmbot.db")
+    q_ts = time.time() - 120
+    lid = store.add_room_log("qq_group_123", "10001", "群友甲", "[图片]", image_urls=["https://expired.invalid/a.png"], created_at=q_ts)
+    store.set_room_log_images(lid, [ref])
+
+    class _DummyReact:
+        def __init__(self, s):
+            self.store = s
+
+    ob = OneBotClient(cfg, CredentialVault(), _DummyReact(store))
+
+    async def _fake_action(action: str, params: dict, timeout_s: float = 5.0):
+        if action == "get_msg":
+            return {
+                "status": "ok",
+                "data": {
+                    "time": int(q_ts),
+                    "sender": {"user_id": 10001, "nickname": "群友甲"},
+                    "message": [{"type": "image", "data": {"file": "missing.png"}}],
+                    "raw_message": "[CQ:image,file=missing.png]",
+                },
+            }
+        return {"status": "failed", "data": {}}
+
+    ob.send_action = _fake_action
+    ctx_line, q_imgs = asyncio.run(ob._fetch_quoted_context("77777", conv_key="qq_group_123"))
+    assert ref in q_imgs and "原图未能取回" not in ctx_line
+
+    # 4. chat_log supports since_sender="me" & wide limit without truncation
+    now = time.time()
+    store.add_room_log("qq_group_456", "2822751355", "Fix", "我准备睡了", created_at=now - 10800)
+    for i in range(130):
+        store.add_room_log("qq_group_456", "20002", "群友乙", f"第{i}条夜聊", created_at=now - 10000 + i * 50)
+    store.add_room_log("qq_group_456", "2822751355", "Fix", "从我上次冒泡到现在聊了啥", created_at=now - 5)
+
+    tools = ToolRegistry(cfg, CredentialVault(), store, SkillForge(tmp_path / "skills", tmp_path / "ws"))
+    res = tools.execute("chat_log", {"since_sender": "me"}, ctx={"conv_key": "qq_group_456", "sender_id": "2822751355", "sender_name": "Fix"})
+    assert res["ok"] is True
+    assert res["since_sender_found"] is True
+    assert res["count"] >= 131
+    assert any("第0条夜聊" in ln for ln in res["lines"])
+    assert any("第129条夜聊" in ln for ln in res["lines"])
+
+    # Pagination via before_ts & hours
+    page = tools.execute("chat_log", {"hours": 5, "limit": 50}, ctx={"conv_key": "qq_group_456"})
+    assert page["ok"] is True and page["count"] == 50 and page["truncated"] is True
+    older = tools.execute("chat_log", {"hours": 5, "limit": 50, "before_ts": page["earliest_ts"]}, ctx={"conv_key": "qq_group_456"})
+    assert older["ok"] is True and older["count"] == 50 and older["latest_ts"] < page["earliest_ts"]
+
+
+def test_speed_opts_web_search_resident_and_fast_tier(tmp_path: Path):
+    from fmbot.config import BotConfig, CredentialVault
+    from fmbot.llm import LLMRouter
+    from fmbot.react import select_tool_schemas
+    from fmbot.skill_forge import SkillForge
+    from fmbot.store import StateStore
+    from fmbot.tools import ToolRegistry
+
+    cfg = BotConfig(agy_model="gemini-4-hydrogen-medium")
+    router = LLMRouter(cfg, CredentialVault())
+    agy_fast = next(row[3] for row in router._provider_chain("fast") if row[0] == "agy")
+    agy_smart = next(row[3] for row in router._provider_chain("smart") if row[0] == "agy")
+    assert agy_fast == "gemini-4-hydrogen-low"
+    assert agy_smart == "gemini-4-hydrogen-medium"
+
+    store = StateStore(tmp_path / "fmbot.db")
+    tools = ToolRegistry(cfg, CredentialVault(), store, SkillForge(tmp_path / "skills", tmp_path / "ws"))
+    schemas = tools.openai_schemas(is_owner=False)
+    assert select_tool_schemas("你好呀！", schemas) == []
+    casual_q = {s["function"]["name"] for s in select_tool_schemas("金陵体育是啥", schemas)}
+    assert "web_search" in casual_q
+
+
+def test_agent_capability_card_and_tool_recovery_hint(tmp_path: Path):
+    from fmbot.admin_awareness import capability_card_block
+    from fmbot.config import BotConfig, CredentialVault
+    from fmbot.llm import LLMRouter
+    from fmbot.react import ReactEngine
+    from fmbot.skill_forge import SkillForge
+    from fmbot.store import StateStore
+    from fmbot.tools import ToolRegistry
+
+    card = capability_card_block("/opt/fmbot/plugins", ttl=0.0)
+    assert "FM 实时能力卡" in card
+    assert "999" in card and "梦幻打字阁" in card and "bili" not in card.lower() or "B站" in card
+
+    cfg = BotConfig()
+    vault = CredentialVault()
+    store = StateStore(tmp_path / "fmbot.db")
+    tools = ToolRegistry(cfg, vault, store, SkillForge(tmp_path / "skills", tmp_path / "ws"))
+    engine = ReactEngine(cfg, vault, store, LLMRouter(cfg, vault), tools)
+    sys_prompt = engine._build_system_prompt(True, "group", "776227233", "2822751355", "你好", False, conv_key="qq_group_776227233")
+    assert "FM 实时能力卡" in sys_prompt
+
+    # Raw tool return stays clean; LLM-facing enrichment adds recovery_hint
+    from fmbot.react import _enrich_tool_result_for_llm
+    tools.register("boom_test", "always fails", {"type": "object", "properties": {}}, lambda _a, _c: {"ok": False, "error": "request timed out"})
+    res = tools.execute("boom_test", {}, ctx={"is_owner": True})
+    assert res == {"ok": False, "error": "request timed out"}
+    enriched = _enrich_tool_result_for_llm(res)
+    assert enriched["ok"] is False and "recovery_hint" in enriched and "超时" in enriched["recovery_hint"]

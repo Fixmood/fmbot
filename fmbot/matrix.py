@@ -15,7 +15,9 @@ from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-from .chat_commands import chat_command, dispatch_chat_command, halt_task, registered_trigger, repeat_text, room_online, task_halt, progress_request, task_progress
+from .chat_commands import chat_command, dispatch_chat_command, halt_task, registered_trigger, room_online, task_halt, progress_request, task_progress
+from .plugin_api import MessageEvent
+from .plugin_context import shared_plugin_host
 from .behavior_admin import behavior_block_reason
 from .chat_control import decode_huma, deletion_match, fix_codes, guarded_bot, huma_annotation
 from .config import BotConfig, CredentialVault
@@ -118,6 +120,14 @@ def markdown_to_matrix_html(text: str) -> str:
 class MatrixClient:
     def __init__(self, cfg: BotConfig, vault: CredentialVault, react: ReactEngine, onebot=None):
         self.cfg = cfg
+        # FM测试群桥接：MX 房间(自有 homeserver, 无外部傀儡桥) <-> QQ FM测试群。
+        # runtime/config.json 为 root 所有，映射在此合并进共享 cfg，
+        # onebot 侧读同一 cfg 对象；QQ->MX 走 relay_qq_to_mx 自有中继。
+        # 该房间不再是 direct 私聊，改群语义（@fm/喊 fm 才回复，老大消息照常转发 QQ）。
+        _test_room = "!yYDaMFzBUVAVayzPcb:matrix.fcxxz.com"
+        if _test_room in (cfg.matrix_active_rooms or []):
+            cfg.matrix_qq_bridges = {**(cfg.matrix_qq_bridges or {}), _test_room: "158408350"}
+            cfg.matrix_direct_rooms = [r for r in (cfg.matrix_direct_rooms or []) if r != _test_room]
         self.vault = vault
         self.react = react
         self.onebot = onebot
@@ -130,7 +140,9 @@ class MatrixClient:
         self._qq_profiles_mtime: float = 0.0
         self._event_images: dict[str, str] = {}
         self._event_texts: dict[str, tuple[str, str]] = {}
+        self._event_qq_ids: dict[str, str] = {}
         self._start_ms = int(time.time() * 1000)
+        self.plugins = shared_plugin_host(cfg, react)
 
     def _base_url(self) -> str:
         return (self.cfg.matrix_homeserver or "").rstrip("/")
@@ -371,6 +383,200 @@ class MatrixClient:
             return self._member_names[s]
         return s.lstrip("@").split(":", 1)[0]
 
+
+    # ---- MX event <-> QQ message_id mapping (for quote replies) ----
+    def _remember_event_qq(self, event_id: str, qq_message_id) -> None:
+        eid = str(event_id or "").strip()
+        qid = str(qq_message_id or "").strip()
+        if not eid or not re.fullmatch(r"-?\d+", qid):
+            return
+        self._event_qq_ids[eid] = qid
+        if len(self._event_qq_ids) > 1024:
+            self._event_qq_ids.pop(next(iter(self._event_qq_ids)), None)
+        try:
+            self.react.store.set_kv(f"mx_qq_msg:{eid}", qid)
+            self.react.store.set_kv(f"qq_mx_msg:{qid}", eid)
+        except Exception:
+            pass
+
+    def _qq_id_for_event(self, event_id: str) -> str:
+        eid = str(event_id or "").strip()
+        if not eid:
+            return ""
+        qid = self._event_qq_ids.get(eid, "")
+        if not qid:
+            try:
+                qid = str(self.react.store.get_kv(f"mx_qq_msg:{eid}", "") or "").strip()
+            except Exception:
+                qid = ""
+            if qid:
+                self._event_qq_ids[eid] = qid
+        return qid if re.fullmatch(r"-?\d+", qid or "") else ""
+
+    @staticmethod
+    def _norm_for_match(text: str) -> str:
+        t = re.sub(r"\[CQ:[^\]]*\]", "", str(text or ""))
+        t = t.replace("&#91;", "[").replace("&#93;", "]").replace("&amp;", "&")
+        t = re.sub(r"\[([^\]]+)\]\(https?://[^)]+\)", r"\1", t)
+        t = t.replace("**", "").replace("__", "")
+        return re.sub(r"\s+", "", t).strip()
+
+    @staticmethod
+    def _strip_quote_fallback(body: str) -> str:
+        lines = str(body or "").split("\n")
+        while lines and lines[0].startswith("> "):
+            lines.pop(0)
+        return "\n".join(lines).strip() or str(body or "")
+
+    def _qq_candidates(self, sender: str, body: str) -> tuple[set[str], list[str]]:
+        """MX 发送者 -> QQ 侧可能的发送者 id 集合 + QQ 正文形态。
+
+        傀儡 @qq_<id> 对应本人 QQ；FM 本体在 QQ 是 bot_qq 镜像；
+        老大 MX 原生消息由 FM 以 bot_qq 转发，带「😼 Fixmood：」前缀。
+        """
+        s = (sender or "").strip()
+        plain = self._strip_quote_fallback(body)
+        m = re.match(r"^@qq_(\d+):", s)
+        if m:
+            return {m.group(1)}, [plain]
+        bot_id = (self.cfg.matrix_bot_id or self.cfg.matrix_user or "").strip()
+        if s and bot_id and s == bot_id:
+            return ({str(self.cfg.bot_qq)} if self.cfg.bot_qq else set()), [plain]
+        if self._is_owner_sender(s):
+            ids = {str(self.cfg.bot_qq)} if self.cfg.bot_qq else set()
+            ids.update(str(x) for x in (self.cfg.owner_ids or []) if str(x).strip())
+            return ids, [f"😼 Fixmood：{plain}", plain]
+        return set(), [plain]
+
+    def _match_score(self, have: str, wants: list[str]) -> int:
+        """0 不匹配，1 前缀匹配（分片），2 全等。"""
+        if not have:
+            return 0
+        best = 0
+        for want in wants:
+            if not want:
+                continue
+            if have == want:
+                return 2
+            if len(want) >= 4 and (have.startswith(want[:80]) or want.startswith(have[:80])):
+                best = max(best, 1)
+        return best
+
+    def _find_qq_message_id(self, room_id: str, sender: str, body: str, event_ts: float = 0.0) -> str:
+        """映射未命中时按发送者+正文+时间窗反查 QQ message_id。
+
+        先查 QQ 群归档（傀儡/群友消息）；FM 镜像与老大转发是 bot 自发，
+        OneBot 不回声、不进归档，再走 get_group_msg_history 查真实群历史。
+        """
+        gid = str((self.cfg.matrix_qq_bridges or {}).get(room_id) or "").strip()
+        if not gid.isdigit():
+            return ""
+        cand_ids, variants = self._qq_candidates(sender, body)
+        wants = [self._norm_for_match(v) for v in variants]
+        wants = [w for w in wants if w]
+        if not cand_ids or not wants:
+            return ""
+        # QQ 对应消息与 MX 事件相隔通常几秒到几分钟；窗口放宽到 ±6 小时，
+        # 同正文多条时取时间最接近的一条，避免引错旧消息。
+        window = 6 * 3600.0
+
+        def pick(rows: list[dict]) -> str:
+            best: tuple[int, float, str] | None = None
+            for row in rows:
+                if str(row.get("sender_id") or "") not in cand_ids:
+                    continue
+                mid = str(row.get("message_id") or "").strip()
+                if not re.fullmatch(r"-?\d+", mid):
+                    continue
+                score = self._match_score(self._norm_for_match(str(row.get("content") or "")), wants)
+                if not score:
+                    continue
+                ts = float(row.get("created_at") or 0)
+                dt = abs(ts - event_ts) if event_ts and ts else 0.0
+                if event_ts and ts and dt > window:
+                    continue
+                key = (score, -dt, mid)
+                if best is None or key > best:
+                    best = key
+            return best[2] if best else ""
+
+        try:
+            rows = self.react.store.recent_room_logs(f"qq_group_{gid}", limit=1000) or []
+        except Exception:
+            rows = []
+        qid = pick([r for r in rows if isinstance(r, dict)])
+        if qid:
+            return qid
+        return self._find_qq_message_id_history(gid, cand_ids, wants, event_ts, window, pick)
+
+    def _find_qq_message_id_history(self, gid: str, cand_ids: set[str], wants: list[str],
+                                    event_ts: float, window: float, pick) -> str:
+        sync = getattr(self.onebot, "send_action_sync", None)
+        if not callable(sync):
+            return ""
+        try:
+            r = sync("get_group_msg_history", {"group_id": int(gid), "count": 100}, timeout_s=8.0)
+        except Exception as exc:
+            print(f"[fmbot-mx-qq] group history lookup failed: {type(exc).__name__}", flush=True)
+            return ""
+        if not isinstance(r, dict) or r.get("status") != "ok":
+            print(f"[fmbot-mx-qq] group history lookup not ok: {str(r)[:160]}", flush=True)
+            return ""
+        data = r.get("data") if isinstance(r.get("data"), dict) else {}
+        msgs = data.get("messages") if isinstance(data.get("messages"), list) else []
+        rows: list[dict] = []
+        for msg in msgs:
+            if not isinstance(msg, dict):
+                continue
+            sender = msg.get("sender") if isinstance(msg.get("sender"), dict) else {}
+            uid = str(msg.get("user_id") or sender.get("user_id") or "")
+            raw = msg.get("raw_message")
+            if not isinstance(raw, str) or not raw:
+                raw = ""
+                segs = msg.get("message") if isinstance(msg.get("message"), list) else []
+                for seg in segs:
+                    if isinstance(seg, dict) and seg.get("type") == "text":
+                        raw += str((seg.get("data") or {}).get("text") or "")
+            rows.append({
+                "sender_id": uid,
+                "message_id": str(msg.get("message_id") or ""),
+                "content": raw,
+                "created_at": float(msg.get("time") or 0),
+            })
+        return pick(rows)
+
+    def _resolve_event_qq_id(self, room_id: str, event_id: str) -> str:
+        """event_id -> QQ message_id：先映射，未命中取事件反查并回填映射。"""
+        rep = str(event_id or "").strip()
+        if not rep:
+            return ""
+        qid = self._qq_id_for_event(rep)
+        if qid:
+            return qid
+        try:
+            path = f"/_matrix/client/v3/rooms/{quote(room_id, safe='')}/event/{quote(rep, safe='')}"
+            evt = self._api_sync("GET", path, None, 10.0)
+            qid = self._find_qq_message_id(
+                room_id, str(evt.get("sender") or ""),
+                str((evt.get("content") or {}).get("body") or ""),
+                event_ts=float(evt.get("origin_server_ts") or 0) / 1000.0,
+            )
+        except Exception:
+            qid = ""
+        if qid:
+            self._remember_event_qq(rep, qid)
+            print(f"[fmbot-mx-qq] quoted event backfilled: {rep} -> {qid}", flush=True)
+        else:
+            print(f"[fmbot-mx-qq] quoted event unresolved: {rep}", flush=True)
+        return qid
+
+    def _resolve_quoted_qq_id(self, room_id: str, content: dict) -> str:
+        rel = content.get("m.relates_to") if isinstance(content.get("m.relates_to"), dict) else {}
+        rep = str((rel.get("m.in_reply_to") or {}).get("event_id") or "") if isinstance(rel.get("m.in_reply_to"), dict) else ""
+        if not rep:
+            return ""
+        return self._resolve_event_qq_id(room_id, rep)
+
     def _capture_room_log(self, room_id: str, evt: dict) -> None:
         if not self.is_claimed_room(room_id):
             return
@@ -415,6 +621,51 @@ class MatrixClient:
         if len(self._event_texts) > 600:
             self._event_texts.pop(next(iter(self._event_texts)), None)
         self.react.store.add_room_log(f"mx_room_{room_id}", sender, who, body)
+        if sender.startswith("@qq_"):
+            qid = self._find_qq_message_id(room_id, sender, body)
+            if qid:
+                self._remember_event_qq(eid, qid)
+
+
+    def _plugin_event(self, room_id, sender, text, is_owner, evt=None, send=None):
+        content = (evt or {}).get("content") if isinstance((evt or {}).get("content"), dict) else {}
+        mentions = ((content.get("m.mentions") or {}).get("user_ids") or []) if isinstance(content.get("m.mentions"), dict) else []
+        bot_id = (self.cfg.matrix_bot_id or self.cfg.matrix_user or "").strip()
+        is_direct = room_id in {str(x).strip() for x in self.cfg.matrix_direct_rooms if str(x).strip()}
+        event = MessageEvent(
+            text=text, room=f"mx_room_{room_id}", sender=sender,
+            is_group=not is_direct, is_owner=is_owner,
+            mentioned_bot=bool(bot_id and bot_id in mentions),
+            at_others_only=bool(mentions) and bot_id not in mentions and not is_direct,
+            mentions=[m for m in mentions if m != bot_id],
+            addressed=is_direct or bool(bot_id and bot_id in mentions),
+            sender_name=self._resolve_sender_name(sender),
+            message_id=str((evt or {}).get("event_id") or ""), raw=evt)
+        if send:
+            for key, fn in send.items():
+                setattr(event, key, fn)
+        return event
+
+    async def _dispatch_plugin(self, room_id, sender, text, is_owner, reply_to, plugin):
+        plugin_id, payload = plugin
+        conv_key = f"mx_room_{room_id}"
+
+        async def send_text(message):
+            await asyncio.to_thread(self.send_text_sync, room_id, message, "", False)
+
+        async def recall_message(message_id):
+            return await asyncio.to_thread(self.redact_sync, room_id, message_id)
+
+        def list_sent(all_, sender_filter):
+            return self.react.store.recent_sent(conv_key, all_, sender=sender_filter)
+
+        def forget_sent(message_id):
+            self.react.store.forget_sent(conv_key, message_id)
+
+        event = self._plugin_event(room_id, sender, text, is_owner, send={
+            "send_text": send_text, "recall_message": recall_message,
+            "list_sent": list_sent, "forget_sent": forget_sent})
+        return await self.plugins.execute(plugin_id, event, payload)
 
     def _should_handle_event(self, room_id: str, evt: dict) -> tuple[bool, str, bool, str]:
         if not self.is_claimed_room(room_id):
@@ -476,6 +727,14 @@ class MatrixClient:
         if command is not None:
             evt["_fm_admin_command"] = command
             return True, command_text, management_owner, eid
+        routed = self.plugins.route(
+            self._plugin_event(room_id, sender, command_text, management_owner, evt), stage="early",
+            only={"repeat-follow", "recall", "dream-diary"})
+        if routed is not None:
+            if routed[1].action == "ignore":
+                return False, "", False, ""
+            evt["_fm_plugin"] = (routed[0], routed[1].payload)
+            return True, command_text, management_owner, eid
         if not _at_others_only and progress_request(command_text):
             evt["_fm_progress"] = True
             return True, command_text, management_owner, eid
@@ -483,6 +742,12 @@ class MatrixClient:
             return True, command_text, True, eid
         if not room_online(self.react.store, f"mx_room_{room_id}"):
             return False, "", False, ""
+        routed = self.plugins.route(
+            self._plugin_event(room_id, sender, command_text, is_owner, evt), stage="late",
+            only={"dream-diary"})
+        if routed is not None and routed[1].action == "handled":
+            evt["_fm_plugin"] = (routed[0], routed[1].payload)
+            return True, command_text, is_owner, eid
         if body == "fix" and not _at_others_only:
             evt["_fm_huma_annotate"] = True
             return True, body, is_owner, eid
@@ -543,9 +808,13 @@ class MatrixClient:
         if agent_enabled and (addressed or followup):
             evt["_fm_followup"] = followup
             return True, cleaned, is_owner, eid
-        if not mentions and not reply_evt and cleaned == body and self.react.store.get_kv(f"repeat:mx_room_{room_id}") == "1":
-            evt["_fm_repeat_candidate"] = True
-            return True, cleaned, is_owner, eid
+        if not mentions and not reply_evt and cleaned == body:
+            routed = self.plugins.route(
+                self._plugin_event(room_id, sender, cleaned, is_owner, evt), stage="observe",
+                only={"repeat-follow"})
+            if routed is not None and routed[1].action == "handled":
+                evt["_fm_plugin"] = (routed[0], {**(routed[1].payload or {}), "stage": "observe"})
+                return True, cleaned, is_owner, eid
         if agent_enabled and self._gate_pass(cleaned):
             return True, cleaned, is_owner, eid
         return False, "", False, ""
@@ -568,7 +837,7 @@ class MatrixClient:
                 pass
         await asyncio.to_thread(self.send_text_sync, room, "请引用当前房间中的文字后发送 fix。", "", False)
 
-    async def _dispatch(self, room_id: str, sender: str, text: str, is_owner: bool, reply_to: str, img_mxc: str = "", typing_command: dict | None = None, *, admin_command: tuple[str, str] | None = None, repeat_candidate: bool = False, thread_reply: str = "", halt: str = "", addressed: bool = False, followup: bool = False, progress: bool = False) -> None:
+    async def _dispatch(self, room_id: str, sender: str, text: str, is_owner: bool, reply_to: str, img_mxc: str = "", typing_command: dict | None = None, *, admin_command: tuple[str, str] | None = None, plugin=None, thread_reply: str = "", halt: str = "", addressed: bool = False, followup: bool = False, progress: bool = False) -> None:
         conv_key = f"mx_room_{room_id}"
         if progress:
             answer = task_progress(self.react.store, conv_key, sender, is_owner)
@@ -600,12 +869,11 @@ class MatrixClient:
                 "chat_id": room_id, "typing_group_id": self.cfg.matrix_qq_bridges.get(room_id, room_id),
                 "sender_id": sender, "sender_name": self._resolve_sender_name(sender),
                 "is_owner": is_owner, "conv_key": conv_key, "typing_quick": True, "message_id": reply_to,
-            }, send, recall)
+            }, send, recall, llm=self.react.llm)
             return
-        if repeat_candidate:
-            repeated = await asyncio.to_thread(repeat_text, self.cfg, self.react.store, conv_key, room_id, sender, text)
-            if repeated:
-                await asyncio.to_thread(self.send_text_sync, room_id, repeated, "", False)
+        if plugin is not None:
+            handled = await self._dispatch_plugin(room_id, sender, text, is_owner, reply_to, plugin)
+            if handled is not False or (plugin[1] or {}).get("stage") != "observe":
                 return
             if self.react.store.get_kv(f"agent:{conv_key}", "1") == "0" or not await asyncio.to_thread(self._gate_pass, text):
                 return
@@ -626,7 +894,7 @@ class MatrixClient:
             if merged is None:
                 return
             text, images = merged
-        images = ingress.images(conv_key, sender, images, followup=followup)
+        images = ingress.images(conv_key, sender, images, followup=followup, text=text)
         data_uris = []
         for image in images:
             if image.startswith("mxc://"):
@@ -664,15 +932,20 @@ class MatrixClient:
                 ans = str(res.get("answer") or "").strip()
                 is_hl = bool(res.get("humanlike", False))
                 chunks = format_reply(ans, is_hl=is_hl, platform="matrix")
+                mx_event_ids: list[str] = []
                 for idx, chunk in enumerate(chunks):
-                    await asyncio.to_thread(self.send_text_sync, room_id, chunk, reply_to if idx == 0 else "", True)
+                    res_send = await asyncio.to_thread(self.send_text_sync, room_id, chunk, reply_to if idx == 0 else "", True)
+                    mx_event_ids.append(str((res_send or {}).get("event_id") or ""))
                     if idx + 1 < len(chunks):
                         await asyncio.sleep(0.35)
                 if ans:
                     if addressed:
                         self.react.store.open_followup(conv_key, sender)
                     self.react.store.add_room_log(conv_key, self.cfg.matrix_bot_id or '@fm', 'FM', ans)
-        await self._mirror_to_qq(room_id, sender, ans, is_hl)
+        qq_ids = await self._mirror_to_qq(room_id, sender, ans, is_hl, reply_event_id=reply_to)
+        for i, mx_eid in enumerate(mx_event_ids if ans else []):
+            if qq_ids:
+                self._remember_event_qq(mx_eid, qq_ids[min(i, len(qq_ids) - 1)])
 
     def _download_mxc_sync(self, mxc_url: str) -> bytes | None:
         m = re.match(r"^mxc://([^/]+)/([^/?#]+)", (mxc_url or "").strip())
@@ -694,6 +967,50 @@ class MatrixClient:
                 continue
         return None
 
+
+    def relay_qq_to_mx(self, room_id: str, uid: str, sender_name: str, text: str,
+                       img_urls: list[str] | None = None, reply_qq_id: str = "",
+                       qq_message_id: str = "") -> None:
+        """自有桥 QQ->MX：无外部傀儡桥时把 QQ 群消息以 FM 身份转发进 MX 房间。
+
+        正文带发送者名前缀；引用关系经 qq_mx_msg 反向映射还原；
+        转发出的 MX 事件与 QQ message_id 互记映射，供之后 MX 引用回复。
+        同步阻塞（网络 IO），调用方放线程里跑。
+        """
+        try:
+            reply_eid = ""
+            if reply_qq_id:
+                reply_eid = str(self.react.store.get_kv(f"qq_mx_msg:{reply_qq_id}", "") or "").strip()
+            body = (text or "").strip()
+            name = (sender_name or uid or "群友").strip()
+            event_id = ""
+            if body:
+                res = self.send_text_sync(room_id, f"{name}：{body}", reply_eid, False)
+                event_id = str((res or {}).get("event_id") or "")
+            for url in (img_urls or [])[:4]:
+                raw = None
+                try:
+                    req = Request(url, headers={"User-Agent": "FMBot/1.0"})
+                    with urlopen(req, timeout=15.0) as resp:
+                        raw = resp.read(12 * 1024 * 1024)
+                except Exception:
+                    raw = None
+                if raw:
+                    res = self.send_media_bytes_sync(room_id, "image", raw, filename="qq.jpg",
+                                                     mime="image/jpeg", mirror_to_qq=False)
+                    event_id = event_id or str(((res or {}).get("res") or {}).get("event_id") or "")
+                elif not body:
+                    res = self.send_text_sync(room_id, f"{name}：[图片]", reply_eid, False)
+                    event_id = event_id or str((res or {}).get("event_id") or "")
+            if event_id and qq_message_id:
+                self._remember_event_qq(event_id, qq_message_id)
+            log_txt = (body + (" [图片]" if img_urls and "[图片]" not in body else "")).strip()
+            if log_txt:
+                self.react.store.add_room_log(f"mx_room_{room_id}", f"qq:{uid}", name, log_txt)
+            print(f"[fmbot-qq-mx] relayed qq {qq_message_id} -> mx {event_id or '-'}", flush=True)
+        except Exception as exc:
+            print(f"[fmbot-qq-mx] relay error: {type(exc).__name__}: {exc}", flush=True)
+
     async def _relay_owner_to_qq(self, room_id: str, sender: str, evt: dict) -> None:
         if not self.onebot or not isinstance(evt, dict):
             return
@@ -705,10 +1022,20 @@ class MatrixClient:
         content = evt.get("content") if isinstance(evt.get("content"), dict) else {}
         mtype = str(content.get("msgtype") or "")
         body = str(content.get("body") or "").strip()
+        quoted_qq = ""
         if mtype == "m.text":
             if not body or body in ("/reset", "重置对话", "清空记忆", "开启拟人模式", "打开拟人模式", "拟人模式开启", "关闭拟人模式", "退出拟人模式", "平常模式", "现在什么模型", "当前模型", "查看模型") or (len(body) <= 16 and any(w in body for w in ("用", "切", "换")) and any(m in body.lower() for m in ("codex", "deepseek", "gemini", "agy", "gpt"))):
                 return
-            msg_out = f"😼 Fixmood：{body}"
+            plain = body
+            rel0 = content.get("m.relates_to") if isinstance(content.get("m.relates_to"), dict) else {}
+            if isinstance(rel0.get("m.in_reply_to"), dict):
+                lines = plain.split("\n")
+                while lines and lines[0].startswith("> "):
+                    lines.pop(0)
+                plain = "\n".join(lines).strip() or plain
+            quoted_qq = await asyncio.to_thread(self._resolve_quoted_qq_id, room_id, content)
+            prefix = f"[CQ:reply,id={quoted_qq}]" if quoted_qq else ""
+            msg_out = f"{prefix}😼 Fixmood：{plain}"
         elif mtype == "m.image":
             mxc = str(content.get("url") or "").strip()
             raw = await asyncio.to_thread(self._download_mxc_sync, mxc)
@@ -717,25 +1044,38 @@ class MatrixClient:
             b64 = base64.b64encode(raw).decode("ascii")
             is_auto_fname = bool(re.fullmatch(r"(?:image|screenshot|img|photo|pic)[_-]?\d*\.(?:png|jpe?g|gif|webp)", body, flags=re.IGNORECASE))
             cap = "" if (not body or is_auto_fname) else (body + " ")
-            msg_out = f"😼 Fixmood：{cap}[CQ:image,file=base64://{b64}]"
+            quoted_qq = await asyncio.to_thread(self._resolve_quoted_qq_id, room_id, content)
+            prefix = f"[CQ:reply,id={quoted_qq}]" if quoted_qq else ""
+            msg_out = f"{prefix}😼 Fixmood：{cap}[CQ:image,file=base64://{b64}]"
         else:
             return
         try:
             r = await self.onebot.send_action("send_group_msg", {"group_id": int(gid_str), "message": msg_out})
             if isinstance(r, dict) and r.get("status") != "ok":
                 print(f"[fmbot-mx-qq] owner relay failed: {r}", flush=True)
+            elif isinstance(r, dict):
+                self._remember_event_qq(str(evt.get("event_id") or ""),
+                                        str((r.get("data") or {}).get("message_id") or ""))
+                if quoted_qq:
+                    print(f"[fmbot-mx-qq] owner relay quote applied: -> {quoted_qq}", flush=True)
         except Exception as exc:
             print(f"[fmbot-mx-qq] owner relay error: {exc}", flush=True)
 
-    async def _mirror_to_qq(self, room_id: str, sender: str, raw_answer: str, is_hl: bool) -> None:
+    async def _mirror_to_qq(self, room_id: str, sender: str, raw_answer: str, is_hl: bool, reply_event_id: str = "") -> list[str]:
         if not self.onebot or not raw_answer:
-            return
+            return []
         gid_str = str((self.cfg.matrix_qq_bridges or {}).get(room_id) or "").strip()
         if not gid_str or not gid_str.isdigit():
-            return
+            return []
         qq_chunks = format_qq_reply(raw_answer, is_hl=is_hl)
         if not qq_chunks:
-            return
+            return []
+        if reply_event_id:
+            # 映射可能还没记上（老大转发与 FM 回复并发），未命中走反查回填
+            quoted_qq = await asyncio.to_thread(self._resolve_event_qq_id, room_id, reply_event_id)
+            if quoted_qq:
+                qq_chunks[0] = f"[CQ:reply,id={quoted_qq}]" + qq_chunks[0]
+                print(f"[fmbot-mx-qq] mirror quote applied: {reply_event_id} -> {quoted_qq}", flush=True)
         if not self._is_owner_sender(sender):
             m_qq = re.match(r"^@qq_(\d+):", sender or "")
             if m_qq:
@@ -745,14 +1085,20 @@ class MatrixClient:
                 if uname:
                     qq_chunks[0] = f"@{uname} " + qq_chunks[0]
         target_gid = int(gid_str)
+        sent_ids: list[str] = []
         for chunk in qq_chunks:
             try:
                 r = await self.onebot.send_action("send_group_msg", {"group_id": target_gid, "message": chunk})
                 if isinstance(r, dict) and r.get("status") != "ok":
                     print(f"[fmbot-mx-qq] mirror send failed: {r}", flush=True)
+                elif isinstance(r, dict):
+                    mid = str((r.get("data") or {}).get("message_id") or "")
+                    if mid:
+                        sent_ids.append(mid)
             except Exception as exc:
                 print(f"[fmbot-mx-qq] mirror send error: {exc}", flush=True)
             await asyncio.sleep(0.35)
+        return sent_ids
 
     async def run_forever(self) -> None:
         if not self.cfg.matrix_enabled:
@@ -807,11 +1153,11 @@ class MatrixClient:
                                 continue
                             command = evt.get("_fm_typing_command")
                             admin = evt.get("_fm_admin_command")
-                            repeat = bool(evt.get("_fm_repeat_candidate"))
+                            plugin = evt.get("_fm_plugin")
                             halt = evt.get("_fm_task_halt") or ""
                             progress = bool(evt.get("_fm_progress"))
                             if (
-                                command is None and admin is None and not repeat and not halt and not progress and not (is_owner and txt.startswith("/"))
+                                command is None and admin is None and plugin is None and not halt and not progress and not (is_owner and txt.startswith("/"))
                                 and room_online(self.react.store, f"mx_room_{room_id}")
                                 and self.is_claimed_room(room_id)
                                 and str((evt or {}).get("type") or "") == "m.room.message"
@@ -829,9 +1175,9 @@ class MatrixClient:
                                 q_info = self._event_texts.get(rep_eid) if rep_eid else None
                                 txt_in = f"[引用 {q_info[0]} 的消息：{q_info[1]}]\n{txt}" if (q_info and q_info[1]) else txt
                                 args = (room_id, sender_now, txt_in, is_owner, eid, img_mxc)
-                                if command is not None or admin is not None or repeat or progress or (is_owner and txt.startswith("/")):
+                                if command is not None or admin is not None or plugin is not None or progress or (is_owner and txt.startswith("/")):
                                     asyncio.create_task(self._dispatch(room_id, sender_now, txt, is_owner, eid, img_mxc,
-                                                                       typing_command=command, admin_command=admin, repeat_candidate=repeat, progress=progress))
+                                                                       typing_command=command, admin_command=admin, plugin=plugin, progress=progress))
                                 else:
                                     asyncio.create_task(self._dispatch(*args, thread_reply=rep_eid, halt=halt,
                                                                        addressed=bool(evt.get("_fm_addressed")), followup=bool(evt.get("_fm_followup"))))

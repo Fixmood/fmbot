@@ -1,0 +1,14 @@
+id: group-daily
+name: 群日报
+version: 1.0.0
+api_version: 1
+author: FM
+description: 每天 23:59 自动提炼当日 Top 活跃群 AI 话题存档（00:00-00:30 补跑），后台可手动重新提炼；归档读取、模型与存档由核心注入。
+config:
+  chat_label: QQ 群
+  timezone_offset_hours: 8
+  auto_hour: 23
+  auto_minute: 59
+  catchup_end_minute: 30
+  top_groups: 3
+  min_lines: 5

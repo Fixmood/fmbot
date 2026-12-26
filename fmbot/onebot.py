@@ -18,7 +18,9 @@ from urllib.request import Request, urlopen
 import websockets
 
 from .model_management import format_codex_quota
-from .chat_commands import SAVED_IMAGE_MAX_FETCH, chat_command, dispatch_chat_command, halt_task, registered_trigger, repeat_text, room_online, saved_image_command, saved_image_enabled, saved_image_switch_command, task_halt, progress_request, task_progress
+from .chat_commands import chat_command, dispatch_chat_command, halt_task, registered_trigger, room_online, task_halt, progress_request, task_progress
+from .plugin_api import MessageEvent, PluginContext
+from .plugin_context import shared_plugin_host
 from .auto_collect import (auto_collect_enabled, auto_collect_global_enabled,
                            auto_collect_group_enabled, auto_collect_switch_command,
                            evaluate_image)
@@ -38,22 +40,43 @@ def _format_onebot_msg(text: str) -> str:
     return re.sub(r"\[image\]\s*(https?://\S+|file://\S+)", r"[CQ:image,file=\1]", text or "").strip()
 
 
-def _download_image_data_uri(url: str) -> str | None:
+def _sniff_image_mime(raw: bytes, fallback: str = "image/jpeg") -> str:
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if raw.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if raw.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if raw.startswith(b"RIFF") and raw[8:12] == b"WEBP":
+        return "image/webp"
+    return fallback if fallback.startswith("image/") else "image/jpeg"
+
+
+def _download_image_data_uri(url: str, cfg: BotConfig | None = None) -> str | None:
     u = (url or "").strip()
-    if not u.startswith(("http://", "https://")):
-        return None
-    try:
-        req = Request(u, headers={"User-Agent": "Mozilla/5.0 FMBot/1.0"})
-        with urlopen(req, timeout=12.0) as resp:
-            raw = resp.read(8 * 1024 * 1024 + 1)
-            ctype = resp.headers.get_content_type() or "image/jpeg"
+    if u.startswith("media:fm_archive_"):
+        if cfg is None:
+            return None
+        raw = read_archived_image(cfg, u)
         if not raw or len(raw) > 8 * 1024 * 1024:
             return None
-        if not ctype.startswith("image/"):
-            ctype = "image/jpeg"
-        return f"data:{ctype};base64," + base64.b64encode(raw).decode("ascii")
-    except Exception:
+        return f"data:{_sniff_image_mime(raw)};base64," + base64.b64encode(raw).decode("ascii")
+    if not u.startswith(("http://", "https://")):
         return None
+    raw = _download_image_bytes(u, timeout_s=6.0)
+    ctype = ""
+    if not raw:
+        try:
+            req = Request(u, headers={"User-Agent": "Mozilla/5.0 FMBot/1.0"})
+            with urlopen(req, timeout=8.0) as resp:
+                raw = resp.read(8 * 1024 * 1024 + 1)
+                ctype = resp.headers.get_content_type() or ""
+        except Exception:
+            return None
+    if not raw or len(raw) > 8 * 1024 * 1024:
+        return None
+    mime = _sniff_image_mime(raw, ctype or "image/jpeg")
+    return f"data:{mime};base64," + base64.b64encode(raw).decode("ascii")
 
 
 def _cq_image_fields(raw: str):
@@ -89,24 +112,9 @@ def _download_image_bytes(url: str, timeout_s: float = 6.0) -> bytes:
 _ARCHIVE_WORKERS = ThreadPoolExecutor(max_workers=4, thread_name_prefix="fm-image-archive")
 
 
-_LIKE_PHRASE_RE = re.compile(
-    r"^(?:请|麻烦|帮忙|帮我|给我|给我也|能|可以)?(?:点个?|回个?|互|刷)?(?:名片)?赞(?:我|一下|一个|一哈|好吗)?(?:啊|呀|吧|呢|啦|嘛|哦|谢谢|感谢|plz|[!！~～?？。])*$",
-    re.IGNORECASE,
-)
 _CQ_AT_RE = re.compile(r"\[CQ:at,qq=([^,\]]*)(?:,[^\]]*)?\]")
 _QQ_ID_RE = re.compile(r"[1-9][0-9]*")
 
-
-def _is_pure_like_request(text: str) -> bool:
-    """Detect concise standalone like requests like '赞我' or '帮我点个赞' without false-triggering normal chat."""
-    s = re.sub(r"\[CQ:[^\]]+\]", "", text or "")
-    s = re.sub(r"^(?:@?(?:fm(?:bot)?))[,，:：\s]*", "", s.strip(), flags=re.IGNORECASE)
-    s = re.sub(r"\s+", "", s)
-    if not s or len(s) > 16:
-        return False
-    if s in ("赞我", "赞赞我", "求赞", "互赞", "回赞", "名片赞", "点赞", "点个赞", "给我点赞", "帮我点赞", "帮我赞", "赞一下"):
-        return True
-    return len(s) >= 2 and s != "赞啊" and s != "赞哦" and bool(_LIKE_PHRASE_RE.fullmatch(s))
 
 
 def _mentioned_qqs(evt: dict, raw_text: str) -> list[str]:
@@ -122,15 +130,6 @@ def _mentioned_qqs(evt: dict, raw_text: str) -> list[str]:
         return _CQ_AT_RE.findall(raw_text) or mentions
     return _CQ_AT_RE.findall(raw_text)
 
-
-def _log_like_skip(gid: str, uid: str, target: str, reason: str, detail: str = "") -> None:
-    line = (
-        f"[fmbot-onebot] card_like group={gid or '-'} sender={uid or '-'} "
-        f"target={target or '-'} reason={reason}"
-    )
-    if detail:
-        line += f" detail={detail[:200]}"
-    print(line, flush=True)
 
 
 _CONTINUE_EXPLAIN = (
@@ -161,10 +160,6 @@ class OneBotClient:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._poke_cooldown: dict[str, float] = {}
         self._gate_cooldown: dict[str, float] = {}
-        self._daily_liked: dict[str, set[str]] = {}
-        self._liking: set[str] = set()
-        self._like_notice_at: dict[tuple[str, str, str], float] = {}
-        self._like_zero_at: dict[tuple[str, str, str], float] = {}
         self._recent_images: dict[tuple[str, str], tuple[float, list[str], str]] = {}
         # message_id / source URL -> archived media refs, filled by the
         # background archiver so 存图 can hit local media instead of
@@ -173,6 +168,49 @@ class OneBotClient:
         self._archived_by_url: dict[str, str] = {}
         self._event_handlers = self
         self._event_scope = nullcontext
+        self.plugins = shared_plugin_host(cfg, react)
+
+    def _plugin_event(self, evt, text, is_owner, img_urls=None, send=None):
+        mtype = str(evt.get("message_type") or "private")
+        uid = str(evt.get("user_id") or "")
+        gid = str(evt.get("group_id") or "")
+        raw = str(evt.get("raw_message") or "")
+        mentions = _mentioned_qqs(evt, raw)
+        sender_obj = evt.get("sender") if isinstance(evt.get("sender"), dict) else {}
+        addressed = mtype == "private" or str(self.cfg.bot_qq) in mentions
+        if not addressed and mtype == "group":
+            clean_raw = _CQ_AT_RE.sub("", raw).strip()
+            sens = self.react.store.get_hot_config().get("trigger_sensitivity", "normal")
+            name_hit = bool(re.match(
+                r"^(?:@?(?:fm(?:bot)?))(?:$|[\s,:，：?!？！~～\[]|[^\x00-\x7f])",
+                clean_raw, flags=re.IGNORECASE))
+            if sens == "high":
+                name_hit = name_hit or bool(re.search(
+                    r"(?<![A-Za-z0-9_])@?fm(?:bot)?(?![A-Za-z0-9_])", clean_raw, flags=re.IGNORECASE))
+            elif sens == "low":
+                name_hit = False
+            addressed = bool(
+                name_hit
+                or registered_trigger(self.react.store, f"qq_group_{gid}", text) is not None
+                or self.react.store.is_bot_reply(f"qq_group_{gid}", str(evt.get("_fm_reply_id") or "")))
+        event = MessageEvent(
+            text=text,
+            room=f"qq_group_{gid}" if mtype == "group" else f"qq_priv_{uid}",
+            sender=uid, is_group=mtype == "group", is_owner=is_owner,
+            mentioned_bot=str(self.cfg.bot_qq) in mentions,
+            at_others_only=bool(mentions) and str(self.cfg.bot_qq) not in mentions,
+            mentions=[qq for qq in mentions if qq != str(self.cfg.bot_qq)],
+            mention_leading=bool(re.match(r"\s*\[CQ:at,", raw)),
+            addressed=addressed,
+            sender_name=str(sender_obj.get("card") or "").strip()
+                        or str(sender_obj.get("nickname") or "").strip(),
+            image_urls=list(img_urls or []),
+            reply_id=str(evt.get("_fm_reply_id") or ""),
+            message_id=str(evt.get("message_id") or ""), raw=evt)
+        if send is not None:
+            for key, fn in send.items():
+                setattr(event, key, fn)
+        return event
 
     async def send_action(self, action: str, params: dict, timeout_s: float = 15.0) -> dict:
         if self._ws is None:
@@ -442,12 +480,23 @@ class OneBotClient:
         gid = str(evt.get("group_id") or "")
         online = mtype != "group" or room_online(self.react.store, f"qq_group_{gid}")
         if (mtype == "group" and gid) or (mtype == "private" and not evt.get("_fm_priv_archived")):
-            log_txt = (clean_raw + (" [图片]" if img_urls and "[图片]" not in clean_raw else "")).strip()
+            fwd_id0 = str(evt.get("_fm_forward_id") or "")
+            log_txt = clean_raw
+            if fwd_id0 and "[转发消息]" not in log_txt:
+                log_txt = (log_txt + " [转发消息]").strip()
+            if img_urls and "[图片]" not in log_txt:
+                log_txt = (log_txt + " [图片]").strip()
+            log_txt = log_txt.strip()
             if log_txt:
                 sender = evt.get("sender") if isinstance(evt.get("sender"), dict) else {}
                 sender_name = str(sender.get("card") or sender.get("nickname") or uid)
                 _log_room = f"qq_group_{gid}" if mtype == "group" else f"qq_priv_{uid}"
                 log_id = self.react.store.add_room_log(_log_room, uid, sender_name, log_txt, image_urls=img_urls, message_id=str(evt.get("message_id") or ""))
+                if fwd_id0 and log_id and self._loop is not None:
+                    asyncio.run_coroutine_threadsafe(
+                        self._archive_forward_log(log_id, fwd_id0, clean_raw, str(evt.get("message_id") or "")),
+                        self._loop,
+                    )
                 if img_urls and log_id:
                     # 自动收集好图：仅已启用群、非 @别人、非机器人自己发的图；
                     # 静默登记不发消息，开关/质量/限额在归档后判定。
@@ -463,6 +512,19 @@ class OneBotClient:
                         room=_log_room if _collect else "",
                         sender_id=uid if _collect else "",
                         text_hint=clean_raw if _collect else "")
+                if mtype == "group" and gid and uid != str(self.cfg.bot_qq) and self.matrix is not None:
+                    # 自有桥：房间在自有 homeserver 上=无外部傀儡桥（如 FM测试群），
+                    # QQ 消息由 FM 中继进 MX；魔然房间在 matrix.org 有平台桥，不重复转发。
+                    _hs_host = (self.cfg.matrix_homeserver or "").split("://")[-1].split("/")[0]
+                    _self_rooms = [r for r, g in (self.cfg.matrix_qq_bridges or {}).items()
+                                   if str(g).strip() == gid and _hs_host and r.endswith(":" + _hs_host)]
+                    if _self_rooms and not clean_raw.startswith("😼 Fixmood："):
+                        for _room in _self_rooms:
+                            threading.Thread(
+                                target=self.matrix.relay_qq_to_mx,
+                                args=(_room, uid, sender_name, clean_raw, list(img_urls or []),
+                                      reply_id, str(evt.get("message_id") or "")),
+                                daemon=True).start()
                 if mtype == "group" and (not online or not is_typing_score(clean_raw)):
                     threading.Thread(
                         target=report_domain_event,
@@ -494,11 +556,14 @@ class OneBotClient:
         if command is not None:
             evt["_fm_admin_command"] = command
             return True, command_text, is_owner, []
-        switch = None if _at_others_only else saved_image_switch_command(command_text)
-        if switch is not None:
-            # 群友可控，不要求主人权限；开关指令本身始终可用。
-            evt["_fm_saved_image_switch"] = switch
-            return True, command_text, is_owner, []
+        routed = self.plugins.route(
+            self._plugin_event(evt, command_text, is_owner, img_urls), stage="early")
+        if routed is not None:
+            plugin_id, result = routed
+            if result.action == "ignore":
+                return False, "", False, []
+            evt["_fm_plugin"] = (plugin_id, result.payload)
+            return True, command_text, is_owner, img_urls
         auto_switch = None if _at_others_only else auto_collect_switch_command(command_text)
         if auto_switch is not None:
             evt["_fm_auto_collect_switch"] = auto_switch
@@ -510,13 +575,14 @@ class OneBotClient:
             return True, command_text, is_owner, []
         if not online:
             return False, "", False, []
-        saved_command = None if _at_others_only else saved_image_command(command_text)
-        if saved_command is not None and mtype == "group" and not saved_image_enabled(
-                self.react.store, f"qq_group_{gid}"):
-            # 本群存图已关闭：完全让给彼方，不响应、不进模型。
-            return False, "", False, []
-        if saved_command is not None and not (saved_command[0] == "fetch" and img_urls):
-            evt["_fm_saved_image"] = saved_command
+        routed = self.plugins.route(
+            self._plugin_event(evt, command_text, is_owner, img_urls), stage="late")
+        if routed is not None:
+            plugin_id, result = routed
+            if result.action == "ignore":
+                # 本群该功能已关闭：完全让给别人，不响应、不进模型。
+                return False, "", False, []
+            evt["_fm_plugin"] = (plugin_id, result.payload)
             return True, command_text, is_owner, img_urls
         if command_text == "fix" and not _at_others_only:
             evt["_fm_huma_annotate"] = True
@@ -530,7 +596,7 @@ class OneBotClient:
             mentions = _mentioned_qqs(evt, clean_raw)
             trigger = registered_trigger(self.react.store, room, command_text)
             _sens = self.react.store.get_hot_config().get("trigger_sensitivity", "normal")
-            _name_hit = bool(re.match(r"^(?:@?(?:fm(?:bot)?))(?:$|[\s,:，：?!？！~～]|[^\x00-\x7f])", clean_raw, flags=re.IGNORECASE))
+            _name_hit = bool(re.match(r"^(?:@?(?:fm(?:bot)?))(?:$|[\s,:，：?!？！~～\[]|[^\x00-\x7f])", clean_raw, flags=re.IGNORECASE))
             if _sens == "high":
                 _name_hit = _name_hit or bool(re.search(r"(?<![A-Za-z0-9_])@?fm(?:bot)?(?![A-Za-z0-9_])", clean_raw, flags=re.IGNORECASE))
             elif _sens == "low":
@@ -541,7 +607,7 @@ class OneBotClient:
                 or self.react.store.is_bot_reply(f"qq_group_{gid}", reply_id)
             )
             cleaned = _CQ_AT_RE.sub("", clean_raw).strip()
-            if re.match(r"^(?:@?(?:fm(?:bot)?))(?:$|[\s,:，：?!？！~～]|[^\x00-\x7f])", cleaned, flags=re.IGNORECASE):
+            if re.match(r"^(?:@?(?:fm(?:bot)?))(?:$|[\s,:，：?!？！~～\[]|[^\x00-\x7f])", cleaned, flags=re.IGNORECASE):
                 cleaned = re.sub(r"^(?:@?(?:fm(?:bot)?))[,，:：\s]*", "", cleaned, count=1, flags=re.IGNORECASE).strip()
             if trigger is not None:
                 cleaned = trigger
@@ -553,24 +619,15 @@ class OneBotClient:
                 evt["_fm_task_halt"] = halt
                 return True, cleaned, is_owner, []
             targets = [qq for qq in mentions if qq != str(self.cfg.bot_qq)]
-            bare_like = cleaned == "赞"
-            if targets and not addressed and re.match(r"\s*\[CQ:at,", clean_raw) and (bare_like or _is_pure_like_request(clean_raw)):
-                # "@别人 赞我/求赞" 是喊别人点赞，FM 静默；"赞 @某人" 顺序相反，保持原行为。
-                return False, "", False, []
-            if bare_like or _is_pure_like_request(clean_raw):
-                if len(targets) > 1:
-                    _log_like_skip(gid, uid, ",".join(qq for qq in targets if _QQ_ID_RE.fullmatch(qq)), "multiple_targets")
-                    return False, "", False, []
-                if targets and not _QQ_ID_RE.fullmatch(targets[0]):
-                    _log_like_skip(gid, uid, "", "invalid_target")
-                    return False, "", False, []
-                if targets or addressed or not bare_like:
-                    evt["_fm_like_target"] = targets[0] if targets else uid
-                    evt["_fm_addressed"] = addressed
-                    return True, cleaned or clean_raw, is_owner, []
-                _log_like_skip(gid, uid, "", "missing_target")
+            evt["_fm_mention_targets"] = [qq for qq in targets if _QQ_ID_RE.fullmatch(qq)]
             if addressed or not mentions or is_typing_score(clean_raw):
-                typing_command = typing_quick_command(cleaned, addressed=addressed)
+                if addressed and len(targets) > 1 and "成绩曲线" in cleaned:
+                    typing_command = {"error": "一次只能查一个人的成绩曲线。"}
+                else:
+                    typing_command = typing_quick_command(
+                        cleaned, addressed=addressed,
+                        mention_user_id=targets[0] if len(targets) == 1 and _QQ_ID_RE.fullmatch(targets[0]) else "",
+                    )
                 if typing_command is None and _continue_explain_request(cleaned):
                     typing_command = {"action": "library_continue_explain"}
                 if typing_command is None and addressed and re.sub(r"\s+", "", cleaned) in ("下", "下段", "下一段"):
@@ -588,19 +645,20 @@ class OneBotClient:
                 evt["_fm_followup"] = followup
                 if not cleaned and img_urls:
                     cleaned = "请看一下图片内容"
+                elif not cleaned and (reply_id or evt.get("_fm_forward_id")):
+                    cleaned = "请看一下我引用的这条消息"
                 return bool(cleaned), cleaned, is_owner, img_urls
             if cleaned and not mentions and not img_urls and not reply_id and clean_raw == cleaned:
-                if self.react.store.get_kv(f"repeat:qq_group_{gid}") == "1":
-                    evt["_fm_repeat_candidate"] = True
+                routed = self.plugins.route(
+                    self._plugin_event(evt, cleaned, is_owner), stage="observe")
+                if routed is not None and routed[1].action == "handled":
+                    evt["_fm_plugin"] = (routed[0], {**(routed[1].payload or {}), "stage": "observe"})
                     return True, cleaned, is_owner, []
             if agent_enabled and cleaned and self._group_gate_pass(cleaned, gid=gid):
                 return True, cleaned, is_owner, img_urls
             return False, "", False, []
 
-        if _is_pure_like_request(clean_raw):
-            evt["_fm_like_target"] = uid
-            evt["_fm_addressed"] = True
-        elif mtype == "private":
+        if mtype == "private":
             halt = task_halt(re.sub(r"^@?fm(?:bot)?[,，:：\s]*", "", command_text, flags=re.IGNORECASE))
             if halt:
                 evt["_fm_task_halt"] = halt
@@ -1215,7 +1273,7 @@ class OneBotClient:
             return "", []
         lines: list[str] = []
         imgs: list[str] = []
-        for nd in nodes[:6]:
+        for nd in nodes[:12]:
             if not isinstance(nd, dict):
                 continue
             nd_data = nd.get("data") if isinstance(nd.get("data"), dict) else nd
@@ -1227,10 +1285,23 @@ class OneBotClient:
                 if u not in imgs and len(imgs) < 4:
                     imgs.append(u)
             if ntxt:
-                lines.append(f"{who}: {ntxt[:220]}")
+                lines.append(f"{who}: {ntxt[:260]}")
             elif nimgs:
                 lines.append(f"{who}: [图片]")
         return "\n".join(lines), imgs
+
+    async def _archive_forward_log(self, log_id: int, fwd_id: str, prefix_text: str = "", message_id: str = "") -> None:
+        try:
+            f_ctx, f_imgs = await self._fetch_forward_summary(fwd_id)
+            if not f_ctx and not f_imgs:
+                return
+            summary = " | ".join(ln.strip() for ln in (f_ctx or "").splitlines() if ln.strip()) or "[图片]"
+            new_txt = (((prefix_text.strip() + " ") if prefix_text.strip() else "") + "[转发消息] " + summary)[:600]
+            self.react.store.update_room_log_content(log_id, new_txt, f_imgs or None)
+            if f_imgs:
+                _ARCHIVE_WORKERS.submit(self._archive_room_images, log_id, f_imgs, message_id)
+        except Exception as exc:
+            print(f"[fmbot-onebot] archive forward failed log_id={log_id}: {type(exc).__name__}", flush=True)
 
     def _archive_room_images(self, log_id: int, urls: list[str], message_id: str = "",
                              room: str = "", sender_id: str = "",
@@ -1244,6 +1315,12 @@ class OneBotClient:
                     time.sleep(0.5)
                 try:
                     data = _download_image_bytes(url, timeout_s=6.0)
+                    if not data and attempt == 1:
+                        req = Request(url, headers={"User-Agent": "Mozilla/5.0 FMBot/1.0"})
+                        with urlopen(req, timeout=8.0) as resp:
+                            raw = resp.read(8 * 1024 * 1024 + 1)
+                        if raw and len(raw) <= 8 * 1024 * 1024:
+                            data = raw
                     ref = archive_image(self.cfg, data)
                 except (OSError, ValueError, sqlite3.Error, subprocess.TimeoutExpired) as exc:
                     print(f"[fmbot-onebot] archive image failed: {type(exc).__name__}", flush=True)
@@ -1337,9 +1414,10 @@ class OneBotClient:
                         urls.append(url)
         return urls[:4], sender, ts
 
-    async def _fetch_quoted_context(self, reply_id: str) -> tuple[str, list[str]]:
+    async def _fetch_quoted_context(self, reply_id: str, conv_key: str = "") -> tuple[str, list[str]]:
         if not reply_id:
             return "", []
+        cached_refs = list(self._archived_by_message.get(str(reply_id)) or [])
         mid: int | str = int(reply_id) if reply_id.lstrip("-").isdigit() else reply_id
         resp = await self.send_action("get_msg", {"message_id": mid}, timeout_s=8.0)
         if not (isinstance(resp, dict) and resp.get("status") == "ok"):
@@ -1378,20 +1456,51 @@ class OneBotClient:
             for u in fimgs:
                 if u not in q_imgs and len(q_imgs) < 4:
                     q_imgs.append(u)
+        # Prefer local archived refs to avoid short-lived QQ CDN failures
+        q_imgs = [self._archived_by_url.get(u, u) for u in q_imgs]
+        for ref in cached_refs:
+            if ref not in q_imgs:
+                q_imgs.insert(0, ref)
+        q_imgs = q_imgs[:4]
+        if attachments and conv_key and (len(q_imgs) < min(len(attachments), 4) or any(not u.startswith("media:fm_archive_") for u in q_imgs)):
+            try:
+                q_ts = float(d.get("time") or 0.0)
+                q_uid = str(snd.get("user_id") or "").strip()
+                if q_ts > 0:
+                    local_refs = self.react.store.room_log_image_refs(
+                        conv_key, sender_id=q_uid, since=q_ts - 20.0, until=q_ts + 20.0
+                    )
+                    if local_refs:
+                        merged_refs: list[str] = []
+                        for r in local_refs + q_imgs:
+                            if r not in merged_refs:
+                                merged_refs.append(r)
+                        q_imgs = merged_refs[:4]
+            except Exception:
+                pass
         if q_txt and q_imgs:
             ctx_line = f"[引用 {q_who} 的消息（附带 {len(q_imgs)} 张图片）：{q_txt[:800]}]"
+        elif q_imgs:
+            ctx_line = f"[引用 {q_who} 发送的 {len(q_imgs)} 张图片]"
         elif attachments:
             ctx_line = f"[引用 {q_who} 的消息（原图未能取回）：{q_txt[:800]}]"
         elif q_txt:
             ctx_line = f"[引用 {q_who} 的消息：{q_txt[:800]}]"
-        elif q_imgs:
-            ctx_line = f"[引用 {q_who} 发送的 {len(q_imgs)} 张图片]"
         else:
             ctx_line = ""
         return ctx_line, q_imgs
 
     async def _dispatch_typing_quick(self, command: dict, target_id: int, ctx: dict) -> None:
         is_group = ctx["chat_kind"] == "group"
+        # @某人查官网赛事：成绩记录存官网昵称，先把群名片/昵称解出来再查；
+        # 555/群赛文按 QQ 号精确查，不用名字。
+        if (is_group and command.get("action") == "contest_chart_image"
+                and command.get("mention_user_id")
+                and str(command.get("query")) in ("HB", "100000", "99999", "100004")):
+            label = await self._like_target_label(
+                str(target_id), str(command["mention_user_id"]), "")
+            if label and not label.startswith("QQ "):
+                command = {**command, "user": label}
         target = {"group_id" if is_group else "user_id": target_id}
         room = ctx["conv_key"]
 
@@ -1434,7 +1543,7 @@ class OneBotClient:
                 self.react.store.record_sent(room, str(data["message_id"]))
             return True
 
-        await dispatch_typing_quick(self.react.tools, command, ctx, send, recall, forward)
+        await dispatch_typing_quick(self.react.tools, command, ctx, send, recall, forward, llm=self.react.llm)
 
     async def _like_target_label(self, gid: str, uid: str, known_name: str) -> str:
         name = known_name
@@ -1449,36 +1558,11 @@ class OneBotClient:
             return f"QQ {uid}"
         return name.replace("&", "&amp;").replace("[", "&#91;").replace("]", "&#93;")
 
-    async def _dispatch_saved_image(self, evt: dict, img_urls: list[str], mtype: str,
-                                    target_id: int, conv_key: str, uid: str) -> None:
-        """存图/取图（彼方格式）：纯规则执行，不走模型。图库全局共享，记录来源房间。"""
-        action, keyword, count = evt["_fm_saved_image"]
+    async def _collect_save_images(self, evt: dict, img_urls: list[str],
+                                   conv_key: str, uid: str) -> dict:
+        """插件 API 的 collect_images：已归档媒体优先（本地命中即时完成），
+        其次才下载短时效 URL。返回插件约定的 items/source/failed/found。"""
         store = self.react.store
-        if action == "invalid":
-            await self._send_reply_chunks(mtype, target_id,
-                                          ["关键词要 1-30 字、不能带空格或 .jpg，如：命名猫猫"])
-            return
-        if action == "fetch":
-            rows = store.saved_images(keyword)
-            if not rows:
-                await self._send_reply_chunks(mtype, target_id, ["换个关键词逝世吧……"])
-                return
-            random.shuffle(rows)
-            wanted = min(count, SAVED_IMAGE_MAX_FETCH)
-            sent = 0
-            for row in rows[:wanted]:
-                raw = await asyncio.to_thread(read_archived_image, self.cfg, row["media_ref"])
-                if not raw:
-                    continue
-                await self._send_reply_chunks(mtype, target_id, [to_cq_image(raw)])
-                sent += 1
-            if sent < wanted:
-                await self._send_reply_chunks(mtype, target_id, ["没了"])
-            elif count > SAVED_IMAGE_MAX_FETCH:
-                await self._send_reply_chunks(mtype, target_id, [f"一次最多发 {SAVED_IMAGE_MAX_FETCH} 张哦"])
-            return
-        # save: 已归档媒体优先（本地命中即时完成），其次才下载短时效 URL。
-        started = time.monotonic()
         source = "same-message"
         refs: list[str] = []
         urls = list(img_urls)
@@ -1511,11 +1595,7 @@ class OneBotClient:
                     store.room_log_image_refs, conv_key, uid, recent[0] - 5, recent[0] + 5)
             if refs:
                 urls = []
-        if not urls and not refs:
-            await self._send_reply_chunks(mtype, target_id,
-                                          ["没找到要命名的图，先发图或引用图片再命名~"])
-            return
-        # URL -> already-archived ref, no network.
+        found = bool(urls or refs)
         pending = []
         for url in urls[:4]:
             ref = self._archived_by_url.get(url) or ""
@@ -1541,26 +1621,12 @@ class OneBotClient:
                 else:
                     failed += 1
         if not refs and q_sender and q_ts:
-            # Quoted URL already dead: reuse the archived copy of that message.
             refs = await asyncio.to_thread(
                 store.room_log_image_refs, conv_key, q_sender, q_ts - 5, q_ts + 5)
-        inserted = duplicates = 0
-        for ref in refs[:4]:
-            sha256 = ref.removeprefix("media:fm_archive_")
-            if store.add_saved_image(keyword, ref, sha256, conv_key, uid, source_message_id):
-                inserted += 1
-            else:
-                duplicates += 1
-        if inserted:
-            answer = f"已收 -> {keyword}"
-        elif duplicates:
-            answer = f"这张已经收过了 -> {keyword}"
-        else:
-            answer = "这张图没收成，换一张试试~"
-        print(f"[fmbot-saved-image] save keyword={keyword} source={source} "
-              f"refs={len(refs)} inserted={inserted} duplicates={duplicates} failed={failed} "
-              f"elapsed_ms={int((time.monotonic() - started) * 1000)}", flush=True)
-        await self._send_reply_chunks(mtype, target_id, [answer])
+            found = found or bool(refs)
+        items = [(ref, ref.removeprefix("media:fm_archive_")) for ref in refs[:4]]
+        return {"items": items, "source": source, "source_message_id": source_message_id,
+                "failed": failed, "found": found}
 
     async def _dispatch(self, evt: dict, text: str, is_owner: bool, img_urls: list[str] | None = None) -> None:
         mtype = str(evt.get("message_type") or "private")
@@ -1680,23 +1746,6 @@ class OneBotClient:
                                         chat=chat_id, is_owner=is_owner, group=mtype == "group", send=send, recall=recall, sender=uid)
             return
 
-        if "_fm_saved_image_switch" in evt:
-            switch = evt["_fm_saved_image_switch"]
-            if mtype != "group":
-                message = "存图开关按群控制，在群里发「开启存图/关闭存图」即可；私聊存图不受影响。"
-            else:
-                enabled = saved_image_enabled(self.react.store, conv_key)
-                if switch == "status":
-                    message = "本群存图当前已开启。" if enabled else "本群存图当前已关闭。"
-                elif switch == enabled:
-                    message = "本群存图已经是开启状态。" if enabled else "本群存图已经是关闭状态。"
-                else:
-                    self.react.store.set_kv(f"saved_image:{conv_key}", "1" if switch else "0")
-                    message = "存图已开启。" if switch else "存图已关闭。"
-                    print(f"[fmbot-saved-image] switch room={conv_key} enabled={switch} by={uid}", flush=True)
-            await self._send_reply_chunks(mtype, target_id, [message])
-            return
-
         if "_fm_auto_collect_switch" in evt:
             switch = evt["_fm_auto_collect_switch"]
             if mtype != "group":
@@ -1707,7 +1756,7 @@ class OneBotClient:
                 if switch == "status":
                     if not auto_collect_global_enabled(store):
                         message = "自动收集已被后台全局关闭。"
-                    elif not saved_image_enabled(store, conv_key):
+                    elif store.get_kv(f"saved_image:{conv_key}", "1") == "0":
                         message = "本群存图已关闭，自动收集一并暂停。"
                     else:
                         message = ("本群自动收集当前已开启。" if group_on
@@ -1723,120 +1772,50 @@ class OneBotClient:
             await self._send_reply_chunks(mtype, target_id, [message])
             return
 
-        if evt.get("_fm_saved_image"):
-            await self._dispatch_saved_image(evt, img_urls or [], mtype, target_id, conv_key, uid)
-            return
+        if evt.get("_fm_plugin"):
+            plugin_id, payload = evt["_fm_plugin"]
 
-        if evt.get("_fm_repeat_candidate"):
-            repeated = await asyncio.to_thread(repeat_text, self.cfg, self.react.store, conv_key, gid, uid, text)
-            if repeated:
-                await self._send_reply_chunks(mtype, target_id, [repeated])
+            async def send_text(message):
+                await self._send_reply_chunks(mtype, target_id, [message])
+
+            async def send_image(raw):
+                await self._send_reply_chunks(mtype, target_id, [to_cq_image(raw)])
+
+            async def collect_images():
+                return await self._collect_save_images(evt, img_urls or [], conv_key, uid)
+
+            async def send_like(user_id):
+                return await asyncio.to_thread(
+                    self.react.tools.execute, "qq_like_max", {"user_id": user_id},
+                    {"is_owner": is_owner, "conv_key": conv_key, "chat_kind": chat_kind,
+                     "chat_id": chat_id, "sender_id": uid, "source": "qq"})
+
+            async def resolve_name(user_id):
+                return await self._like_target_label(gid, str(user_id), "")
+
+            async def recall_message(message_id):
+                if not re.fullmatch(r"-?[0-9]+", str(message_id)):
+                    return False
+                result = await self.send_action("delete_msg", {"message_id": int(message_id)})
+                return result.get("status") == "ok"
+
+            def list_sent(all_, sender):
+                return self.react.store.recent_sent(conv_key, all_, sender=sender)
+
+            def forget_sent(message_id):
+                self.react.store.forget_sent(conv_key, message_id)
+
+            event = self._plugin_event(evt, text, is_owner, img_urls, send={
+                "send_text": send_text, "send_image": send_image,
+                "collect_images": collect_images, "send_like": send_like,
+                "resolve_name": resolve_name, "recall_message": recall_message,
+                "list_sent": list_sent, "forget_sent": forget_sent})
+            handled = await self.plugins.execute(plugin_id, event, payload)
+            if handled is not False or (payload or {}).get("stage") != "observe":
                 return
+            # observe 插件没处理（如复读没到条数）：继续原有逻辑
             if self.react.store.get_kv(f"agent:{conv_key}", "1") == "0" or not await asyncio.to_thread(self._group_gate_pass, text, gid):
                 return
-
-        like_target = evt.get("_fm_like_target")
-        if like_target and uid:
-            import time as _t
-            tm = _t.gmtime(_t.time() + 8 * 3600)
-            today_k = f"{tm.tm_year:04d}-{tm.tm_mon:02d}-{tm.tm_mday:02d}"
-            # 当日已点满名单落盘：重启后不再靠接口返回 0 才知道，
-            # 也避免把「已点过」误判成无响应而沉默。
-            if today_k not in self._daily_liked:
-                try:
-                    persisted = json.loads(self.react.store.get_kv(f"card_like_daily:{today_k}") or "[]")
-                except Exception:
-                    persisted = []
-                self._daily_liked[today_k] = {str(q) for q in persisted if str(q).isdigit()}
-            seen = self._daily_liked[today_k]
-            for old_k in [k for k in list(self._daily_liked) if k != today_k]:
-                self._daily_liked.pop(old_k, None)
-            explicit = bool(evt.get("_fm_addressed"))
-            owner_self_like = is_owner and like_target == uid
-            known_name = ("Fix哥" if owner_self_like else sender_nick) if like_target == uid else ""
-            now_s = _t.time()
-            # 限频按发送者区分：A 问过已点满，不能吞掉 B 的询问。
-            notice_key = (conv_key, uid, like_target)
-
-            def notice_allowed() -> bool:
-                # 已点满/失败也要回一句，但同一发送者对同一对象 10 分钟内
-                # 只回一次，防连发刷屏；明确 @FM 或主人本人不受限频。
-                if explicit or owner_self_like:
-                    self._like_notice_at[notice_key] = now_s
-                    return True
-                if now_s - self._like_notice_at.get(notice_key, 0.0) < 600:
-                    return False
-                self._like_notice_at[notice_key] = now_s
-                return True
-
-            async def reply_already_full() -> None:
-                if like_target == uid:
-                    msg = "今天已经给你点满啦，明天再来～"
-                else:
-                    who_label = await self._like_target_label(gid, like_target, known_name)
-                    msg = f"今天已经帮 {who_label} 点满啦，明天再来～"
-                await self._send_reply_chunks(mtype, target_id, [msg])
-
-            if like_target in seen:
-                _log_like_skip(gid, uid, like_target, "already_liked_today")
-                if notice_allowed():
-                    await reply_already_full()
-                return
-            if like_target in self._liking:
-                _log_like_skip(gid, uid, like_target, "request_in_progress")
-                return
-            if (not explicit and not owner_self_like
-                    and now_s - self._like_zero_at.get(notice_key, 0.0) < 600):
-                _log_like_skip(gid, uid, like_target, "zero_cooldown")
-                return
-            self._liking.add(like_target)
-            try:
-                res_like = await asyncio.to_thread(
-                    self.react.tools.execute,
-                    "qq_like_max",
-                    {"user_id": like_target},
-                    {"is_owner": is_owner, "conv_key": conv_key, "chat_kind": chat_kind, "chat_id": chat_id, "sender_id": uid, "source": "qq"},
-                )
-            finally:
-                self._liking.discard(like_target)
-            liked_n = int(res_like.get("liked") or 0)
-            note = str(res_like.get("note") or "")
-            at_limit = any(k in note for k in ("上限", "已点", "点满", "超过", "过"))
-            if liked_n == 0:
-                _log_like_skip(gid, uid, like_target, "qq_like_max_returned_zero", detail=note)
-                self._like_zero_at[notice_key] = now_s
-                if not note:
-                    note = "点赞接口无响应"
-            if liked_n > 0 or at_limit:
-                seen.add(like_target)
-                try:
-                    self.react.store.set_kv(
-                        f"card_like_daily:{today_k}", json.dumps(sorted(seen)))
-                except Exception:
-                    pass
-            if liked_n > 0:
-                # 成功回复不占用已点满/失败提示的限频窗口。
-                who_label = await self._like_target_label(gid, like_target, known_name)
-                msg_ok = (
-                    f"已经帮 {who_label} 把今天的 {liked_n} 个名片赞全点满啦～"
-                    if owner_self_like
-                    else f"好哒，已帮 {who_label} 把今天的 {liked_n} 个名片赞点满啦～"
-                )
-                await self._send_reply_chunks(mtype, target_id, [msg_ok])
-            elif at_limit:
-                if notice_allowed():
-                    await reply_already_full()
-            elif notice_allowed():
-                if explicit or owner_self_like:
-                    who_label = await self._like_target_label(gid, like_target, known_name)
-                    msg = f"给 {who_label} 点名片赞失败了：{note}"
-                elif like_target == uid:
-                    msg = "这次没点上，可能是今天已经给你点满了，或你没开陌生人点赞，明天再试试～"
-                else:
-                    who_label = await self._like_target_label(gid, like_target, known_name)
-                    msg = f"给 {who_label} 这次没点上，可能是今天已经点满了，或对方没开陌生人点赞，明天再试试～"
-                await self._send_reply_chunks(mtype, target_id, [msg])
-            return
 
         typing_command = evt.get("_fm_typing_command")
         if typing_command is not None and typing_command.get("action") == "library_continue_explain":
@@ -1867,11 +1846,11 @@ class OneBotClient:
             if merged is None:
                 return
             text, img_urls = merged
-        img_urls = ingress.images(conv_key, uid, img_urls or [], followup=bool(evt.get("_fm_followup")))
+        img_urls = ingress.images(conv_key, uid, img_urls or [], followup=bool(evt.get("_fm_followup")) or bool(re.search(r"什么时候|怎么回事|为什么|这张|这个|那个|刚才|上面|图里|图片|它呢|啥时候|何时", text or "")))
 
         all_imgs = list(img_urls or [])
         if reply_id:
-            q_ctx, q_imgs = await self._fetch_quoted_context(reply_id)
+            q_ctx, q_imgs = await self._fetch_quoted_context(reply_id, conv_key=conv_key)
             if q_ctx:
                 text = f"{q_ctx}\n{text}".strip()
             for qu in q_imgs:
@@ -1886,8 +1865,14 @@ class OneBotClient:
                 if fu not in all_imgs and len(all_imgs) < 4:
                     all_imgs.append(fu)
 
+        resolved_imgs = [self._archived_by_url.get(u, u) for u in all_imgs[:4]]
         downloads = await asyncio.gather(
-            *(asyncio.to_thread(_download_image_data_uri, url) for url in all_imgs[:4])
+            *(
+                asyncio.to_thread(_download_image_data_uri, url, self.cfg)
+                if url.startswith("media:fm_archive_")
+                else asyncio.to_thread(_download_image_data_uri, url)
+                for url in resolved_imgs
+            )
         )
         data_uris = [data for data in downloads if data]
         if len(data_uris) < len(downloads):
@@ -1917,6 +1902,7 @@ class OneBotClient:
                     data_uris,
                     "主人 Fixmood(Fix哥)" if is_owner else sender_nick,
                     message_id=str(evt.get("message_id") or ""),
+                    mention_ids=evt.get("_fm_mention_targets") or [],
                 )
                 if res.get("cancelled"):
                     return

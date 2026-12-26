@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from collections import OrderedDict
 
@@ -12,7 +13,10 @@ class ChatIngress:
         self._images = OrderedDict()
         self._active = set()
 
-    def images(self, room, sender, current, *, followup):
+    _REFERENTIAL = re.compile(
+        r"什么时候|怎么回事|为什么|这张|这个|那个|刚才|上面|图里|图片|它呢|呢[？?]?$|啥时候|何时")
+
+    def images(self, room, sender, current, *, followup, text=""):
         key = (room, sender)
         now = time.monotonic()
         if current:
@@ -22,7 +26,8 @@ class ChatIngress:
                 self._images.popitem(last=False)
             return current
         entry = self._images.get(key)
-        return list(entry[1]) if followup and entry and now <= entry[0] else []
+        want = followup or bool(self._REFERENTIAL.search(text or ""))
+        return list(entry[1]) if want and entry and now <= entry[0] else []
 
     def pending(self, room, sender):
         return (room, sender) in self._active

@@ -27,6 +27,7 @@ def create_http_server(
     tools: ToolRegistry,
     react: ReactEngine,
     autonomy: AutonomyEngine,
+    plugin_host=None,
 ) -> ThreadingHTTPServer:
     admin_q = AdminQueryService(store)
 
@@ -68,6 +69,33 @@ def create_http_server(
                     self._send_json(HTTPStatus.OK if result.get("ok") else HTTPStatus.BAD_REQUEST, result)
                 else:
                     self._model_action({"action": "status"})
+                return
+            if self.path.startswith("/v1/plugins/qzone/status"):
+                plugin = (plugin_host.plugins.get("qzone")
+                          if plugin_host is not None else None)
+                if plugin is None:
+                    self._send_json(HTTPStatus.NOT_FOUND,
+                                    {"ok": False, "error": "qzone plugin not loaded"})
+                    return
+                self._send_json(HTTPStatus.OK, plugin.status())
+                return
+            if self.path.startswith("/v1/plugins/bili-scroll/status"):
+                plugin = (plugin_host.plugins.get("bili-scroll")
+                          if plugin_host is not None else None)
+                if plugin is None:
+                    self._send_json(HTTPStatus.NOT_FOUND,
+                                    {"ok": False, "error": "bili-scroll plugin not loaded"})
+                    return
+                self._send_json(HTTPStatus.OK, plugin.status())
+                return
+            if self.path.startswith("/v1/plugins/group-daily/status"):
+                plugin = (plugin_host.plugins.get("group-daily")
+                          if plugin_host is not None else None)
+                if plugin is None:
+                    self._send_json(HTTPStatus.NOT_FOUND,
+                                    {"ok": False, "error": "group-daily plugin not loaded"})
+                    return
+                self._send_json(HTTPStatus.OK, plugin.status())
                 return
             if self.path.startswith("/health"):
                 self._send_json(HTTPStatus.OK, {
@@ -283,6 +311,96 @@ def create_http_server(
 
             if not isinstance(body, dict):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "JSON object required"})
+                return
+            if self.path.startswith("/v1/plugins/qzone/"):
+                plugin = (plugin_host.plugins.get("qzone")
+                          if plugin_host is not None else None)
+                if plugin is None:
+                    self._send_json(HTTPStatus.NOT_FOUND,
+                                    {"ok": False, "error": "qzone plugin not loaded"})
+                    return
+                action = urlparse(self.path).path.removeprefix(
+                    "/v1/plugins/qzone/").strip("/")
+                try:
+                    if action == "publish":
+                        res = plugin.publish(
+                            content=str(body.get("content") or ""),
+                            image_url=str(body.get("image_url") or ""),
+                            with_selfie=bool(body.get("with_selfie", False)),
+                            scene_prompt=str(body.get("scene_prompt") or ""),
+                            ugc_right=int(body.get("ugc_right") or 1),
+                            source=str(body.get("source") or "admin"),
+                            no_person=bool(body.get("no_person", False)),
+                            pose_phase=str(body.get("pose_phase") or ""),
+                            slot=str(body.get("slot") or ""))
+                    elif action == "auto":
+                        ur = body.get("ugc_right")
+                        res = plugin.auto_once(
+                            force=bool(body.get("force", True)),
+                            ugc_right_override=int(ur) if ur is not None else None)
+                    elif action == "interact":
+                        res = plugin.interact_once()
+                    elif action == "interact-action":
+                        res = plugin.interact_action(
+                            str(body.get("action") or ""), str(body.get("tid") or ""),
+                            str(body.get("target_uin") or ""),
+                            str(body.get("content") or ""))
+                    elif action == "read":
+                        res = {"ok": True, "text": plugin.read(
+                            str(body.get("target_uin") or ""),
+                            mode=str(body.get("mode") or "msg_list"),
+                            limit=int(body.get("limit") or 8))}
+                    else:
+                        self._send_json(HTTPStatus.NOT_FOUND,
+                                        {"ok": False, "error": f"unknown qzone action {action}"})
+                        return
+                except Exception as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST,
+                                    {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+                    return
+                self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
+                return
+            if self.path.startswith("/v1/plugins/bili-scroll/"):
+                plugin = (plugin_host.plugins.get("bili-scroll")
+                          if plugin_host is not None else None)
+                if plugin is None:
+                    self._send_json(HTTPStatus.NOT_FOUND,
+                                    {"ok": False, "error": "bili-scroll plugin not loaded"})
+                    return
+                action = urlparse(self.path).path.removeprefix(
+                    "/v1/plugins/bili-scroll/").strip("/")
+                try:
+                    res = plugin.handle(action, body)
+                except (ValueError, PermissionError, RuntimeError) as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST,
+                                    {"ok": False, "error": str(exc)})
+                    return
+                except Exception as exc:
+                    self._send_json(HTTPStatus.BAD_GATEWAY,
+                                    {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+                    return
+                self._send_json(HTTPStatus.OK, res)
+                return
+            if self.path.startswith("/v1/plugins/group-daily/"):
+                plugin = (plugin_host.plugins.get("group-daily")
+                          if plugin_host is not None else None)
+                if plugin is None:
+                    self._send_json(HTTPStatus.NOT_FOUND,
+                                    {"ok": False, "error": "group-daily plugin not loaded"})
+                    return
+                action = urlparse(self.path).path.removeprefix(
+                    "/v1/plugins/group-daily/").strip("/")
+                try:
+                    res = plugin.handle(action, body)
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST,
+                                    {"ok": False, "error": str(exc)})
+                    return
+                except Exception as exc:
+                    self._send_json(HTTPStatus.BAD_GATEWAY,
+                                    {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+                    return
+                self._send_json(HTTPStatus.OK, res)
                 return
             if self.path.startswith("/v1/hot-config"):
                 if not self._service_authorized():

@@ -20,7 +20,7 @@ import sqlite3
 import sys
 import time
 
-BOT_DB = "/opt/fmbot/legacy-runtime/cosmobot.sqlite3"
+BOT_DB = "/opt/fmbot/data/fmbot.db"
 DOMAIN_DB = "/opt/fm-domain/data/fm-domain.sqlite3"
 
 SCORE_HINT = re.compile(r"速度\s*[\d.]+")
@@ -129,14 +129,15 @@ def state_path() -> str:
 def load_state() -> int:
     try:
         with open(state_path(), encoding="utf-8") as handle:
-            return int(json.load(handle).get("last_row_id") or 0)
+            data = json.load(handle)
+            return int(data.get("last_fmbot_room_log_id") or 0)
     except (OSError, ValueError, TypeError):
         return 0
 
 
 def save_state(row_id: int) -> None:
     with open(state_path(), "w", encoding="utf-8") as handle:
-        json.dump({"last_row_id": row_id, "updated_at": time.time()}, handle)
+        json.dump({"last_fmbot_room_log_id": row_id, "source": "fmbot.db", "updated_at": time.time()}, handle)
 
 
 def main() -> int:
@@ -151,23 +152,26 @@ def main() -> int:
 
     since = 0 if args.backfill else load_state()
     rows = bot.execute(
-        "SELECT rowid, chat_id, sender_id, sender_username, body_text, recorded_at "
-        "FROM chat_log WHERE rowid > ? AND body_text LIKE '%速度%' AND body_text LIKE '%键准%' "
-        "ORDER BY rowid" + (f" LIMIT {args.limit}" if args.limit else ""),
+        "SELECT id, conv_key, sender_id, sender_name, content, created_at "
+        "FROM room_logs WHERE id > ? AND conv_key LIKE 'qq_group_%' "
+        "AND content LIKE '%速度%' AND content LIKE '%键准%' "
+        "ORDER BY id" + (f" LIMIT {args.limit}" if args.limit else ""),
         (since,),
     ).fetchall()
 
     inserted = 0
     last_row = since
-    for row_id, chat_id, sender_id, sender_name, body, recorded in rows:
+    for row_id, conv_key, sender_id, sender_name, body, recorded in rows:
         last_row = row_id
+        chat_id = str(conv_key or "").removeprefix("qq_group_")
         parsed = parse_score(body or "")
         if not parsed:
             continue
-        # 去重：同一群人同一时间同一条原文只存一次
+        rec_ts = to_epoch(recorded)
+        # 去重：同一群人相近时间（2s 内）同一条原文只存一次
         exists = domain.execute(
-            "SELECT 1 FROM typing_scores WHERE chat_id=? AND user_id=? AND recorded_at=? AND raw_text=? LIMIT 1",
-            (str(chat_id), str(sender_id), to_epoch(recorded), body),
+            "SELECT 1 FROM typing_scores WHERE chat_id=? AND user_id=? AND ABS(recorded_at - ?) < 2.0 AND raw_text=? LIMIT 1",
+            (chat_id, str(sender_id), rec_ts, body),
         ).fetchone()
         if exists:
             continue

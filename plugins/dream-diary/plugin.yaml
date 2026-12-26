@@ -1,0 +1,10 @@
+id: dream-diary
+name: 做梦日记
+version: 1.0.0
+api_version: 1
+author: FM
+description: 夜里睡觉、醒来把昨天经历揉成梦写日记；群里问梦给简版，主人私聊给完整版。
+config:
+  bot_name: fm
+  persona: 一个群聊机器人
+  ask_cooldown_seconds: 600

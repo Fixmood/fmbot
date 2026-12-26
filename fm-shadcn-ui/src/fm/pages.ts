@@ -36,7 +36,6 @@ export const PAGES: Record<string, ComponentType> = {
   typing: TypingHubPage,
   explore: ExplorePage,
   bili: ExplorePage,
-  douyin: ExplorePage,
   world: ExplorePage,
   channels: ChannelsPage,
   qq: ChannelsPage,

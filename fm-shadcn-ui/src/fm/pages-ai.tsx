@@ -40,12 +40,12 @@ export function ModelsPage() {
   const [showSpeedHist, setShowSpeedHist] = useState(false)
   const latCls = (ms: any) => ms == null ? 'text-muted-foreground' : ms < 1000 ? 'text-emerald-500' : ms < 2500 ? 'text-lime-500' : ms < 5000 ? 'text-amber-500' : 'text-rose-500'
   const latLabel = (ms: any) => ms == null ? '' : ms < 1000 ? '快' : ms < 2500 ? '较快' : ms < 5000 ? '偏慢' : '慢'
-  const loadApifuli = useCallback(async (withModels = false) => {
+  const loadApifuli = useCallback(async (withModels = false, manual = false) => {
     try {
       const r: any = await fmGet(`/api/v2/models/apifuli${withModels ? '?models=1' : ''}`, 30000)
       setApifuli((prev: any) => ({ ...r, models: (r?.models?.length ? r.models : prev?.models) || [], balance: r?.balance ?? prev?.balance ?? null }))
       if (r?.model) setApifuliModel(String(r.model))
-      if (withModels && r?.configured && r?.error) toast.error(r.error)
+      if (manual && withModels && r?.configured && r?.error) toast.warning('模型列表拉取失败，已显示已知模型：' + r.error)
       return r
     } catch (e: any) { toast.error('apifuli 状态读取失败：' + (e?.message || e)); return null }
   }, [])
@@ -515,7 +515,7 @@ export function ModelsPage() {
           </div>
           <div className='flex flex-wrap items-center gap-1.5'>
             <span className='mr-1 font-mono text-xs text-muted-foreground'>{(apifuli?.models?.length || 0)} 个模型</span>
-            <Button size='sm' variant='outline' className='h-7 text-xs' disabled={!!apifuliBusy} onClick={() => loadApifuli(true)}>
+            <Button size='sm' variant='outline' className='h-7 text-xs' disabled={!!apifuliBusy} onClick={() => loadApifuli(true, true)}>
               <RefreshCw className={`mr-1 size-3.5 ${apifuliBusy === 'load' ? 'animate-spin' : ''}`} />拉取模型
             </Button>
             <Button size='sm' variant='outline' className='h-7 text-xs' disabled={!!apifuliBusy} onClick={() => void speedApifuli()}>

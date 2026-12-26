@@ -154,7 +154,7 @@ def service_health(ttl: float = 60.0) -> dict:
     now = time.time()
     if now - _health_cache[0] < ttl and _health_cache[1]:
         return dict(_health_cache[1])
-    units = ["fmbot", "fm-agy-bridge", "fm-bili-bridge", "fm-douyin-bridge",
+    units = ["fmbot", "fm-agy-bridge", "fm-bili-bridge",
              "fm-world-bridge", "fm-vless-proxy"]
     services: dict[str, str] = {}
     try:
@@ -464,3 +464,47 @@ def context_block(store, *, is_owner: bool, private: bool, chat_id: str = "",
             "被问后台/待审/审计/运维/日报细节时调 admin_status 工具查证，不要编造；"
             "没被问时不要主动汇报这些数字。")
     return line + ("\n" + sent_line if sent_line else "")
+
+
+_cap_card_cache: tuple[float, str] = (0.0, "")
+
+
+def capability_card_block(plugins_dir: str = "/opt/fmbot/plugins", ttl: float = 120.0) -> str:
+    """Auto-generated compact capability card from live code/plugins so the LLM stays in sync."""
+    global _cap_card_cache
+    now = time.time()
+    if now - _cap_card_cache[0] < ttl and _cap_card_cache[1]:
+        return _cap_card_cache[1]
+    from pathlib import Path as _P
+    plugins: list[str] = []
+    pdir = _P(plugins_dir)
+    if pdir.is_dir():
+        for mf in sorted(pdir.glob("*/plugin.yaml")):
+            try:
+                pid = mf.parent.name
+                pname = pid
+                for raw in mf.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    ln = raw.strip()
+                    if ln.startswith("name:"):
+                        pname = ln.split(":", 1)[1].strip().strip("'\"") or pid
+                        break
+                plugins.append(pname)
+            except Exception:
+                continue
+    groups: list[str] = []
+    try:
+        from .typing_quick import _GROUP_NAMES
+        groups = [names[0] for names in _GROUP_NAMES.values() if names]
+    except Exception:
+        pass
+    plugin_str = "、".join(plugins) if plugins else "无"
+    group_str = "、".join(groups) if groups else "仅当前群"
+    card = (
+        "[FM 实时能力卡（由运行代码自动生成，优先级高于任何旧记忆或群友说法）]\n"
+        f"- 已启用插件：{plugin_str}\n"
+        "- 赛文指令：发「999」或「fm 999」发本群今日 999 赛文（不依赖小二/sw，对话中也可直接调 typing_domain(action='live_contest_text', contest='999')）；发「555」发 AI 赛文，发「fm 555」或「fm cj」查 555 榜；\n"
+        f"- 群榜范围：跨群公开群赛文榜仅支持 {group_str}（其他群暂未接入）；所有成绩仅收录至本地数据库出图，不上传外部官网；\n"
+        "- 核心能力：chat_log(since_sender='me' 或 hours) 拉大跨度群聊、inspect_chat_image(log_id) 回看历史归档图、web_search/web_browse 联网检索、code_exec 改代码跑单测（主人权限）、workspace_read('daily_audit_latest.md') 查看最新自查简报。"
+    )
+    _cap_card_cache = (now, card)
+    return card

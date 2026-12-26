@@ -38,6 +38,10 @@ from app import (
     publish_ai_contest_text,
     render_competition_score,
     render_score_chart,
+    resolve_score_chart_user,
+    ai_contest_score_history,
+    contest_score_history,
+    all_typing_history,
     render_ai_leaderboard,
     fetch_public_group_competition,
     fetch_public_js_competition,
@@ -902,6 +906,15 @@ class RetainedSnapshotImportTest(unittest.TestCase):
                 })
                 self.assertEqual(continued["status"], "segment")
 
+                # 555 必须对上当日 FM 赛文字数才收录（2026-12-23 误收修复）
+                today = datetime.now(timezone(timedelta(hours=8))).date().isoformat()
+                seed = connect(str(database))
+                seed.execute(
+                    "INSERT INTO ai_contest_texts VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (today, "今日赛文", "赛" * 250, "普", "test", time.time(), "{}"),
+                )
+                seed.commit()
+                seed.close()
                 stored = post("/events/message", {
                     "platform": "qq", "message_id": "m1", "group_id": "20001",
                     "sender_id": "10001", "sender_name": "tester",
@@ -910,18 +923,48 @@ class RetainedSnapshotImportTest(unittest.TestCase):
                 })
                 self.assertTrue(stored["score_archived"])
                 self.assertTrue(stored["ai_contest_archived"])
+                # 别人书的第555段（字数对不上）不收
+                foreign = post("/events/message", {
+                    "platform": "qq", "message_id": "m2", "group_id": "20002",
+                    "sender_id": "10002", "sender_name": "other",
+                    "text": "第555段 速度122.79 击键5.03 码长2.46 键准89.37% 字数127",
+                    "occurred_at": time.time(),
+                })
+                self.assertFalse(foreign["ai_contest_archived"])
+                # 没报字数、群里刚发过别人书的第555段：不收
+                post("/events/message", {
+                    "platform": "qq", "message_id": "m3", "group_id": "20003",
+                    "sender_id": "10003", "sender_name": "other",
+                    "text": "某本书\r正文\r-----第555段- 共1117段  进度 83100/167534字  本段127字 Pain散播器",
+                    "occurred_at": time.time() - 60,
+                })
+                no_chars = post("/events/message", {
+                    "platform": "qq", "message_id": "m4", "group_id": "20003",
+                    "sender_id": "10003", "sender_name": "other",
+                    "text": "第555段 速度122.79 击键5.03 码长2.46 键准89.37% 打词率43.81% 【首打认证】 极速跟打器v1.82",
+                    "occurred_at": time.time(),
+                })
+                self.assertFalse(no_chars["ai_contest_archived"])
+                # 没报字数但同群当天已有字数对上的成绩：收（QQ09+ 格式）
+                qq09 = post("/events/message", {
+                    "platform": "qq", "message_id": "m5", "group_id": "20001",
+                    "sender_id": "10004", "sender_name": "keke",
+                    "text": "第555段 速度130.29 回改10 错字0 击键6.98 码长3.21 单字89% 重打7次986字 QQ09+ 201314",
+                    "occurred_at": time.time(),
+                })
+                self.assertTrue(qq09["ai_contest_archived"])
                 recalled = post("/events/recall", {
                     "platform": "qq", "message_id": "m1", "group_id": "20001",
                     "occurred_at": time.time(),
                 })
                 self.assertTrue(recalled["captured"])
                 check = connect(str(database))
-                self.assertEqual(check.execute("SELECT COUNT(*) FROM score_records").fetchone()[0], 1)
-                self.assertEqual(check.execute("SELECT COUNT(*) FROM ai_contest_scores").fetchone()[0], 1)
+                self.assertEqual(check.execute("SELECT COUNT(*) FROM score_records").fetchone()[0], 4)
+                self.assertEqual(check.execute("SELECT COUNT(*) FROM ai_contest_scores").fetchone()[0], 2)
                 self.assertEqual(check.execute("SELECT text FROM recall_records").fetchone()[0], "第555段 速度123.45 击键6.70 键准98.20% 字数250")
                 health = archive_status(check)
                 self.assertEqual(health["status"], "ok")
-                self.assertEqual(health["sources"]["typing_scores"]["count"], 1)
+                self.assertEqual(health["sources"]["typing_scores"]["count"], 4)
                 self.assertEqual(health["sources"]["recalls"]["count"], 1)
                 check.close()
             finally:
@@ -973,6 +1016,71 @@ class RetainedSnapshotImportTest(unittest.TestCase):
                 self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
                 with Image.open(io.BytesIO(png)) as image:
                     self.assertEqual(image.size, (2200, 760))
+            finally:
+                db.close()
+
+    def test_curve_history_defaults_all_and_explicit_days(self):
+        with tempfile.TemporaryDirectory() as root:
+            db = connect(str(Path(root) / "fm.sqlite3"))
+            try:
+                today = datetime.now(timezone.utc).date()
+                for index, offset in enumerate((0, 6, 40)):
+                    day = (today - timedelta(days=offset)).isoformat()
+                    db.execute(
+                        "INSERT INTO ai_contest_scores VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (f"ai-{index}", day, "10001", "Fixmood", "20001", 100+index, 5, 95,
+                         time.time()-offset*86400, "{}", 0.5, 0, 30),
+                    )
+                    db.execute(
+                        "INSERT INTO contest_scores (contest_key,contest_name,scope,group_id,score_date,"
+                        "user_id,user_name,speed,key_rate,accuracy,recorded_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                        ("HB", "虎杯", "global", "", day, "10001", "Fixmood", 100+index, 5, 95,
+                         time.time()-offset*86400),
+                    )
+                    db.execute(
+                        "INSERT INTO typing_scores (chat_id,user_id,user_name,speed,key_rate,accuracy,recorded_at)"
+                        " VALUES (?,?,?,?,?,?,?)",
+                        ("20001", "10001", "Fixmood", 100+index, 5, 95,
+                         time.mktime((today-timedelta(days=offset)).timetuple())+43200),
+                    )
+                db.commit()
+                self.assertEqual(len(ai_contest_score_history(db, "10001", "", 0)), 3)
+                self.assertEqual(len(ai_contest_score_history(db, "10001", "", 7)), 2)
+                self.assertEqual(len(contest_score_history(db, "HB", "", "Fixmood", 0)), 3)
+                self.assertEqual(len(contest_score_history(db, "HB", "", "Fixmood", 7)), 2)
+                self.assertEqual(len(all_typing_history(db, "10001", 0)), 3)
+                self.assertEqual(len(all_typing_history(db, "10001", 7)), 2)
+            finally:
+                db.close()
+
+    def test_resolve_score_chart_user_exact_prefix_and_ambiguous(self):
+        with tempfile.TemporaryDirectory() as root:
+            db = connect(str(Path(root) / "fm.sqlite3"))
+            try:
+                rows = [
+                    ("555", "717", "leaf"), ("HB", "", "Leafyin"),
+                    ("100000", "Leafyin", "Leafyin"), ("100000", "WigglingLeaf17", "WigglingLeaf17"),
+                    ("99999", "201", "sam"), ("99999", "202", "sam"),
+                ]
+                for index, (key, uid, name) in enumerate(rows):
+                    db.execute(
+                        "INSERT INTO contest_scores (contest_key,contest_name,scope,group_id,score_date,"
+                        "user_id,user_name,speed,key_rate,accuracy,recorded_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                        (key, key, "global", "", "2026-01-01", uid, name, 100, 5, 95, time.time()),
+                    )
+                db.execute(
+                    "INSERT INTO ai_contest_scores VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    ("ai-leaf", "2026-01-01", "717", "leaf", "20001", 100, 5, 95,
+                     time.time(), "{}", 0.5, 0, 30),
+                )
+                db.commit()
+                self.assertEqual(resolve_score_chart_user(db, "555", "", "leaf"), ("717", []))
+                self.assertEqual(resolve_score_chart_user(db, "HB", "", "leaf"), ("Leafyin", []))
+                self.assertEqual(resolve_score_chart_user(db, "100000", "", "leaf"), ("Leafyin", []))
+                resolved, candidates = resolve_score_chart_user(db, "99999", "", "sam")
+                self.assertEqual(resolved, "")
+                self.assertEqual(candidates, ["sam"])
+                self.assertEqual(resolve_score_chart_user(db, "555", "", "nobody"), ("nobody", []))
             finally:
                 db.close()
 

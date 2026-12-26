@@ -34,7 +34,10 @@ def typing(tmp_path, monkeypatch):
     ctx = {"source": "qq", "chat_kind": "group", "chat_id": "9001", "sender_id": "101", "sender_name": "群友"}
 
     def execute(action, **args):
-        return registry.execute("typing_domain", {"action": action, **args}, ctx)
+        eff_ctx = {**ctx, "typing_quick": True} if action in (
+            "contest_chart_image", "rank_table_image", "ai_contest_leaderboard_image", "competition_score_image"
+        ) else ctx
+        return registry.execute("typing_domain", {"action": action, **args}, eff_ctx)
 
     return execute, registry, calls, transport, responses, transport_responses
 
@@ -141,11 +144,26 @@ def test_reports_pass_filters_and_reject_wrong_date(typing, monkeypatch):
     chart = fetched[-1][1]
     assert chart["group_id"] == ["梦幻打字阁"] and chart["metric"] == ["accuracy"]
     assert chart["name"] == ["南山"] and chart["user"] == ["南山"] and chart["days"] == ["14"]
+    assert execute("contest_chart_image", query="555", mode="trend", days=30)["ok"]
+    assert fetched[-1][1]["user"] == ["101"] and fetched[-1][1]["days"] == ["30"]
+    assert execute("contest_chart_image", query="555", mode="trend")["ok"]
+    assert fetched[-1][1]["days"] == ["0"]  # 省略天数=全部历史
+    assert execute("contest_chart_image", query="HB", mode="trend", days=7)["ok"]
+    assert fetched[-1][1]["days"] == ["7"]
+    def ambiguous_fetch(url, **_):
+        from urllib.error import HTTPError
+        import io as _io
+        raise HTTPError(url, 409, "conflict", {}, _io.BytesIO(
+            b'{"error":"ambiguous_user","message":"matched multiple"}'))
+    monkeypatch.setattr(tool_module, "fetch_bytes", ambiguous_fetch)
+    ambiguous = execute("contest_chart_image", query="555", mode="trend", user="leaf")
+    assert ambiguous["ambiguous"] and ambiguous["message"] == "matched multiple"
+    monkeypatch.setattr(tool_module, "fetch_bytes", fetch)
     assert execute("rank_table_image", query="HB", date="2026-01-05")["ok"]
     assert fetched[-1] == ("/reports/live-competition.png", {"source": ["tiger"], "date": ["2026-01-05"], "combined": ["1"]})
     assert not execute("rank_table_image", query="HB", date="2026-01-06")["ok"]
     assert not execute("contest_search", date="2026-02-30")["ok"]
-    assert len(fetched) == len(transport) == 2
+    assert len(fetched) == len(transport) == 5
 
 
 def test_library_search_and_pick_filter_classified_genre_and_form(typing):
@@ -167,7 +185,7 @@ def test_library_search_and_pick_filter_classified_genre_and_form(typing):
 
 
 def test_quick_rank_keeps_date_group_and_metric():
-    assert typing_quick_command("FM 2026年1月5日虎杯排行榜")["date"] == "2026-01-05"
+    assert typing_quick_command("FM 2026年1月5日虎杯排行榜") is None
     assert typing_quick_command("梦幻打字阁排行榜")["group"] == "776227233"
     chart = typing_quick_command("FM 「南山」的近2周虎杯键准曲线")
     assert chart["user"] == "南山" and chart["days"] == 14 and chart["metric"] == "accuracy"

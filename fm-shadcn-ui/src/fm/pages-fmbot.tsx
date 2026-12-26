@@ -57,7 +57,7 @@ const SKILL_CN: Record<string,string> = {
   chat_log:'聊天记录', chat_search:'聊天搜索', memory_search:'记忆搜索', sender_memory:'发送者记忆',
   memory_save:'保存记忆', qq_like_max:'QQ 点赞', qzone_publish:'发 QQ 空间', qzone_read:'读 QQ 空间',
   qzone_interact:'QQ 空间互动', world_where:'世界足迹位置', world_go:'世界足迹移动', bili_hot:'B站热门',
-  bili_search:'B站搜索', douyin_hot:'抖音热门', douyin_inspect:'抖音解析', fanqie_reading:'番茄阅读',
+  bili_search:'B站搜索', fanqie_reading:'番茄阅读',
   typing_domain:'打字发文', ai_draw:'AI 生图', audio_generate:'音频生成', typst_render:'Typst 渲染',
   meme_pick:'表情包选取', send_file:'发送文件', qq_group_members:'群成员列表', qq_member_info:'成员信息',
   relay_message:'消息转发', project_manage:'项目管理', code_exec:'代码执行', code_git:'Git 操作',
@@ -1147,7 +1147,7 @@ export function FmbotPage() {
                     const sender = senderLabel(t)
                     return (
                       <div key={t.id}>
-                      {showDay && <div className='sticky top-0 z-[1] -mx-1 bg-card/95 px-1 py-1 text-[11px] font-semibold text-muted-foreground backdrop-blur-sm'>{dayLabel}</div>}
+                      {showDay && <div className='sticky top-0 z-[1] -mx-1 bg-card px-1 py-1 text-[11px] font-semibold text-muted-foreground'>{dayLabel}</div>}
                       <button
                         type='button'
                         onClick={() => setSelectedTraceId(t.id)}

@@ -120,9 +120,9 @@ def _read_life_context(user_text: str) -> str:
     except Exception:
         pass
 
-    # 2. Recent Bilibili / Douyin / Qzone first-person memory when relevant or casual
+    # 2. Recent Bilibili / Qzone first-person memory when relevant or casual
     low = (user_text or "").lower()
-    if any(k in low for k in ("b站", "bilibili", "视频", "刚看", "刷到", "抖音", "空间", "说说", "动态", "在干嘛", "吃啥", "在哪")):
+    if any(k in low for k in ("b站", "bilibili", "视频", "刚看", "刷到", "空间", "说说", "动态", "在干嘛", "吃啥", "在哪")):
         try:
             bp = Path("/opt/fm-bili-bridge/history/records.json")
             if bp.is_file():
@@ -221,44 +221,38 @@ def build_persona_context(
     return "\n\n".join(blocks)
 
 
-def _split_native_paragraphs(clean: str, max_bubbles: int = 2, single_limit: int = 750) -> list[str]:
-    """Keep standard QQ replies inside 1 spacious bubble with preserved blank lines; only split truly long replies (>550 chars) cleanly on blank lines."""
-    # Normalize 3+ newlines into double-newline paragraph spacing
+def _split_native_paragraphs(clean: str, max_bubbles: int = 0, single_limit: int = 3500) -> list[str]:
+    """QQ 单条上限内整条发完（默认 3500 字）；超长才按段落/行分片，绝不丢内容。"""
     normalized = re.sub(r"\n{3,}", "\n\n", clean).strip()
     if not normalized or len(normalized) <= single_limit:
         return [normalized] if normalized else []
-
-    tokens: list[str] = []
-
-    def _hold_fence(m: re.Match) -> str:
-        tokens.append(m.group(0))
-        return f"\x00FENCE{len(tokens) - 1}\x00"
-
-    held = re.sub(r"```[\s\S]*?```", _hold_fence, normalized)
-    raw_paras = [p.strip() for p in re.split(r"\n\s*\n+", held) if p.strip()]
-    for idx, p in enumerate(raw_paras):
-        for t_i, tok in enumerate(tokens):
-            p = p.replace(f"\x00FENCE{t_i}\x00", tok)
-        raw_paras[idx] = p
-
-    if len(raw_paras) <= 1:
-        return [normalized]
-
-    # Pack paragraphs evenly into at most max_bubbles (default 2) keeping \n\n inside each bubble
-    target_per = max(200, (len(normalized) // max(1, max_bubbles)) + 40)
+    paras = [x.strip() for x in re.split(r"\n\s*\n+", normalized) if x.strip()]
+    units: list[str] = []
+    for para in paras:
+        if len(para) <= single_limit:
+            units.append(para)
+            continue
+        cur = ""
+        for line in para.split("\n"):
+            while len(line) > single_limit:
+                if cur:
+                    units.append(cur); cur = ""
+                units.append(line[:single_limit]); line = line[single_limit:]
+            if cur and len(cur) + 1 + len(line) > single_limit:
+                units.append(cur); cur = line
+            else:
+                cur = f"{cur}\n{line}" if cur else line
+        if cur:
+            units.append(cur)
     bubbles: list[str] = []
-    cur: list[str] = []
-    cur_len = 0
-    for para in raw_paras:
-        if cur and (cur_len + len(para) > target_per) and len(bubbles) + 1 < max_bubbles:
-            bubbles.append("\n\n".join(cur))
-            cur = [para]
-            cur_len = len(para)
+    cur = ""
+    for unit in units:
+        if cur and len(cur) + 2 + len(unit) > single_limit:
+            bubbles.append(cur); cur = unit
         else:
-            cur.append(para)
-            cur_len += len(para) + 2
+            cur = f"{cur}\n\n{unit}" if cur else unit
     if cur:
-        bubbles.append("\n\n".join(cur))
+        bubbles.append(cur)
     return bubbles
 
 
@@ -298,11 +292,10 @@ def format_reply(text: str, is_hl: bool = False, platform: str = "qq") -> list[s
         return parts[:4] if parts else [clean]
 
     if not allow_md:
-        return _split_native_paragraphs(clean, max_bubbles=2, single_limit=750)
+        return _split_native_paragraphs(clean, single_limit=3500)
 
-    if len(clean) > 1600:
-        chunks = [c.strip() for c in clean.split("\n\n") if c.strip()]
-        return chunks[:4] if chunks else [clean[:1600]]
+    if len(clean) > 4000:
+        return _split_native_paragraphs(clean, single_limit=4000)
     return [clean]
 
 

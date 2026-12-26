@@ -1,13 +1,13 @@
 import { useEffect, useState, type ComponentType, type ReactNode } from 'react'
 import {
-  Activity, BookOpen, Brain, Compass, Globe, Puzzle, QrCode, Settings, ShieldCheck, SlidersHorizontal, Sparkles, Trophy, Tv, UserRound, Users, Video,
+  Activity, BookOpen, Brain, Compass, Globe, Puzzle, QrCode, Settings, ShieldCheck, SlidersHorizontal, Sparkles, Trophy, Tv, UserRound, Users,
 } from 'lucide-react'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { PageHeader } from './app'
 import { HumanlikePage, MemoryPage, PluginsPage } from './pages-ai'
 import { GroupsPage, LibraryPage, MembersPage, TypingPage } from './pages-hub'
 import { BehaviorPage } from './pages-behavior'
-import { BiliPage, ConfigPage, DouyinPage, OpsPage, ProxyPage, QQPage, SecurityPage, WorldPage } from './pages-sys'
+import { BiliPage, ConfigPage, OpsPage, ProxyPage, QQPage, SecurityPage, WorldPage } from './pages-sys'
 
 type SubTab = {
   key: string
@@ -115,7 +115,6 @@ export function ExplorePage() {
       title='冲浪与足迹'
       tabs={[
         { key: 'bili', label: 'B站冲浪', icon: Tv, component: BiliPage },
-        { key: 'douyin', label: '抖音连接', icon: Video, component: DouyinPage },
         { key: 'world', label: '世界足迹', icon: Compass, component: WorldPage },
       ]}
     />

@@ -19,6 +19,24 @@ from .legacy_chat import LegacyChat, RECENT_THREAD_SECONDS
 _TOOL_OK_STATUSES = {"ok", "segment", "stopped", "empty", "published", "existing", "success", "done"}
 _TOOL_FAIL_STATUSES = {"failed", "error", "timeout", "rate_limited"}
 
+def format_log_image_suffix(row: dict) -> str:
+    raw = row.get("image_urls")
+    if isinstance(raw, list):
+        imgs = [u for u in raw if str(u).strip()]
+    elif isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+            imgs = [u for u in parsed if str(u).strip()] if isinstance(parsed, list) else []
+        except (TypeError, ValueError):
+            imgs = []
+    else:
+        imgs = []
+    lid = row.get("id")
+    if imgs and lid:
+        return f" [可查历史图 log_id={lid}, 共{len(imgs)}张]"
+    return ""
+
+
 def normalize_tool_ok(res) -> bool:
     """统一工具成功判定：ok 字段优先，其次 status，最后 error。
     typing/fanqie/qzone 正常返回不带 ok（带 status），不能记失败；
@@ -1380,6 +1398,44 @@ class StateStore:
         with self._lock, self._conn() as c:
             c.execute("UPDATE room_logs SET image_urls=? WHERE id=?", (json.dumps(images), log_id))
 
+    def update_room_log_content(self, log_id: int, content: str, image_urls: list[str] | None = None) -> None:
+        txt = " ".join((content or "").split()).strip()[:600]
+        if not log_id or not txt:
+            return
+        with self._lock, self._conn() as c:
+            if image_urls is not None:
+                c.execute("UPDATE room_logs SET content=?, image_urls=? WHERE id=?",
+                          (txt, json.dumps(image_urls), int(log_id)))
+            else:
+                c.execute("UPDATE room_logs SET content=? WHERE id=?", (txt, int(log_id)))
+
+    def get_room_log(self, log_id: int) -> dict | None:
+        if not log_id:
+            return None
+        with self._lock, self._conn() as c:
+            row = c.execute(
+                "SELECT id, conv_key, sender_id, sender_name, content, created_at, image_urls "
+                "FROM room_logs WHERE id=?",
+                (int(log_id),),
+            ).fetchone()
+        if row is None:
+            return None
+        try:
+            imgs = json.loads(row["image_urls"] or "[]")
+            if not isinstance(imgs, list):
+                imgs = []
+        except (TypeError, ValueError):
+            imgs = []
+        return {
+            "id": int(row["id"]),
+            "conv_key": str(row["conv_key"] or ""),
+            "sender_id": str(row["sender_id"] or ""),
+            "sender_name": str(row["sender_name"] or ""),
+            "content": str(row["content"] or ""),
+            "created_at": float(row["created_at"] or 0.0),
+            "image_urls": [str(u) for u in imgs if str(u).strip()],
+        }
+
     def room_log_image_refs(self, conv_key: str, sender_id: str = "",
                             since: float = 0.0, until: float = 0.0) -> list[str]:
         """Archived media refs from room logs near a point in time.
@@ -1413,24 +1469,50 @@ class StateStore:
                 return refs[:4]
         return []
 
-    def recent_room_logs(self, conv_key: str, limit: int = 25, keyword: str = "") -> list[dict]:
-        lim = max(1, min(80, int(limit)))
+    def recent_room_logs(
+        self,
+        conv_key: str,
+        limit: int = 25,
+        keyword: str = "",
+        since_ts: float = 0.0,
+        before_ts: float = 0.0,
+    ) -> list[dict]:
+        lim = max(1, min(250, int(limit)))
         kw = (keyword or "").strip()
+        where = ["conv_key=?"]
+        params: list[object] = [conv_key]
+        if since_ts and float(since_ts) > 0:
+            where.append("created_at >= ?")
+            params.append(float(since_ts))
+        if before_ts and float(before_ts) > 0:
+            where.append("created_at < ?")
+            params.append(float(before_ts))
+        if kw:
+            like = f"%{kw}%"
+            where.append("(content LIKE ? OR sender_name LIKE ?)")
+            params.extend([like, like])
+        sql = (
+            "SELECT id, sender_id, sender_name, content, created_at, image_urls FROM room_logs "
+            "WHERE " + " AND ".join(where) + " ORDER BY created_at DESC, id DESC LIMIT ?"
+        )
+        params.append(lim)
         with self._lock, self._conn() as c:
-            if kw:
-                like = f"%{kw}%"
-                rows = c.execute(
-                    "SELECT sender_id, sender_name, content, created_at FROM room_logs "
-                    "WHERE conv_key=? AND (content LIKE ? OR sender_name LIKE ?) ORDER BY created_at DESC, id DESC LIMIT ?",
-                    (conv_key, like, like, lim),
-                ).fetchall()
-            else:
-                rows = c.execute(
-                    "SELECT sender_id, sender_name, content, created_at FROM room_logs "
-                    "WHERE conv_key=? ORDER BY created_at DESC, id DESC LIMIT ?",
-                    (conv_key, lim),
-                ).fetchall()
+            rows = c.execute(sql, tuple(params)).fetchall()
         return [dict(r) for r in reversed(rows)]
+
+    def last_sender_log_ts(self, conv_key: str, sender: str, exclude_within_s: float = 90.0) -> float:
+        snd = (sender or "").strip()
+        if not conv_key or not snd:
+            return 0.0
+        cutoff = time.time() - max(0.0, float(exclude_within_s))
+        with self._lock, self._conn() as c:
+            row = c.execute(
+                "SELECT created_at FROM room_logs WHERE conv_key=? "
+                "AND (sender_id=? OR sender_name LIKE ?) AND created_at < ? "
+                "ORDER BY created_at DESC, id DESC LIMIT 1",
+                (conv_key, snd, f"%{snd}%", cutoff),
+            ).fetchone()
+        return float(row[0]) if row and row[0] else 0.0
 
     def search_room_logs(
         self,
@@ -1466,7 +1548,7 @@ class StateStore:
         with self._lock, self._conn() as c:
             total = int(c.execute("SELECT COUNT(*) FROM room_logs" + wsql, tuple(params)).fetchone()[0])
             rows = c.execute(
-                "SELECT conv_key, sender_id, sender_name, content, created_at FROM room_logs"
+                "SELECT id, conv_key, sender_id, sender_name, content, created_at, image_urls FROM room_logs"
                 + wsql
                 + " ORDER BY created_at DESC, id DESC LIMIT ?",
                 tuple(params) + (lim,),

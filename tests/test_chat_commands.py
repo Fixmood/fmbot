@@ -199,7 +199,7 @@ def test_matrix_native_recall_without_bare_owner_shortcuts(tmp_path, monkeypatch
                    "content": {"msgtype": "m.text", "body": text}}
             ok, cleaned, owner, eid = mx._should_handle_event("!room:test", evt)
             assert ok and owner
-            await mx._dispatch("!room:test", evt["sender"], cleaned, owner, eid, admin_command=evt.get("_fm_admin_command"))
+            await mx._dispatch("!room:test", evt["sender"], cleaned, owner, eid, admin_command=evt.get("_fm_admin_command"), plugin=evt.get("_fm_plugin"))
 
     asyncio.run(exercise())
     assert "已撤回 1 条" in replies[0]
@@ -276,7 +276,7 @@ def test_followup_and_custom_triggers_are_room_and_sender_scoped(tmp_path, monke
     store.chat_triggers("mx_room_!room:test", "add", ["小风"])
     evt = {"type": "m.room.message", "event_id": "$trigger", "sender": "@reader:test",
            "content": {"msgtype": "m.text", "body": "小风，555"}}
-    assert mx._should_handle_event("!room:test", evt)[0] and evt["_fm_typing_command"]["action"] == "ai_contest_text"
+    assert mx._should_handle_event("!room:test", evt)[0] and evt["_fm_typing_command"]["action"] == "rank_table_image"
 
 
 def test_task_halt_and_recall_only_cancel_matching_runs(tmp_path):

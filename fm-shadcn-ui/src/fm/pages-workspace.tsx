@@ -238,7 +238,7 @@ export function Lightbox({ images, index, onClose }: { images: string[]; index: 
       onClick={() => close()}
       onTouchStart={onTouchStart} onTouchMove={onTouchMove} onTouchEnd={onTouchEnd}>
       <button type='button' aria-label='关闭预览' data-testid='fm-lightbox-close'
-        className='absolute right-4 z-10 flex size-11 items-center justify-center rounded-full bg-white/15 text-2xl leading-none text-white backdrop-blur active:bg-white/30'
+        className='absolute right-4 z-10 flex size-11 items-center justify-center rounded-full bg-zinc-800 text-2xl leading-none text-white active:bg-zinc-700'
         style={{ top: 'max(1rem, env(safe-area-inset-top))' }}
         onClick={(e) => { e.stopPropagation(); close() }}>×</button>
       {images.length > 1 && (
@@ -1399,7 +1399,7 @@ export function ChatPage() {
       </div>
 
       <div className={cn('relative h-full max-h-full min-h-0 min-w-0 flex-col overflow-hidden bg-muted/10 md:flex', mobileView === 'list' ? 'hidden' : 'flex')}>
-        <div className='fm-chat-head flex h-14 shrink-0 items-center justify-between gap-2 border-b bg-card/90 px-3 backdrop-blur-sm sm:px-4'>
+        <div className='fm-chat-head flex h-14 shrink-0 items-center justify-between gap-2 border-b bg-card px-3 sm:px-4'>
           <div className='flex min-w-0 flex-1 items-center gap-2.5'>
             <Button variant='ghost' size='icon' data-mobile-back aria-label='返回会话列表'
               className='size-10 shrink-0 md:hidden' onClick={() => setMobileView('list')}>
@@ -1797,7 +1797,7 @@ export function HistoryPage() {
             const scoreOpen = !!expandedScores[String(m.id)]
             return (
               <div key={m.id}>
-              {showDay && day && <div className='sticky top-0 z-10 -mx-2 bg-card/95 px-2 py-1.5 text-xs font-semibold text-muted-foreground backdrop-blur-sm'>{day}</div>}
+              {showDay && day && <div className='sticky top-0 z-10 -mx-2 bg-card px-2 py-1.5 text-xs font-semibold text-muted-foreground'>{day}</div>}
               <div className='fm-msg-row flex items-start gap-3 rounded-md px-2 py-2.5 hover:bg-muted/40'>
                 <input type='checkbox' aria-label='选择该消息' className='mt-2 shrink-0' checked={!!selected[String(m.id)]} onChange={() => toggleSelect(m)} />
                 <QQAvatar id={m.is_bot ? '3471095459' : m.sender_id} name={msgSender(m)} />

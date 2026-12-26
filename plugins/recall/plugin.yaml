@@ -1,0 +1,8 @@
+id: recall
+name: 撤回
+version: 1.0.0
+api_version: 1
+author: FM
+description: 撤回开放给所有人（只能撤自己对话里机器人那条），撤回全部仅主人，纯规则不走模型。
+config:
+  bot_name: fm

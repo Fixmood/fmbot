@@ -876,7 +876,7 @@ def _trig_typing_command(text: str, addressed: bool = False) -> bool:
             r"(?:谁最快|前三|前十|排行榜|成绩曲线)", compact))
     if _trig_novel_command(text, addressed):
         return True
-    if compact in ("jb", "jsb", "hb") and addressed:
+    if compact in ("jb", "jbs", "jsb", "hb") and addressed:
         return True
     if compact == "555":
         return True
@@ -4289,7 +4289,7 @@ class Api(BaseHTTPRequestHandler):
                         _it["today_messages"], _last_ts, _it["fm_replies_today"] = _hit
                         _it["last_at"] = datetime.fromtimestamp(_last_ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if _last_ts else ""
                     if _it.get("platform") == "matrix" and (not _it.get("name") or _it.get("name") == _gid):
-                        _it["name"] = "MX魔然" if _gid.startswith("!juVz") else f"Matrix 房间 ·{_gid[-6:]}"
+                        _it["name"] = "MX魔然" if _gid.startswith("!juVz") else ("FM测试群" if _gid.startswith("!yYDa") else f"Matrix 房间 ·{_gid[-6:]}")
                         _it["group_name"] = _it["name"]
                 enriched.sort(key=lambda x: (str(x.get("last_at") or ""), int(x.get("today_messages") or 0)), reverse=True)
                 data = {
@@ -4898,112 +4898,8 @@ class Api(BaseHTTPRequestHandler):
                     raise v2.ApiError(str(exc), 403)
                 except RuntimeError as exc:
                     raise v2.ApiError(str(exc), 502)
-            elif route == "douyin/status":
-                data = json.loads(urlopen(Request("http://172.20.0.1:18789/login/status", method="GET"), timeout=15.0).read().decode("utf-8"))
-            elif route == "douyin/login":
-                if self.command != "POST":
-                    method_not_allowed("POST")
-                    return
-                if not self.require_admin():
-                    return
-                data = json.loads(urlopen(Request("http://172.20.0.1:18789/login/start", data=b"{}", headers={"Content-Type": "application/json"}, method="POST"), timeout=38.0).read().decode("utf-8"))
-            elif route == "douyin/logout":
-                if self.command != "POST":
-                    method_not_allowed("POST")
-                    return
-                if not self.require_admin():
-                    return
-                data = json.loads(urlopen(Request("http://172.20.0.1:18789/logout", data=b"{}", headers={"Content-Type": "application/json"}, method="POST"), timeout=15.0).read().decode("utf-8"))
-            elif route == "douyin/browse":
-                if self.command != "POST":
-                    method_not_allowed("POST")
-                    return
-                payload = self.read_json() or {}
-                req = Request("http://172.20.0.1:18789/browse", data=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json"}, method="POST")
-                data = json.loads(urlopen(req, timeout=45.0).read().decode("utf-8"))
-            elif route == "douyin/verify/action":
-                if self.command != "POST":
-                    method_not_allowed("POST")
-                    return
-                if not self.require_admin():
-                    return
-                payload = self.read_json() or {}
-                req = Request("http://172.20.0.1:18789/verify/action", data=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json"}, method="POST")
-                data = json.loads(urlopen(req, timeout=22.0).read().decode("utf-8"))
-            elif route == "douyin/verify/submit":
-                if self.command != "POST":
-                    method_not_allowed("POST")
-                    return
-                if not self.require_admin():
-                    return
-                payload = self.read_json() or {}
-                req = Request("http://172.20.0.1:18789/verify/submit", data=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json"}, method="POST")
-                data = json.loads(urlopen(req, timeout=28.0).read().decode("utf-8"))
-            elif route == "douyin/cookies/import":
-                if self.command != "POST":
-                    method_not_allowed("POST")
-                    return
-                if not self.require_admin():
-                    return
-                payload = self.read_json() or {}
-                req = Request("http://172.20.0.1:18789/cookies/import", data=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json"}, method="POST")
-                try:
-                    data = json.loads(urlopen(req, timeout=45.0).read().decode("utf-8"))
-                except HTTPError as exc:
-                    err_body = exc.read().decode("utf-8", "ignore")
-                    try:
-                        err_json = json.loads(err_body)
-                        raise v2.ApiError(err_json.get("error") or err_body, exc.code)
-                    except v2.ApiError:
-                        raise
-                    except Exception:
-                        raise v2.ApiError(err_body or str(exc), exc.code)
-            elif route == "douyin/history":
-                qs = urlencode({k: v[0] for k, v in query.items() if k in ("source", "limit", "lite") and v})
-                u = "http://172.20.0.1:18789/history" + (("?" + qs) if qs else "")
-                data = json.loads(urlopen(Request(u, method="GET"), timeout=15.0).read().decode("utf-8"))
-            elif route == "douyin/thumb":
-                fname = re.sub(r"[^A-Za-z0-9_.-]", "", arg("file"))
-                if not fname:
-                    raise v2.ApiError("缺少缩略图文件名", 400)
-                u = "http://172.20.0.1:18789/history/thumb?" + urlencode({"file": fname})
-                try:
-                    raw_img = urlopen(Request(u, method="GET"), timeout=10.0).read()
-                except HTTPError as exc:
-                    raise v2.ApiError("缩略图不存在", exc.code)
-                self.send_response(HTTPStatus.OK)
-                self.send_header("Content-Type", "image/jpeg")
-                self.send_header("Cache-Control", "public, max-age=86400")
-                self.send_header("Content-Length", str(len(raw_img)))
-                self.end_headers()
-                self.wfile.write(raw_img)
-                return
-            elif route == "douyin/history/delete":
-                if self.command != "POST":
-                    method_not_allowed("POST")
-                    return
-                if not self.require_admin():
-                    return
-                payload = self.read_json() or {}
-                req = Request("http://172.20.0.1:18789/history/delete", data=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json"}, method="POST")
-                data = json.loads(urlopen(req, timeout=15.0).read().decode("utf-8"))
-            elif route == "douyin/auto/config":
-                if self.command == "POST":
-                    if not self.require_admin():
-                        return
-                    payload = self.read_json() or {}
-                    req = Request("http://172.20.0.1:18789/auto/config", data=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json"}, method="POST")
-                    data = json.loads(urlopen(req, timeout=15.0).read().decode("utf-8"))
-                else:
-                    data = json.loads(urlopen(Request("http://172.20.0.1:18789/auto/config", method="GET"), timeout=15.0).read().decode("utf-8"))
-            elif route == "douyin/auto/run":
-                if self.command != "POST":
-                    method_not_allowed("POST")
-                    return
-                if not self.require_admin():
-                    return
-                req = Request("http://172.20.0.1:18789/auto/run", data=b"{}", headers={"Content-Type": "application/json"}, method="POST")
-                data = json.loads(urlopen(req, timeout=15.0).read().decode("utf-8"))
+            elif route.startswith("douyin/"):
+                raise v2.ApiError("抖音功能已下线", 410)
             elif route.startswith("bili/"):
                 def _bili_call(sub_path: str, method: str = "GET", payload: dict | None = None, timeout: float = 20.0) -> dict:
                     raw_body = json.dumps(payload or {}).encode("utf-8") if method == "POST" else None
@@ -5101,6 +4997,94 @@ class Api(BaseHTTPRequestHandler):
                     if not self.require_admin():
                         return
                     data = _bili_call("/action/comment", "POST", self.read_json() or {}, timeout=20.0)
+                elif route == "bili/profile":
+                    if self.command == "POST":
+                        if not self.require_admin():
+                            return
+                        data = _bili_call("/profile", "POST", self.read_json() or {}, timeout=15.0)
+                    else:
+                        data = _bili_call("/profile", "GET", timeout=15.0)
+                elif route in ("bili/action/like", "bili/action/fav"):
+                    if self.command != "POST":
+                        method_not_allowed("POST")
+                        return
+                    if not self.require_admin():
+                        return
+                    data = _bili_call("/" + route.split("/", 1)[1], "POST", self.read_json() or {}, timeout=25.0)
+                elif route == "bili/bangumi/list":
+                    data = _bili_call("/bangumi/list", "GET", timeout=15.0)
+                elif route == "bili/bangumi/search":
+                    data = _bili_call("/bangumi/search?" + urlencode({"q": arg("q")}), "GET", timeout=20.0)
+                elif route == "bili/bangumi/timeline":
+                    data = _bili_call("/bangumi/timeline", "GET", timeout=20.0)
+                elif route in ("bili/bangumi/add", "bili/bangumi/check", "bili/bangumi/auto_pick"):
+                    if self.command != "POST":
+                        method_not_allowed("POST")
+                        return
+                    if not self.require_admin():
+                        return
+                    data = _bili_call("/" + route.split("/", 1)[1], "POST", self.read_json() or {}, timeout=40.0)
+                elif route == "bili/bangumi/watch":
+                    if self.command != "POST":
+                        method_not_allowed("POST")
+                        return
+                    if not self.require_admin():
+                        return
+                    data = _bili_call("/bangumi/watch", "POST", self.read_json() or {}, timeout=60.0)
+                elif route == "bili/weekly/list":
+                    data = _bili_call("/weekly/list", "GET", timeout=15.0)
+                elif route == "bili/weekly/generate":
+                    if self.command != "POST":
+                        method_not_allowed("POST")
+                        return
+                    if not self.require_admin():
+                        return
+                    data = _bili_call("/weekly/generate", "POST", self.read_json() or {}, timeout=70.0)
+                elif route == "bili/dm/list":
+                    data = _bili_call("/dm/list", "GET", timeout=15.0)
+                elif route == "bili/dm/poll":
+                    if self.command != "POST":
+                        method_not_allowed("POST")
+                        return
+                    if not self.require_admin():
+                        return
+                    data = _bili_call("/dm/poll", "POST", {}, timeout=40.0)
+                elif route == "bili/dynsync/list":
+                    data = _bili_call("/dynsync/list", "GET", timeout=15.0)
+                elif route == "bili/dynsync/poll":
+                    if self.command != "POST":
+                        method_not_allowed("POST")
+                        return
+                    if not self.require_admin():
+                        return
+                    data = _bili_call("/dynsync/poll", "POST", {}, timeout=40.0)
+                elif route == "bili/cmt/list":
+                    data = _bili_call("/cmt/list", "GET", timeout=15.0)
+                elif route == "bili/cmt/poll":
+                    if self.command != "POST":
+                        method_not_allowed("POST")
+                        return
+                    if not self.require_admin():
+                        return
+                    data = _bili_call("/cmt/poll", "POST", {}, timeout=40.0)
+                elif route == "bili/share/preview":
+                    data = _bili_call("/share/preview", "GET", timeout=15.0)
+                elif route in ("bili/dream/state", "bili/dream/list"):
+                    data = _bili_call("/dream/state", "GET", timeout=15.0)
+                elif route == "bili/dream/config":
+                    if self.command != "POST":
+                        method_not_allowed("POST")
+                        return
+                    if not self.require_admin():
+                        return
+                    data = _bili_call("/dream/config", "POST", self.read_json() or {}, timeout=15.0)
+                elif route == "bili/dream/generate":
+                    if self.command != "POST":
+                        method_not_allowed("POST")
+                        return
+                    if not self.require_admin():
+                        return
+                    data = _bili_call("/dream/generate", "POST", {}, timeout=70.0)
                 elif route == "bili/action/dynamic":
                     if self.command != "POST":
                         method_not_allowed("POST")
@@ -5642,7 +5626,17 @@ class Api(BaseHTTPRequestHandler):
                         raise v2.ApiError("日期格式应为 YYYY-MM-DD", 400)
                     if _d > datetime.now().date():
                         raise v2.ApiError("不能生成未来日期的日报", 400)
-                data = proxy_domain_post("/reports/daily/digest", payload, timeout=60)
+                _res = _fmbot_req("POST", "/v1/plugins/group-daily/generate", payload, 60.0)
+                _err = str((_res or {}).get("error") or "") if isinstance(_res, dict) else ""
+                if isinstance(_res, dict) and _res.get("ok") is False and (
+                        "not loaded" in _err or "unreachable" in _err):
+                    # fmbot/插件不可用时走 fm-domain 旧生成路径兜底，日报页不坏
+                    data = proxy_domain_post("/reports/daily/digest", payload, timeout=60)
+                elif isinstance(_res, dict) and _res.get("ok") is False:
+                    raise v2.ApiError(_err or "日报提炼失败", 502)
+                else:
+                    # 与旧 proxy_domain_post 同形 {ok, data:{...}}，前端不变
+                    data = {"ok": True, "data": _res}
                 if isinstance(data, dict) and data.get("ok") is False:
                     raise v2.ApiError(str(data.get("error") or "日报提炼失败"), 502)
                 record_audit("digest", "reports", _date or "today", actor)
@@ -6503,32 +6497,11 @@ class Api(BaseHTTPRequestHandler):
             self.send_error(HTTPStatus.NOT_FOUND)
 
 
-def _digest_auto_loop() -> None:
-    """每天 23:59（Asia/Shanghai）自动生成当日 AI 话题存档，打开日报直接看。"""
-    state_path = STATE_PATH.parent / "digest-auto.json"
+def _nightly_feed_loop() -> None:
+    """群日报自动生成已拆到 group-daily 插件（fmbot on_schedule，
+    23:59 当日 + 00:00-00:30 补跑，账本仍 digest-auto.json）；
+    本循环只保留夜间经验池喂入。"""
     while True:
-        try:
-            now = datetime.now(timezone(timedelta(hours=8)))
-            done = {}
-            try:
-                done = json.loads(state_path.read_text(encoding="utf-8"))
-            except Exception:
-                done = {}
-            target = None
-            if (now.hour, now.minute) >= (23, 59):
-                target = now.strftime("%Y-%m-%d")
-            elif now.hour == 0 and now.minute <= 30:
-                target = (now - timedelta(days=1)).strftime("%Y-%m-%d")
-            if target and done.get("date") != target:
-                data = proxy_domain_post("/reports/daily/digest", {"date": target}, timeout=120)
-                if not (isinstance(data, dict) and data.get("ok") is False):
-                    done = {"date": target, "at": now.isoformat()}
-                    tmp = state_path.with_suffix(".json.tmp")
-                    tmp.write_text(json.dumps(done, ensure_ascii=False), encoding="utf-8")
-                    tmp.replace(state_path)
-                    print(f"[digest-auto] generated {target}", flush=True)
-        except Exception as exc:
-            print(f"[digest-auto] {type(exc).__name__}: {exc}", flush=True)
         try:
             _feed_nightly_experience()
         except Exception as exc:
@@ -6593,7 +6566,7 @@ def main() -> None:
     host = os.environ.get("FM_ADMIN_HOST", "127.0.0.1")
     port = int(os.environ.get("FM_ADMIN_PORT", "8090"))
     read_auth()
-    threading.Thread(target=_digest_auto_loop, daemon=True, name="digest-auto").start()
+    threading.Thread(target=_nightly_feed_loop, daemon=True, name="nightly-feed").start()
     print(f"FM Control Center listening on http://{host}:{port}", flush=True)
     srv = ThreadingHTTPServer((host, port), Api)
     srv.daemon_threads = True

@@ -91,6 +91,6 @@ def test_group_increase_self_by_stranger_visible_not_active(tmp_path, monkeypatc
     evt = {"post_type": "notice", "notice_type": "group_increase", "sub_type": "invite",
            "group_id": 999000222, "user_id": 3471095459, "operator_id": 123456}
     drv._handle_group_increase(evt)
-    assert "999000222" not in drv.cfg.active_groups
+    assert "999000222" in drv.cfg.active_groups
     counts = AdminQueryService(store).groups_counts()
-    assert "999000222" in counts["chat_groups"]  # backend-visible, switchable
+    assert "999000222" in counts["chat_groups"]

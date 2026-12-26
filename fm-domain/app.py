@@ -2016,6 +2016,26 @@ def backfill_contest_scores(db: sqlite3.Connection) -> dict:
         if not mapped:
             unknown[match.group(1)] = unknown.get(match.group(1), 0) + 1
             continue
+        # 特殊段号防误收：实时收录已打标记的按标记；无标记的旧记录
+        # 对 555/99999 按当日正文字数复核，核不上/没报字数的不回填
+        # （555 榜以 ai_contest_scores 为准，回填只是子集，宁缺勿错）。
+        if payload.get("contest_score_valid") is False:
+            skipped += 1
+            continue
+        segment_label = match.group(1).upper()
+        if segment_label in ("555", "99999") and payload.get("contest_score_valid") is not True:
+            raw_text = str(payload.get("raw") or text)
+            parsed_score = parse_typing_score(raw_text) or {}
+            try:
+                score_day = datetime.fromtimestamp(
+                    float(occurred_at or 0), timezone(timedelta(hours=8))
+                ).date().isoformat()
+            except (TypeError, ValueError, OSError, OverflowError):
+                score_day = ""
+            expected_chars = _contest_expected_chars(db, segment_label, score_day)
+            if not expected_chars or int(parsed_score.get("characters") or 0) != expected_chars:
+                skipped += 1
+                continue
         key, name, scope = mapped
         # 每个群不同的赛文必须带 group_id；全群共用的留空
         room = str(group_id or "") if scope == "group" else ""
@@ -4479,6 +4499,18 @@ def number_after(text: str, labels) -> float:
     return 0.0
 
 
+def score_char_count(text: str) -> int:
+    """成绩原文里明报的字数；没报返回 0。
+
+    只认「字数N」和晴跟打的「字N」：不能把「错字2」「重打7次986字」
+    当成本段字数（旧解析 number_after(["字数","字"]) 会误读错字数）。
+    """
+    match = re.search(r"字数\s*(\d+)", text or "")
+    if not match:
+        match = re.search(r"(?<![错单])字\s*(\d+)(?!\s*%)", text or "")
+    return int(match.group(1)) if match else 0
+
+
 def parse_typing_score(text: str):
     segment = re.search(r"第\s*([A-Za-z0-9_-]{1,24})\s*段", text)
     speed = number_after(text, ["速度", "速"])
@@ -4489,8 +4521,126 @@ def parse_typing_score(text: str):
         "speed": speed,
         "keystroke": number_after(text, ["击键", "键速"]),
         "accuracy": number_after(text, ["键准", "准确率"]),
-        "characters": int(number_after(text, ["字数", "字"])),
+        "characters": score_char_count(text),
     }
+
+
+# 今日赛文特殊段号：段号撞上不等于打的是这篇赛文（2026-12-23 五林风
+# Pain散播器第555段本段127字，成绩被误收进 555 AI赛文榜）。
+# 555 是 FM 自己的赛文，必须校验当日正文；其余段号榜单走官网实时，
+# 群成绩只进通用归档，这里给回填路径留一个可校验的标记防误收。
+SPECIAL_CONTEST_SEGMENTS = frozenset({"555", "999", "99999", "100000", "100004", "HB"})
+
+
+def _contest_expected_chars(db, segment: str, competition_date: str):
+    """当日赛文正文字数（本地有正文的才返回，否则 None）。"""
+    try:
+        if segment == "555":
+            row = db.execute(
+                "SELECT body FROM ai_contest_texts WHERE competition_date=?",
+                (competition_date,),
+            ).fetchone()
+            return len(row[0]) if row and row[0] else None
+        if segment == "99999":
+            row = db.execute(
+                "SELECT char_count, content FROM contest_texts "
+                "WHERE competition_date=? AND source_group='极速杯' "
+                "ORDER BY rowid DESC LIMIT 1",
+                (competition_date,),
+            ).fetchone()
+            if row:
+                return int(row[0] or len(row[1] or "")) or None
+    except Exception:
+        return None
+    return None
+
+
+def _latest_segment_issuance(db, group_id: str, segment: str, occurred_at: float):
+    """同群成绩前最近一次同段号发文：'fm' / 'foreign' / ''。
+
+    foreign 指别人整本书分段散播的段（尾巴带「共N段/本段N字」），
+    不是今日赛文；群赛文机器人发的「共N字-…赛文管理系统」不算 foreign。
+    FM 自己发的消息不在 recent_messages 里，所以 FM 发文只能靠
+    别人转发的带 FM发文 尾巴的文本识别，识别不到不等于没发。
+    """
+    if not group_id:
+        return ""
+    try:
+        rows = db.execute(
+            "SELECT text FROM recent_messages WHERE group_id=? "
+            "AND occurred_at<? AND occurred_at>=? AND text LIKE ? "
+            "ORDER BY occurred_at DESC LIMIT 20",
+            (group_id, occurred_at, occurred_at - 12 * 3600, f"%第{segment}段%"),
+        ).fetchall()
+    except Exception:
+        return ""
+    for row in rows:
+        text = str(row[0] or "")
+        if "速度" in text and "-----" not in text:
+            continue  # 成绩行，不是发文
+        if "-----" not in text and "本段" not in text:
+            continue
+        if "FM发文" in text:
+            return "fm"
+        if re.search(r"共\s*\d+\s*段", text) or "散播器" in text:
+            return "foreign"
+        return ""  # 赛文管理系统等正常赛文发文，不下结论
+    return ""
+
+
+def contest_score_valid(db, parsed: dict, text: str, group_id: str,
+                        occurred_at: float, competition_date: str) -> bool:
+    """特殊段号成绩能不能算今日赛文成绩。
+
+    555 严格校验：当日 FM 赛文不存在、明报字数对不上，一律不收；
+    没报字数的格式（QQ09+ 等）要有同群证据——FM 发文、有人喊 555、
+    或同群当天已有字数对上的 555 成绩——且最近一次同段发文不是
+    别人书的段。99999 字数对不上当日极速杯正文不收。其余段号
+    本地无正文可核，只拦最近发文是别人书段的撞号成绩。
+    """
+    segment = str(parsed.get("segment_id") or "").upper()
+    if segment not in SPECIAL_CONTEST_SEGMENTS:
+        return True
+    chars = int(parsed.get("characters") or 0) or score_char_count(text)
+    expected = _contest_expected_chars(db, segment, competition_date)
+    if segment == "555":
+        if not expected:
+            return False
+        if chars:
+            return chars == expected
+        issuance = _latest_segment_issuance(db, group_id, segment, occurred_at)
+        if issuance == "foreign":
+            return False
+        if issuance == "fm":
+            return True
+        if not group_id:
+            return False
+        try:
+            verified = db.execute(
+                "SELECT 1 FROM ai_contest_scores WHERE competition_date=? "
+                "AND group_id=? AND occurred_at<=? LIMIT 1",
+                (competition_date, group_id, occurred_at),
+            ).fetchone()
+            if verified:
+                return True
+            day_start = datetime.strptime(
+                competition_date, "%Y-%m-%d").replace(
+                    tzinfo=timezone(timedelta(hours=8))).timestamp()
+            shouted = db.execute(
+                "SELECT 1 FROM recent_messages WHERE group_id=? "
+                "AND occurred_at>=? AND occurred_at<? "
+                "AND trim(text) IN ('555', 'fm 555', 'FM 555', '555赛文', 'fm555') "
+                "LIMIT 1",
+                (group_id, day_start, occurred_at),
+            ).fetchone()
+            return bool(shouted)
+        except Exception:
+            return False
+    if expected and chars and chars != expected:
+        return False
+    if _latest_segment_issuance(db, group_id, segment, occurred_at) == "foreign":
+        return False
+    return True
 
 
 def score_archive_groups(db: sqlite3.Connection) -> set[str]:
@@ -4708,6 +4858,319 @@ def import_retained_snapshot(db: sqlite3.Connection, snapshot: Path) -> dict:
     }
 
 
+# ── 排行榜图统一样式（2026-12-25 老大定：样图13「正经榜单」+ 护眼降饱和 + 版式精修）──
+# 深灰底、压暗青色标题、单列密表格：排名/头像/用户名/速度/击键/码长/键准/用时/打词率/末列。
+# 末列语义按数据来源：555/群赛文成绩库里是「重打」次数，官网实时榜是「回改」次数，
+# 标错会误导，所以列名由调用方按来源传 last_label，不写死。
+# 头像用真实 QQ 头像（qlogo），本地缓存 7 天，取不到回退彩色圆首字。
+# 555 / 虎杯 / 锦标赛 / 极速杯 / 群赛文 / 全部榜共用这一套绘制。
+
+_RANK_BG = (23, 26, 31)
+_RANK_ZEBRA = (26, 30, 36)
+_RANK_TITLE = (132, 178, 192)
+_RANK_SUB = (122, 132, 144)
+_RANK_HEAD = (96, 106, 118)
+_RANK_NAME = (206, 213, 221)
+_RANK_NUM = (150, 160, 172)
+_RANK_DASH = (82, 92, 104)
+_RANK_LINE = (38, 43, 52)
+_RANK_MEDALS = [(198, 166, 104), (172, 180, 190), (178, 132, 98)]
+_RANK_TINTS = [(40, 36, 27), (33, 38, 46), (42, 35, 29)]
+_RANK_WIDTH = 1400
+_RANK_MARGIN = 56
+_RANK_ROW_H = 48
+_RANK_NAME_X = 182
+# (右对齐 x, 表头)；排名/头像/用户名单独画，末列标签动态
+_RANK_COLS = [(748, "速度"), (856, "击键"), (952, "码长"), (1072, "键准"),
+              (1164, "用时"), (1264, "打词率"), (1344, "重打")]
+
+
+# 速度分级色阶（2026-12-25 重设）：按打字圈档位 200/170/140/120/100/80/60，
+# 色相依次玫瑰→杏橙→金→绿→青→蓝→紫→灰，全部降饱和护眼，相邻档靠色相区分。
+_RANK_SPEED_TIERS = [
+    (200, (216, 138, 150)),
+    (170, (216, 154, 116)),
+    (140, (205, 181, 112)),
+    (120, (132, 188, 148)),
+    (100, (104, 184, 178)),
+    (80, (116, 164, 205)),
+    (60, (154, 148, 205)),
+    (0, (142, 152, 164)),
+]
+
+
+def _rank_speed_color(value: float):
+    for threshold, color in _RANK_SPEED_TIERS:
+        if value >= threshold:
+            return color
+    return _RANK_SPEED_TIERS[-1][1]
+
+
+def _draw_rank_speed_legend(draw, x: int, y: int) -> None:
+    """页脚速度分级图例：档位数字用本档颜色标出。"""
+    font = _rank_font(16)
+    draw.text((x, y), "速度分级", font=font, fill=(104, 114, 126))
+    x += draw.textlength("速度分级", font=font) + 18
+    for threshold, color in _RANK_SPEED_TIERS:
+        label = f"{threshold}+" if threshold else "<60"
+        draw.text((x, y), label, font=font, fill=color)
+        x += draw.textlength(label, font=font) + 22
+
+
+def _rank_canonical_name(value: str) -> str:
+    parts = [p for p in re.split(r"[「」『』（）()\[\]【】\s]+", value or "") if len(p) >= 2]
+    latin = [p for p in parts if re.fullmatch(r"[A-Za-z0-9_]+", p)]
+    return max(latin, key=len) if latin else (max(parts, key=len) if parts else (value or ""))
+
+
+def _rank_resolve_qqs(db, rows: list) -> None:
+    """给没有 QQ 号的行按名字反查成绩库里的 QQ 号（官网榜只有名字）。
+
+    只在名字（含去头衔的规范名）唯一对应一个 QQ 时才采用，撞名宁可不用，
+    避免把别人的头像贴到榜上。
+    """
+    missing = [r for r in rows if not re.fullmatch(r"\d{5,12}", str(r.get("user_id") or ""))]
+    if not missing or db is None:
+        return
+    exact: dict = {}
+    canon: dict = {}
+    try:
+        pairs = db.execute(
+            "SELECT user_name, user_id FROM ai_contest_scores WHERE user_id<>'' "
+            "GROUP BY user_name, user_id "
+            "UNION SELECT user_name, user_id FROM contest_scores WHERE user_id<>'' "
+            "GROUP BY user_name, user_id "
+            "UNION SELECT user_name, user_id FROM competition_scores WHERE user_id<>'' "
+            "GROUP BY user_name, user_id"
+        ).fetchall()
+    except Exception:
+        return
+    for name, uid in pairs:
+        uid = str(uid or "")
+        if not re.fullmatch(r"\d{5,12}", uid):
+            continue
+        exact.setdefault(str(name or ""), set()).add(uid)
+        canon.setdefault(_rank_canonical_name(str(name or "")), set()).add(uid)
+    for row in missing:
+        name = str(row.get("user_name") or "")
+        for table, key in ((exact, name), (canon, _rank_canonical_name(name))):
+            hits = table.get(key) or set()
+            if len(hits) == 1:
+                row["user_id"] = next(iter(hits))
+                break
+
+
+def _qq_avatar_image(qq: str):
+    """真实 QQ 头像（qlogo），缓存到 /data/avatar-cache，7 天刷新。失败返回 None。"""
+    from PIL import Image
+
+    cache_dir = Path(os.environ.get("FM_AVATAR_CACHE", "/data/avatar-cache"))
+    cache_file = cache_dir / f"{qq}.jpg"
+    try:
+        if cache_file.exists() and time.time() - cache_file.stat().st_mtime < 7 * 86400:
+            return Image.open(cache_file).convert("RGB")
+    except Exception:
+        pass
+    try:
+        request = Request(
+            f"https://q1.qlogo.cn/g?b=qq&nk={qq}&s=100",
+            headers={"User-Agent": "Mozilla/5.0"},
+        )
+        with urlopen(request, timeout=4) as response:
+            data = response.read(512 * 1024)
+        image = Image.open(io.BytesIO(data)).convert("RGB")
+        image.load()
+        if image.width < 20 or image.height < 20:
+            return None
+        try:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            tmp = cache_dir / f".{qq}.tmp"
+            tmp.write_bytes(data)
+            tmp.replace(cache_file)
+        except Exception:
+            pass
+        return image
+    except Exception:
+        try:
+            if cache_file.exists():
+                return Image.open(cache_file).convert("RGB")
+        except Exception:
+            pass
+        return None
+
+
+def _rank_avatars(rows: list) -> dict:
+    """并行预取本榜所有真实头像，避免几十人串行等网络。"""
+    qqs = sorted({str(r.get("user_id")) for r in rows
+                   if re.fullmatch(r"\d{5,12}", str(r.get("user_id") or ""))})
+    if not qqs:
+        return {}
+    avatars = {}
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futures = {pool.submit(_qq_avatar_image, qq): qq for qq in qqs}
+        for future in as_completed(futures):
+            try:
+                image = future.result()
+            except Exception:
+                image = None
+            if image is not None:
+                avatars[futures[future]] = image
+    return avatars
+
+
+def _rank_font(size: int, bold: bool = False):
+    from PIL import ImageFont
+
+    font_path = os.environ.get("FM_REPORT_FONT", "/assets/msyh.ttc")
+    try:
+        # msyh.ttc 只有 Regular，全榜统一正常字重，不描边模拟粗体（老大 2026-12-25）
+        return ImageFont.truetype(font_path, size)
+    except Exception:
+        try:
+            return ImageFont.truetype(font_path, size)
+        except Exception:
+            return ImageFont.load_default()
+
+
+def _draw_rank_header(draw, y: int, last_label: str = "重打") -> int:
+    font = _rank_font(17)
+    draw.text((84, y), "排名", font=font, fill=_RANK_HEAD, anchor="ma")
+    draw.text((_RANK_NAME_X, y), "用户名", font=font, fill=_RANK_HEAD)
+    for x, label in _RANK_COLS:
+        if x == _RANK_COLS[-1][0]:
+            label = last_label
+        draw.text((x, y), label, font=font, fill=_RANK_HEAD, anchor="ra")
+    y += 30
+    draw.line((_RANK_MARGIN, y, _RANK_WIDTH - _RANK_MARGIN, y), fill=(52, 59, 70), width=1)
+    return y + 2
+
+
+def _draw_rank_rows(image, draw, rows: list, y: int, avatars: dict) -> int:
+    from PIL import Image, ImageDraw
+
+    name_font = _rank_font(22)
+    name_font_top = _rank_font(22)
+    num_font = _rank_font(21)
+    speed_font = _rank_font(24)
+    rank_font = _rank_font(21)
+    rank_font_top = _rank_font(23)
+    avatar_font = _rank_font(17)
+    palette = [(196, 142, 162), (128, 182, 152), (124, 156, 196), (201, 176, 112),
+               (162, 150, 194), (116, 178, 170), (198, 138, 138), (156, 182, 120)]
+    for index, item in enumerate(rows, 1):
+        top = y + (index - 1) * _RANK_ROW_H
+        cy = top + _RANK_ROW_H // 2
+        if index <= 3:
+            draw.rounded_rectangle((_RANK_MARGIN - 12, top + 3, _RANK_WIDTH - _RANK_MARGIN + 12,
+                                    top + _RANK_ROW_H - 3), radius=8, fill=_RANK_TINTS[index - 1])
+            draw.rounded_rectangle((_RANK_MARGIN - 12, top + 3, _RANK_MARGIN - 9,
+                                    top + _RANK_ROW_H - 3), radius=2, fill=_RANK_MEDALS[index - 1])
+        elif index % 2 == 0:
+            draw.rectangle((_RANK_MARGIN - 12, top, _RANK_WIDTH - _RANK_MARGIN + 12,
+                            top + _RANK_ROW_H), fill=_RANK_ZEBRA)
+        if index > 3:
+            draw.line((_RANK_MARGIN, top + _RANK_ROW_H, _RANK_WIDTH - _RANK_MARGIN,
+                       top + _RANK_ROW_H), fill=_RANK_LINE, width=1)
+        rank_color = _RANK_MEDALS[index - 1] if index <= 3 else (146, 156, 168)
+        if index <= 3:
+            draw.text((84, cy), str(index), font=rank_font_top, fill=rank_color, anchor="mm")
+        else:
+            draw.text((84, cy), str(index), font=rank_font, fill=rank_color, anchor="mm")
+        raw_name = str(item.get("user_name") or "unknown")
+        qq = str(item.get("user_id") or "")
+        avatar = avatars.get(qq)
+        box = (126, cy - 18, 162, cy + 18)
+        if avatar is not None:
+            thumb = avatar.resize((36, 36), Image.LANCZOS)
+            mask = Image.new("L", (36, 36), 0)
+            ImageDraw.Draw(mask).ellipse((0, 0, 36, 36), fill=255)
+            image.paste(thumb, (box[0], box[1]), mask)
+            draw.ellipse(box, outline=(58, 66, 78), width=1)
+        else:
+            first = next((c for c in raw_name if c.isalnum() or "\u4e00" <= c <= "\u9fff"), "?")
+            color = palette[sum(raw_name.encode("utf-8", "ignore")) % len(palette)]
+            draw.ellipse(box, fill=color)
+            draw.text((144, cy), first, font=avatar_font, fill=(35, 40, 48), anchor="mm")
+        name = raw_name
+        used_font = name_font_top if index <= 3 else name_font
+        while name and draw.textlength(name, font=used_font) > 520:
+            name = name[:-1]
+        if name != raw_name:
+            name += "…"
+        if index <= 3:
+            draw.text((_RANK_NAME_X, cy), name, font=used_font, fill=(222, 228, 235), anchor="lm")
+        else:
+            draw.text((_RANK_NAME_X, cy), name, font=used_font, fill=_RANK_NAME, anchor="lm")
+
+        def cell(x, text):
+            draw.text((x, cy), text, font=num_font,
+                      fill=_RANK_DASH if text == "—" else _RANK_NUM, anchor="rm")
+
+        def num(value, fmt="{:.2f}", suffix=""):
+            try:
+                value = float(value or 0)
+            except (TypeError, ValueError):
+                value = 0.0
+            return (fmt.format(value) + suffix) if value > 0 else "—"
+
+        speed = float(item.get("best") or item.get("speed") or 0)
+        draw.text((748, cy), f"{speed:.2f}", font=speed_font,
+                  fill=_rank_speed_color(speed), anchor="rm")
+        cell(856, num(item.get("key")))
+        cell(952, num(item.get("code_length")))
+        cell(1072, num(item.get("accuracy"), suffix="%"))
+        duration = float(item.get("duration_sec") or 0)
+        if duration <= 0 and speed > 0 and float(item.get("characters") or 0) > 0:
+            duration = float(item["characters"]) / speed * 60
+        if duration > 0:
+            total = int(round(duration))
+            text = (f"{total // 3600}:{total % 3600 // 60:02d}:{total % 60:02d}"
+                    if total >= 3600 else f"{total // 60:02d}:{total % 60:02d}")
+        else:
+            text = "—"
+        cell(1164, text)
+        cell(1264, num(item.get("word_rate"), suffix="%"))
+        correction = float(item.get("correction") or 0)
+        cell(1344, f"{correction:.0f}" if correction > 0 else "—")
+    return y + max(1, len(rows)) * _RANK_ROW_H
+
+
+def _render_rank_table_image(db, title: str, subtitle: str, rows: list,
+                             footer: str = "", legend: str = "",
+                             empty_text: str = "今天还没有成绩。",
+                             last_label: str = "重打") -> bytes:
+    """正经榜单版式渲染一张排行榜图（所有赛事共用）。last_label 按数据语义传。"""
+    from PIL import Image, ImageDraw
+
+    _rank_resolve_qqs(db, rows)
+    avatars = _rank_avatars(rows)
+    header_y = 130
+    rows_y = header_y + 32
+    height = rows_y + max(1, len(rows)) * _RANK_ROW_H + 96
+    image = Image.new("RGB", (_RANK_WIDTH, height), _RANK_BG)
+    draw = ImageDraw.Draw(image)
+    draw.text((_RANK_MARGIN, 32), title, font=_rank_font(38), fill=_RANK_TITLE)
+    draw.text((_RANK_MARGIN, 88), subtitle, font=_rank_font(20), fill=_RANK_SUB)
+    _draw_rank_header(draw, header_y, last_label)
+    if rows:
+        _draw_rank_rows(image, draw, rows, rows_y, avatars)
+    else:
+        draw.text((_RANK_MARGIN, rows_y + 12), empty_text,
+                  font=_rank_font(22), fill=(188, 140, 128))
+    foot_y = height - 40
+    draw.line((_RANK_MARGIN, foot_y - 52, _RANK_WIDTH - _RANK_MARGIN, foot_y - 52),
+              fill=_RANK_LINE, width=1)
+    _draw_rank_speed_legend(draw, _RANK_MARGIN, foot_y - 36)
+    if footer:
+        draw.text((_RANK_MARGIN, foot_y), footer, font=_rank_font(17), fill=(104, 114, 126))
+    if legend:
+        draw.text((_RANK_WIDTH - _RANK_MARGIN, foot_y), legend, font=_rank_font(17),
+                  fill=(84, 94, 106), anchor="ra")
+    output = io.BytesIO()
+    image.save(output, "PNG", optimize=True)
+    return output.getvalue()
+
+
 def render_ai_leaderboard(db: sqlite3.Connection, competition_date: str) -> bytes:
     from PIL import Image, ImageDraw, ImageFont
 
@@ -4724,6 +5187,7 @@ def render_ai_leaderboard(db: sqlite3.Connection, competition_date: str) -> byte
         if user_id and user_id not in best:
             item = json.loads(row["source_json"])
             # 新列直接用表里已解析好的字段，不再从原文抠一遍
+            item["user_id"] = user_id
             item["code_length"] = row["code_length"]
             item["retype"] = row["retype"]
             item["word_rate"] = row["word_rate"]
@@ -4745,65 +5209,27 @@ def render_ai_leaderboard(db: sqlite3.Connection, competition_date: str) -> byte
                 break
     title = title or "当日赛文"
 
-    def speed_color(value):
-        if value < 100:
-            return (145, 164, 190)
-        if value < 130:
-            return (100, 181, 246)
-        if value < 150:
-            return (91, 219, 194)
-        if value < 180:
-            return (247, 199, 95)
-        if value < 200:
-            return (255, 154, 102)
-        return (239, 116, 166)
-
-    def accuracy_color(value):
-        return (246, 116, 130) if value < 95 else (91, 219, 194)
-
-    font_path = os.environ.get("FM_REPORT_FONT", "/assets/msyh.ttc")
-    font = lambda size: ImageFont.truetype(font_path, size)
-    width = 1240
-    row_height = 74
-    height = 230 + max(1, len(rows)) * row_height + 70
-    image = Image.new("RGB", (width, height), (20, 24, 31))
-    draw = ImageDraw.Draw(image)
-    draw.rectangle((0, 0, width, 12), fill=(78, 205, 181))
-    draw.text((48, 38), "FM AI赛文排行榜", font=font(40), fill=(244, 247, 252))
-    draw.text((48, 98), f"{competition_date or '日期未知'}  |  《{title}》  |  第555段", font=font(22), fill=(159, 172, 193))
-    columns = [(52, "排名"), (120, "成员"), (430, "速度"), (580, "击键"), (700, "码长"), (820, "打词率"), (950, "重打"), (1060, "键准")]
-    draw.rounded_rectangle((40, 156, 1200, 214), radius=8, fill=(37, 46, 60))
-    for x, label in columns:
-        draw.text((x, 168), label, font=font(20), fill=(184, 196, 214))
-    if not rows:
-        draw.text((52, 240), "当天还没有保存的成绩。", font=font(24), fill=(184, 196, 214))
-    for index, item in enumerate(rows, 1):
-        top = 224 + (index - 1) * row_height
-        fill = (29, 36, 47) if index % 2 else (25, 31, 41)
-        draw.rounded_rectangle((40, top, 1200, top + 62), radius=7, fill=fill)
-        rank_color = (247, 199, 95) if index <= 3 else (219, 226, 237)
-        name = str(item.get("user_name") or item.get("user_id") or "unknown")[:24]
-        draw.text((58, top + 17), str(index), font=font(22), fill=rank_color)
-        draw.text((120, top + 17), name, font=font(22), fill=(235, 239, 245))
-        speed = float(item.get("speed") or 0)
-        accuracy = float(item.get("acc") or 0)
-        draw.text((430, top + 17), f"{speed:.2f}", font=font(22), fill=speed_color(speed))
-        draw.text((580, top + 17), f"{float(item.get('key') or 0):.2f}", font=font(22), fill=(113, 164, 255))
-        draw.text((700, top + 17), f"{float(item.get('code_length') or 0):.2f}", font=font(22), fill=(159, 172, 193))
-        draw.text((820, top + 17), f"{float(item.get('word_rate') or 0):.2f}%", font=font(22), fill=(159, 172, 193))
-        draw.text((950, top + 17), f"{float(item.get('retype') or 0):.0f}", font=font(22), fill=(159, 172, 193))
-        draw.text((1060, top + 17), f"{accuracy:.2f}%", font=font(22), fill=accuracy_color(accuracy))
-    footer = f"共 {len(rows)} 人 | 每人保留当日最高速度"
-    draw.text((48, height - 48), footer, font=font(18), fill=(128, 141, 160))
-    output = io.BytesIO()
-    image.save(output, "PNG", optimize=True)
-    return output.getvalue()
-
+    rows.sort(key=lambda item: -float(item.get("speed") or 0))
+    for item in rows:
+        item["best"] = float(item.get("speed") or 0)
+        item["key"] = float(item.get("keystroke") or item.get("key") or 0)
+        item["accuracy"] = float(item.get("acc") or item.get("accuracy") or 0)
+        item["correction"] = float(item.get("retype") or 0)
+        wr = float(item.get("word_rate") or 0)
+        item["word_rate"] = wr * 100 if 0 < wr <= 1 else wr
+    subtitle = (f"{competition_date or '日期未知'}  ·  《{title}》  ·  第555段"
+                f"  ·  共 {len(rows)} 人")
+    return _render_rank_table_image(
+        db, "FM AI赛文排行榜", subtitle, rows,
+        footer="数据来源：成绩库（今日）",
+        empty_text="当天还没有保存的成绩。")
 
 def render_competition_score(db: sqlite3.Connection, user_id: str, name: str, source: str) -> bytes:
     from PIL import Image, ImageDraw, ImageFont
 
     contest_title = ""
+    contest_label = ""
+    resolved = ""
     summary = competition_score_summary(db, user_id, name, source)
     recent = summary["recent"][:12]
     display_name = name or user_id
@@ -4814,11 +5240,11 @@ def render_competition_score(db: sqlite3.Connection, user_id: str, name: str, so
     font = lambda size: ImageFont.truetype(font_path, size)
     width = 1080
     height = 420 + max(1, len(recent)) * 62
-    image = Image.new("RGB", (width, height), (20, 24, 31))
+    image = Image.new("RGB", (width, height), (23, 26, 31))
     draw = ImageDraw.Draw(image)
-    draw.rectangle((0, 0, width, 12), fill=(78, 205, 181))
-    draw.text((48, 38), "FM 赛文成绩", font=font(40), fill=(244, 247, 252))
-    draw.text((48, 98), display_name[:28], font=font(26), fill=(159, 172, 193))
+    draw.rectangle((0, 0, width, 6), fill=(112, 166, 182))
+    draw.text((48, 38), "FM 赛文成绩", font=font(40), fill=(202, 209, 217))
+    draw.text((48, 98), display_name[:28], font=font(26), fill=(128, 138, 150))
     metrics = [
         ("记录", str(summary["count"])),
         ("最佳速度", f"{summary['best_speed']:.2f}"),
@@ -4827,23 +5253,23 @@ def render_competition_score(db: sqlite3.Connection, user_id: str, name: str, so
     ]
     for index, (label, value) in enumerate(metrics):
         left = 40 + index * 255
-        draw.rounded_rectangle((left, 150, left + 230, 250), radius=8, fill=(34, 42, 54))
-        draw.text((left + 18, 168), label, font=font(18), fill=(147, 160, 181))
-        draw.text((left + 18, 204), value, font=font(26), fill=(235, 239, 245))
-    draw.text((48, 286), "最近成绩", font=font(24), fill=(235, 239, 245))
+        draw.rounded_rectangle((left, 150, left + 230, 250), radius=8, fill=(29, 33, 39))
+        draw.text((left + 18, 168), label, font=font(18), fill=(128, 138, 150))
+        draw.text((left + 18, 204), value, font=font(26), fill=(202, 209, 217))
+    draw.text((48, 286), "最近成绩", font=font(24), fill=(202, 209, 217))
     # 2026-11-15 修复：这张图的表头引用了 _detail_label，但那个变量只在
     # render_score_chart 里定义过 —— 独立调用本函数必 NameError，
     # 后台 /api/domain/reports/competition-score.png 之前就是因此 503 的。
     _detail_label = lambda label: label  # noqa: E731
     columns = [(50, _detail_label("日期")), (245, _detail_label("来源")), (610, _detail_label("速度")), (750, _detail_label("击键")), (884, _detail_label("键准"))]
-    draw.rounded_rectangle((40, 326, 1040, 378), radius=7, fill=(35, 43, 55))
+    draw.rounded_rectangle((40, 326, 1040, 378), radius=7, fill=(29, 33, 39))
     for x, label in columns:
-        draw.text((x, 341), label, font=font(18), fill=(184, 196, 214))
+        draw.text((x, 341), label, font=font(18), fill=(136, 146, 158))
     if not recent:
-        draw.text((52, 402), "没有找到对应的赛文成绩。", font=font(22), fill=(184, 196, 214))
+        draw.text((52, 402), "没有找到对应的赛文成绩。", font=font(22), fill=(136, 146, 158))
     for index, item in enumerate(recent):
         top = 390 + index * 62
-        draw.rounded_rectangle((40, top, 1040, top + 52), radius=6, fill=(29, 36, 47) if index % 2 == 0 else (25, 31, 41))
+        draw.rounded_rectangle((40, top, 1040, top + 52), radius=6, fill=(29, 33, 39) if index % 2 == 0 else (26, 30, 36))
         date = str(item.get("competition_date") or item.get("date") or "-")[:16]
         source_name = str(item.get("source_group") or item.get("source") or "未知")[:18]
         speed = float(item.get("speed") or 0)
@@ -4851,7 +5277,7 @@ def render_competition_score(db: sqlite3.Connection, user_id: str, name: str, so
         accuracy = float(item.get("acc") or item.get("accuracy") or 0)
         values = [date, source_name, f"{speed:.2f}", f"{key:.2f}", f"{accuracy:.2f}%"]
         for (x, _), value in zip(columns, values):
-            draw.text((x, top + 14), value, font=font(18), fill=(229, 235, 244))
+            draw.text((x, top + 14), value, font=font(18), fill=(202, 209, 217))
     output = io.BytesIO()
     image.save(output, "PNG", optimize=True)
     return output.getvalue()
@@ -4862,18 +5288,27 @@ def ai_contest_score_history(db: sqlite3.Connection, user_id: str, name: str, da
 
     时间窗口用 SQL 的 date('now', '-N days') 算，省得在这里再 import 一个 datetime。
     """
+    date_clause = (
+        "WHERE competition_date >= date('now', '-' || ? || ' days') "
+        if days > 0 else "WHERE 1=1 "
+    )
+    exact_name = bool(name) and db.execute(
+        "SELECT 1 FROM ai_contest_scores WHERE lower(user_name)=lower(?) LIMIT 1", (name,)
+    ).fetchone() is not None
+    name_clause = "lower(user_name)=lower(?)" if exact_name else "user_name LIKE ?"
     rows = db.execute(
         "SELECT competition_date,user_name,speed,key_rate,accuracy,code_length,word_rate,retype "
         "FROM ai_contest_scores "
-        "WHERE competition_date >= date('now', '-' || ? || ' days') "
+        + date_clause +
         # 按 user_id 匹配；**只有 name 非空时**才把名字算进条件。
         # 原来最后一项是 f"%{name}%"，name 传空时得到 '%%' —— 匹配所有人，
         # 于是所有者要自己的曲线，画出来却是全群的（标题显示最后一条的人名）。
         # 两侧都要判空：user_id 空时 LIKE '%%' 会匹配所有人，name 空时同理。
         # 实测过两次翻车：只修 name 那侧 → 「只给名字」画出 17 个人的混合曲线 ✗。
-        "  AND ((? != '' AND user_id=?) OR (? != '' AND user_name LIKE ?)) "
+        "  AND ((? != '' AND user_id=?) OR (? != '' AND " + name_clause + ")) "
         "ORDER BY competition_date ASC LIMIT 5000",
-        (max(1, int(days or 3650)), user_id, canonical_user_id(user_id), name, f"%{name}%"),
+        ((int(days),) if days > 0 else ()) + (user_id, canonical_user_id(user_id), name,
+                                              name if exact_name else f"%{name}%"),
     ).fetchall()
     # 每天只留一条（当日最快）。所有者要的是「每天 555 的成绩曲线」——
     # 同一天打多次就有多个点，曲线会糊成一团。这和榜单「每人保留当日最高速度」一致。
@@ -4962,8 +5397,9 @@ def contest_day_stats(db: sqlite3.Connection, contest_key: str, group_id: str, s
     today = china_now().date()
     start = today - timedelta(days=max(1, days) - 1)
 
-    # ① 官网逐日取（支持 date 参数，实测能回溯一年）
-    if source and use_live:
+    # ① 官网逐日取（支持 date 参数，实测能回溯一年）；全部历史不逐日请求官网，
+    # 直接走成绩库，避免把默认查询变成上千次请求。
+    if source and use_live and days > 0:
         day = start
         while day <= today:
             url = (f"http://127.0.0.1:8077/competition/live?source={source}"
@@ -5013,7 +5449,7 @@ def contest_day_stats(db: sqlite3.Connection, contest_key: str, group_id: str, s
 
     # ② 回落成绩库（同一份 contest_scores，/contest/chart.png 的柱状图也用它）
     room = group_id if scope == "group" else ""
-    since = (today - timedelta(days=max(1, days) - 1)).isoformat()
+    since = (today - timedelta(days=days - 1)).isoformat() if days > 0 else ""
     user_clause, user_params = "", []
     if user:
         fragments = [f for f in re.split(r"[「」『』（）()\[\]【】\s]+", user) if len(f) >= 2]
@@ -5065,7 +5501,7 @@ def render_contest_trend(db: sqlite3.Connection, contest_key: str, group_id: str
             "count(*) AS users FROM contest_scores "
             "WHERE contest_key=? AND group_id=? AND score_date<>''" + user_clause +
             " GROUP BY score_date ORDER BY score_date DESC LIMIT ?",
-            tuple([contest_key, room_key] + user_params + [max(1, days)]),
+            tuple([contest_key, room_key] + user_params + [days if days > 0 else 100000]),
         ).fetchall()
         points = [
             {"date": r["score_date"], "avg_speed": float(r["avg_speed"] or 0),
@@ -5074,7 +5510,7 @@ def render_contest_trend(db: sqlite3.Connection, contest_key: str, group_id: str
         ]
 
     width, height = 960, 540
-    image = Image.new("RGB", (width, height), (24, 26, 32))
+    image = Image.new("RGB", (width, height), (23, 26, 31))
     draw = ImageDraw.Draw(image)
     font_paths = [os.environ.get("FM_REPORT_FONT", "/assets/msyh.ttc"),
                   "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"]
@@ -5089,16 +5525,17 @@ def render_contest_trend(db: sqlite3.Connection, contest_key: str, group_id: str
 
     who = f"{user} · " if user else ""
     title = f"{who}{contest_name}" + (f"（群 {room}）" if room else "（全群）") + " · 成绩曲线"
-    draw.text((32, 24), title, fill=(238, 240, 245), font=font(32))
+    draw.text((32, 24), title, fill=(202, 209, 217), font=font(32))
+    range_text = f"最近 {days} 天" if days > 0 else "全部历史"
     if points:
-        span = f"{points[0]['date']} ~ {points[-1]['date']} · {len(points)} 天"
+        span = f"{range_text} · {points[0]['date']} ~ {points[-1]['date']} · {len(points)} 天"
     else:
-        span = f"最近 {days} 天"
-    draw.text((32, 68), span, fill=(150, 158, 172), font=font(20))
+        span = range_text
+    draw.text((32, 68), span, fill=(128, 138, 150), font=font(20))
 
     if not points:
         missing = f"{user} 在这段时间" if user else "这段时间"
-        draw.text((32, height // 2), f"{missing}还没有成绩记录。", fill=(200, 120, 120), font=font(28))
+        draw.text((32, height // 2), f"{missing}还没有成绩记录。", fill=(196, 142, 130), font=font(28))
         buffer = io.BytesIO()
         image.save(buffer, format="PNG", optimize=True)
         return buffer.getvalue()
@@ -5114,8 +5551,8 @@ def render_contest_trend(db: sqlite3.Connection, contest_key: str, group_id: str
         ratio = step / 4
         y = int(bottom - (bottom - top) * ratio)
         value = floor + span_speed * ratio
-        draw.line([(left, y), (right, y)], fill=(44, 48, 58), width=1)
-        draw.text((16, y - 10), f"{value:.0f}", fill=(140, 148, 160), font=font(18))
+        draw.line([(left, y), (right, y)], fill=(39, 44, 53), width=1)
+        draw.text((16, y - 10), f"{value:.0f}", fill=(104, 114, 126), font=font(18))
 
     def x_of(index: int) -> int:
         if len(points) == 1:
@@ -5125,7 +5562,7 @@ def render_contest_trend(db: sqlite3.Connection, contest_key: str, group_id: str
     def y_of(speed: float) -> int:
         return int(bottom - (bottom - top) * (speed - floor) / span_speed)
 
-    for key, color in (("best_speed", (120, 180, 255)), ("avg_speed", (96, 220, 160))):
+    for key, color in (("best_speed", (124, 166, 194)), ("avg_speed", (128, 182, 152))):
         coords = [(x_of(i), y_of(p[key])) for i, p in enumerate(points)]
         if len(coords) > 1:
             draw.line(coords, fill=color, width=3, joint="curve")
@@ -5135,13 +5572,13 @@ def render_contest_trend(db: sqlite3.Connection, contest_key: str, group_id: str
     # X 轴标签（最多 8 个）
     label_step = max(1, len(points) // 8)
     for i in range(0, len(points), label_step):
-        draw.text((x_of(i) - 28, bottom + 12), points[i]["date"][5:], fill=(150, 158, 172), font=font(16))
+        draw.text((x_of(i) - 28, bottom + 12), points[i]["date"][5:], fill=(128, 138, 150), font=font(16))
 
     # 图例
-    draw.line([(left, height - 34), (left + 28, height - 34)], fill=(120, 180, 255), width=3)
-    draw.text((left + 36, height - 44), "单日最快", fill=(190, 198, 210), font=font(18))
-    draw.line([(left + 150, height - 34), (left + 178, height - 34)], fill=(96, 220, 160), width=3)
-    draw.text((left + 186, height - 44), "单日平均", fill=(190, 198, 210), font=font(18))
+    draw.line([(left, height - 34), (left + 28, height - 34)], fill=(124, 166, 194), width=3)
+    draw.text((left + 36, height - 44), "单日最快", fill=(136, 146, 158), font=font(18))
+    draw.line([(left + 150, height - 34), (left + 178, height - 34)], fill=(128, 182, 152), width=3)
+    draw.text((left + 186, height - 44), "单日平均", fill=(136, 146, 158), font=font(18))
 
     buffer = io.BytesIO()
     image.save(buffer, format="PNG", optimize=True)
@@ -5164,7 +5601,7 @@ def render_contest_chart(db: sqlite3.Connection, contest_key: str, group_id: str
     header = 120
     footer = 50
     height = header + max(1, len(rows)) * row_height + footer
-    image = Image.new("RGB", (width, height), (24, 26, 32))
+    image = Image.new("RGB", (width, height), (23, 26, 31))
     draw = ImageDraw.Draw(image)
 
     # 用和现有成绩图一样的中文字体（/assets/msyh.ttc = 微软雅黑），
@@ -5184,15 +5621,15 @@ def render_contest_chart(db: sqlite3.Connection, contest_key: str, group_id: str
         return ImageFont.load_default()
 
     title = f"{contest_name}" + (f"（群 {room}）" if room else "（全群）")
-    draw.text((32, 26), title, fill=(238, 240, 245), font=font(34))
+    draw.text((32, 26), title, fill=(202, 209, 217), font=font(34))
     subtitle = f"最近 {days} 天" if days > 0 else "全部时间"
     subtitle += " · 按最快成绩排序" if metric == "speed" else " · 按平均键准排序"
     subtitle += f" · 数据来源：{source_label}"
     subtitle += f" · 共 {sum(r['n'] for r in rows)} 条成绩" if rows else ""
-    draw.text((32, 74), subtitle, fill=(150, 158, 172), font=font(22))
+    draw.text((32, 74), subtitle, fill=(128, 138, 150), font=font(22))
 
     if not rows:
-        draw.text((32, header), "还没有这个赛文的成绩记录。", fill=(200, 120, 120), font=font(28))
+        draw.text((32, header), "还没有这个赛文的成绩记录。", fill=(196, 142, 130), font=font(28))
     else:
         best_speed = max(float(r["best"] or 0) for r in rows) or 1.0
         bar_left, bar_width = 330, 450
@@ -5206,21 +5643,21 @@ def render_contest_chart(db: sqlite3.Connection, contest_key: str, group_id: str
                 name = name + "…"
             speed = float(row["best"] or 0)
             ratio = speed / best_speed
-            draw.text((32, y + 8), f"{index + 1}. {name}", fill=(224, 228, 236), font=font(24))
+            draw.text((32, y + 8), f"{index + 1}. {name}", fill=(202, 209, 217), font=font(24))
             draw.rounded_rectangle(
                 (bar_left, y + 8, bar_left + bar_width, y + 40),
                 radius=6,
-                fill=(38, 42, 52),
+                fill=(29, 33, 39),
             )
             draw.rounded_rectangle(
                 (bar_left, y + 8, bar_left + max(6, int(bar_width * ratio)), y + 40),
                 radius=6,
-                fill=(86, 156, 255),
+                fill=(124, 166, 194),
             )
             draw.text(
                 (bar_left + bar_width + 14, y + 10),
                 f"{speed:.2f}",
-                fill=(240, 244, 250),
+                fill=(202, 209, 217),
                 font=font(24),
             )
     # 底部说明要跟实际数据源一致 —— 之前不管哪种都写「成绩库」，走官网时是误导。
@@ -5228,7 +5665,7 @@ def render_contest_chart(db: sqlite3.Connection, contest_key: str, group_id: str
         "FM · 官网实时数据" if source_label == "官网实时"
         else "FM · 成绩库（官网取不到时以此为准）"
     )
-    draw.text((32, height - footer + 8), footer_text, fill=(110, 116, 128), font=font(18))
+    draw.text((32, height - footer + 8), footer_text, fill=(104, 114, 126), font=font(18))
 
     buffer = io.BytesIO()
     image.save(buffer, format="PNG", optimize=True)
@@ -5402,15 +5839,19 @@ def contest_score_history(db: sqlite3.Connection, contest_key: str, group_id: st
         # 2026-11-06：官网存的是「Fixmood」，群名片是「「云南」Fixmood（三当家）」，
         # 完整匹配永远 0 条，图就成了空白。
         # 全名 + 最佳片段一起 OR（2026-11-06：只按全名查会漏，之前还「1 条」了）
-        fragments = [f for f in re.split(r"[「」『』（）()\[\]【】\s]+", user) if len(f) >= 2]
-        latin = [f for f in fragments if re.fullmatch(r"[A-Za-z0-9_]+", f)]
-        best_fragment = max(latin or fragments, key=len) if fragments else ""
-        clauses = ["user_name LIKE ?", "user_id = ?"]
-        params_user = [f"%{user}%", user]
-        if best_fragment and best_fragment != user:
-            clauses.append("user_name LIKE ?")
-            params_user.append(f"%{best_fragment}%")
-        rows = query(" AND (" + " OR ".join(clauses) + ")", params_user)
+        exact = query(" AND (lower(user_name)=lower(?) OR user_id=?)", [user, user])
+        if exact:
+            rows = exact
+        else:
+            fragments = [f for f in re.split(r"[「」『』（）()\[\]【】\s]+", user) if len(f) >= 2]
+            latin = [f for f in fragments if re.fullmatch(r"[A-Za-z0-9_]+", f)]
+            best_fragment = max(latin or fragments, key=len) if fragments else ""
+            clauses = ["user_name LIKE ?", "user_id = ?"]
+            params_user = [f"%{user}%", user]
+            if best_fragment and best_fragment != user:
+                clauses.append("user_name LIKE ?")
+                params_user.append(f"%{best_fragment}%")
+            rows = query(" AND (" + " OR ".join(clauses) + ")", params_user)
     return [
         {
             "competition_date": row["score_date"],
@@ -5434,20 +5875,30 @@ def all_typing_history(db: sqlite3.Connection, user: str, days: int) -> list[dic
     """
     from datetime import date, timedelta
 
-    since = date.today() - timedelta(days=max(1, days) - 1)
-    params: list = [time.mktime(since.timetuple())]
-    clauses = ["recorded_at >= ?"]
+    params: list = []
+    clauses = ["1=1"]
+    if days > 0:
+        since = date.today() - timedelta(days=days - 1)
+        params.append(time.mktime(since.timetuple()))
+        clauses = ["recorded_at >= ?"]
     if user:
-        fragments = [f for f in re.split(r"[「」『』（）()\[\]【】\s]+", user) if len(f) >= 2]
-        latin = [f for f in fragments if re.fullmatch(r"[A-Za-z0-9_]+", f)]
-        best = max(latin or fragments, key=len) if fragments else ""
-        user_clauses = ["user_name LIKE ?", "user_id = ?"]
-        user_params = [f"%{user}%", user]
-        if best and best != user:
-            user_clauses.append("user_name LIKE ?")
-            user_params.append(f"%{best}%")
-        clauses.append("(" + " OR ".join(user_clauses) + ")")
-        params += user_params
+        exact = db.execute(
+            "SELECT 1 FROM typing_scores WHERE lower(user_name)=lower(?) OR user_id=? LIMIT 1",
+            (user, user)).fetchone()
+        if exact:
+            clauses.append("(lower(user_name)=lower(?) OR user_id=?)")
+            params += [user, user]
+        else:
+            fragments = [f for f in re.split(r"[「」『』（）()\[\]【】\s]+", user) if len(f) >= 2]
+            latin = [f for f in fragments if re.fullmatch(r"[A-Za-z0-9_]+", f)]
+            best = max(latin or fragments, key=len) if fragments else ""
+            user_clauses = ["user_name LIKE ?", "user_id = ?"]
+            user_params = [f"%{user}%", user]
+            if best and best != user:
+                user_clauses.append("user_name LIKE ?")
+                user_params.append(f"%{best}%")
+            clauses.append("(" + " OR ".join(user_clauses) + ")")
+            params += user_params
     rows = db.execute(
         "SELECT substr(date(recorded_at, 'unixepoch', '+8 hours'), 6) AS day, "
         "speed, accuracy, key_rate, recorded_at "
@@ -5621,18 +6072,70 @@ def contest_count_response(db: sqlite3.Connection, query: dict) -> dict:
     }
 
 
+def resolve_score_chart_user(db: sqlite3.Connection, contest: str, group_id: str,
+                             selector: str) -> tuple[str, list[str]]:
+    """名字查曲线先唯一化：精确昵称 > 前缀 > 包含；同档多人返回候选，不混画。"""
+    selector = (selector or "").strip()
+    if not selector or selector.isdecimal():
+        return selector, []
+    key = resolve_contest_key(contest) or contest
+    if key == "555":
+        table, where, params = "ai_contest_scores", "1=1", []
+    elif key == "all":
+        table, where, params = "typing_scores", "1=1", []
+    else:
+        scope = CONTEST_LABELS.get(key, ("", "global"))[1]
+        room = group_id if scope == "group" else ""
+        table, where, params = "contest_scores", "contest_key=? AND group_id=?", [key, room]
+    fragments = [f for f in re.split(r"[「」『』（）()\[\]【】\s]+", selector) if len(f) >= 2]
+    latin = [f for f in fragments if re.fullmatch(r"[A-Za-z0-9_]+", f)]
+    best_fragment = max(latin or fragments, key=len) if fragments else ""
+    for term in dict.fromkeys([selector, best_fragment]):
+        if not term:
+            continue
+        escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        rows = db.execute(
+            f"SELECT DISTINCT user_id, user_name FROM {table} WHERE {where} "
+            "AND lower(user_name) LIKE lower(?) ESCAPE '\\'",
+            tuple(params + [f"%{escaped}%"]),
+        ).fetchall()
+        if not rows:
+            continue
+        folded = term.casefold()
+        def tier(row):
+            name = str(row["user_name"] or "").casefold()
+            return 0 if name == folded else 1 if name.startswith(folded) else 2
+        best_tier = min(tier(row) for row in rows)
+        identities = {}
+        for row in rows:
+            if tier(row) != best_tier:
+                continue
+            uid, uname = str(row["user_id"] or ""), str(row["user_name"] or "")
+            identity = uid or uname.casefold()
+            old = identities.get(identity)
+            if old is None or len(uname) < len(old[1]):
+                identities[identity] = (uid, uname)
+        if len(identities) > 1:
+            return "", sorted({name for _, name in identities.values() if name})[:8]
+        uid, uname = next(iter(identities.values()))
+        return (uid if uid and (uid.isdecimal() or uid == uname) else uname), []
+    return selector, []
+
+
 def render_score_chart(db: sqlite3.Connection, user_id: str, name: str, source: str, days: int, metric: str,
                        contest: str = "", group_id: str = "", contest_user: str = "") -> bytes:
     """Render a deterministic, readable score chart instead of model-generated artwork."""
     from PIL import Image, ImageDraw, ImageFont
 
     contest_title = ""
+    contest_label = ""
+    resolved = ""
     summary = competition_score_summary(db, user_id, name, source)
     records = competition_score_history(db, user_id, name, source, days)
     if contest == "all":
         # 不分赛文的所有打字成绩（所有者 2026-11-06）
         contest_title = "所有打字"
-        records = all_typing_history(db, contest_user or name, days if days > 0 else 30)
+        records = all_typing_history(db, contest_user or name, days)
         summary = competition_score_summary(db, user_id, name, source)
     elif contest:
         # 赛文曲线也走这个渲染器（所有者 2026-11-06：老的比新画的好看）。
@@ -5655,12 +6158,17 @@ def render_score_chart(db: sqlite3.Connection, user_id: str, name: str, source: 
     # FM 实际传的是「555赛文」（审计里看到的 ✗），不是「555」——
     # 我以前只认 == "555"，于是真实调用落到虎杯那张表、出空图。
     # 改成包含判断，任何带 555 / AI赛文 的说法都算。
-    if "555" in source or "AI赛文" in source or "ai赛文" in source:
-        # 555 的成绩在 ai_contest_scores，和虎杯/公开赛事的 competition_scores 是两张表。
-        # 实测（2026-10-05）：后者在 8 月 27 日之后就没有新数据了，所以只读它的曲线
-        # 一直是空图（记录 0 条）。这里把记录源换成 555 —— 图的主体和「空图」判断
-        # 都由 records 决定，所以只换它就够。
-        records = ai_contest_score_history(db, user_id, name, days)
+    if resolved == "555" or "555" in source or "AI赛文" in source or "ai赛文" in source:
+        # 555 的成绩在 ai_contest_scores；contest_scores 里的 555 只是子集。
+        # contest_user 是发送者 QQ 号时按号精确查，绝不按名字模糊串到别人。
+        records = ai_contest_score_history(
+            db,
+            contest_user if contest_user.isdecimal() else user_id,
+            name or ("" if contest_user.isdecimal() else contest_user),
+            days,
+        )
+    if (contest_user or name or user_id) and not records:
+        return None
     metric_key = {"accuracy": "acc", "keystrokes": "key", "key": "key", "speed": "speed"}.get(metric.lower(), "speed")
     metric_name = {"speed": "速度（字/分）", "acc": "键准（%）", "key": "击键"}[metric_key]
     # 按群赛文时，模型有时把群名当成「谁」传进来 → 标题会变成「五林风 · 五林风赛文」。
@@ -5675,7 +6183,7 @@ def render_score_chart(db: sqlite3.Connection, user_id: str, name: str, source: 
     # 这两个必须在**任何使用之前**定义：函数体是从上往下执行的，
     # 而 _is_555 原来在下面才赋值、_detail_label 更是压根没定义（明细表删掉时
     # 把它的定义一起删了，但 columns 列表里还在调用）→ 连着两次 UnboundLocalError。
-    _is_555 = "555" in (source or "") or "AI赛文" in (source or "") or "ai赛文" in (source or "")
+    _is_555 = resolved == "555" or "555" in (source or "") or "AI赛文" in (source or "") or "ai赛文" in (source or "")
     _detail_label = lambda label: ""  # 明细表已整体移除（所有者 2026-10-24）
 
     if source:
@@ -5715,15 +6223,15 @@ def render_score_chart(db: sqlite3.Connection, user_id: str, name: str, source: 
     # 没有明细表就没有下半部分，图收短。
     height = (790 + max(1, len(detail_records)) * row_height + 100) if detail_records else 760
     # 深色主题，和排行榜一致（所有者 2026-10-05 要求）。
-    image = Image.new("RGB", (width, height), (20, 24, 31))
+    image = Image.new("RGB", (width, height), (23, 26, 31))
     draw = ImageDraw.Draw(image)
-    navy, muted, grid, teal = (244, 247, 252), (159, 172, 193), (44, 53, 66), (78, 205, 181)
-    draw.rectangle((0, 0, width, 12), fill=teal)
+    navy, muted, grid, teal = (202, 209, 217), (128, 138, 150), (39, 44, 53), (128, 182, 152)
+    draw.rectangle((0, 0, width, 6), fill=(112, 166, 182))
     title_text = (display_name + " · ") if display_name else ""
     draw.text((72, 46), f"{title_text}{source_name}成绩趋势", font=font(46), fill=navy)
     draw.text((74, 108), f"指标：{metric_name}    时间范围：{'全部' if days <= 0 or days >= 3650 else f'最近 {days} 天'}    记录：{len(records)} 条", font=font(24), fill=muted)
     if not records:
-        draw.rounded_rectangle((72, 196, width - 72, 520), radius=12, fill=(29, 36, 47), outline=grid, width=2)
+        draw.rounded_rectangle((72, 196, width - 72, 520), radius=12, fill=(29, 33, 39), outline=grid, width=2)
         # 空图别只说「没找到」—— 那看着像功能坏了。先查这个人在这项赛事里
         # 最近一次是什么时候（虎杯 2026-08-27 之后就停了，555 一直在跑）。
         _last, _total = _last_score_date(db, user_id, name, _is_555)
@@ -5741,7 +6249,7 @@ def render_score_chart(db: sqlite3.Connection, user_id: str, name: str, source: 
     else:
         chart = (104, 196, width - 104, 660)
         left, top, right, bottom = chart
-        draw.rounded_rectangle(chart, radius=12, fill=(29, 36, 47), outline=grid, width=2)
+        draw.rounded_rectangle(chart, radius=12, fill=(29, 33, 39), outline=grid, width=2)
         values = [number(item) for item in records]
         low, high = min(values), max(values)
         span = max(high - low, max(abs(high), 1) * 0.12, 1)
@@ -5777,9 +6285,9 @@ def render_score_chart(db: sqlite3.Connection, user_id: str, name: str, source: 
         labeled_count = 0
         for index, ((x, y), item, value) in enumerate(zip(points, records, values)):
             accuracy = float(str(item.get("acc") or item.get("accuracy") or 0).replace("%", "") or 0)
-            color = (35, 163, 108) if accuracy >= 95 else (224, 105, 71)
+            color = (128, 182, 152) if accuracy >= 95 else (196, 142, 130)
             draw.ellipse((x - dot_radius, y - dot_radius, x + dot_radius, y + dot_radius),
-                         fill=color, outline=(255, 255, 255), width=2 if dense else 3)
+                         fill=color, outline=(202, 209, 217), width=2 if dense else 3)
             # 点太多时不要每个都标数字（180 个点会糊成一片 ✗）。
             if show_point_labels and labeled_count < max_labels:
                 label_text = f"{value:.2f}"
@@ -5823,8 +6331,8 @@ def render_score_chart(db: sqlite3.Connection, user_id: str, name: str, source: 
             date_boxes.append(box)
             last_date_text = label
         # 图例放右上角空白（所有者 2026-11-06：原来压在曲线上）
-        draw.text((width - 350, 48), "● 键准≥95%", font=font(24), fill=(35, 163, 108))
-        draw.text((width - 350, 88), "● 键准<95%", font=font(24), fill=(224, 105, 71))
+        draw.text((width - 350, 48), "● 键准≥95%", font=font(24), fill=(128, 182, 152))
+        draw.text((width - 350, 88), "● 键准<95%", font=font(24), fill=(196, 142, 130))
 
     # 555 不出明细表：空表下面挂个标题更奇怪，所以无明细时标题和表头都不画。
     _detail_label = (lambda s: s) if detail_records else (lambda s: "")
@@ -5833,14 +6341,14 @@ def render_score_chart(db: sqlite3.Connection, user_id: str, name: str, source: 
     # 明细表已经不用了（detail_records 恒为空）；画布变高后原来的空表头会露出来，
     # 2026-11-06 加宽到 2200x760 时底部多出一个空框，所以这里跟着条件走。
     if detail_records:
-        draw.rounded_rectangle((72, 710, width - 72, 765), radius=8, fill=(31, 55, 80))
+        draw.rounded_rectangle((72, 710, width - 72, 765), radius=8, fill=(29, 33, 39))
     # 无明细就整段不画（所有者 2026-10-05：图里不要出现这个空表头）。
     for x, label in (columns if detail_records else []):
-        draw.text((x, 727), label, font=font(19), fill=(29, 36, 47))
+        draw.text((x, 727), label, font=font(19), fill=(29, 33, 39))
     for row_index, item in enumerate(detail_records):
         y = 778 + row_index * 31
         if row_index % 2 == 0:
-            draw.rectangle((72, y - 4, width - 72, y + 27), fill=(29, 36, 47))
+            draw.rectangle((72, y - 4, width - 72, y + 27), fill=(29, 33, 39))
         values_text = [
             str(item.get("competition_date") or item.get("date") or "-")[:10],
             str(item.get("source_group") or item.get("source") or "未知")[:34],
@@ -5894,9 +6402,9 @@ def render_public_competition_rank(result: dict, page=1, combined=False) -> byte
 
     width = 1200
     height = 294 + max(1, len(page_rows)) * 66
-    image = Image.new("RGB", (width, height), (18, 23, 31))
+    image = Image.new("RGB", (width, height), (23, 26, 31))
     draw = ImageDraw.Draw(image)
-    draw.rectangle((0, 0, width, 12), fill=(65, 179, 171))
+    draw.rectangle((0, 0, width, 6), fill=(112, 166, 182))
 
     def fit(value, selected_font, max_width):
         value = str(value or "")
@@ -5908,28 +6416,28 @@ def render_public_competition_rank(result: dict, page=1, combined=False) -> byte
 
     title_font, sub_font = font(40), font(21)
     head_font, row_font, small_font = font(20), font(21), font(17)
-    draw.text((52, 38), fit(f"FM {result['source']}排行榜", title_font, 800), fill=(244, 248, 255), font=title_font)
+    draw.text((52, 38), fit(f"FM {result['source']}排行榜", title_font, 800), fill=(202, 209, 217), font=title_font)
     subtitle = result.get("title") or "实时公开赛事数据"
-    draw.text((54, 96), fit(f"{result['date']}  |  {subtitle}", sub_font, 900), fill=(158, 170, 190), font=sub_font)
+    draw.text((54, 96), fit(f"{result['date']}  |  {subtitle}", sub_font, 900), fill=(128, 138, 150), font=sub_font)
     if page is not None:
-        draw.rounded_rectangle((950, 46, 1148, 102), radius=14, fill=(35, 48, 65), outline=(70, 92, 116))
-        draw.text((1049, 74), f"{page}/{page_count}", fill=(126, 220, 213), font=font(22), anchor="mm")
+        draw.rounded_rectangle((950, 46, 1148, 102), radius=14, fill=(29, 33, 39), outline=(39, 44, 53))
+        draw.text((1049, 74), f"{page}/{page_count}", fill=(112, 166, 182), font=font(22), anchor="mm")
 
     columns = [
         ("排名", 54, 72), ("用户名", 146, 306), ("速度", 466, 88), ("击键", 570, 84),
         ("码长", 672, 84), ("回改", 774, 84), ("错字", 876, 70), ("键准", 960, 88),
         ("输入法", 1060, 86),
     ]
-    draw.rounded_rectangle((42, 150, 1158, 202), radius=12, fill=(35, 46, 63), outline=(62, 82, 105))
+    draw.rounded_rectangle((42, 150, 1158, 202), radius=12, fill=(29, 33, 39), outline=(39, 44, 53))
     for label, x, _ in columns:
-        draw.text((x, 164), label, fill=(178, 190, 210), font=head_font)
+        draw.text((x, 164), label, fill=(136, 146, 158), font=head_font)
     y = 214
     if not page_rows:
-        draw.text((54, y + 16), "这一天暂时没有排行榜数据。", fill=(232, 237, 245), font=font(26))
+        draw.text((54, y + 16), "这一天暂时没有排行榜数据。", fill=(202, 209, 217), font=font(26))
     for index, row in enumerate(page_rows):
         rank = int(row.get("rank") or row_offset + index + 1)
-        fill_color = (29, 38, 52) if index % 2 == 0 else (24, 32, 44)
-        draw.rounded_rectangle((42, y, 1158, y + 58), radius=10, fill=fill_color, outline=(55, 72, 94))
+        fill_color = (29, 33, 39) if index % 2 == 0 else (26, 30, 36)
+        draw.rounded_rectangle((42, y, 1158, y + 58), radius=10, fill=fill_color, outline=(39, 44, 53))
         values = [
             str(rank), fit(row.get("name"), row_font, 300), f"{public_number(row.get('speed')):.2f}",
             f"{public_number(row.get('key')):.2f}", f"{public_number(row.get('code')):.2f}",
@@ -5938,7 +6446,7 @@ def render_public_competition_rank(result: dict, page=1, combined=False) -> byte
         ]
         for (label, x, _), value in zip(columns, values):
             selected_font = small_font if label == "输入法" else row_font
-            color = (255, 202, 93) if label == "排名" and rank <= 3 else (232, 237, 245)
+            color = (194, 162, 98) if label == "排名" and rank <= 3 else (202, 209, 217)
             draw.text((x, y + 17), value, fill=color, font=selected_font)
         y += 66
     output = io.BytesIO()
@@ -7574,32 +8082,9 @@ def _apifuli_daily_copy_chat(prompt: str, timeout_s: float = 35.0) -> str:
     return content
 
 
-def _summarize_group_day_ai(group_name: str, date_text: str, msg_lines: list[str]) -> tuple[dict, str]:
+def _digest_agy_chat(prompt: str) -> tuple[str, str]:
+    """agy 桥原始文本（插件侧自己解析 JSON）；旧 _summarize_group_day_ai 也走这里。"""
     import urllib.request as _ur
-    prompt = (
-        f"请阅读 QQ 群「{group_name}」在 {date_text} 的群聊精选片段，提炼真正有信息量的群日报摘要。\n"
-        "要求：\n"
-        "1. 严格输出 JSON 对象，包含 3 个字段：summary（2~3句干练自然人话，概括今天核心讨论、技术折腾、有趣梗或赛文战果，禁止空话套话）、"
-        "topics（3~5条短标签+要点数组，每条18字以内）、pending（0~3条当日未决问题或待办数组，没有就给空数组[]）。\n"
-        "2. 禁止编造群里没提到的用户名或事件。\n\n"
-        "群聊记录如下：\n" + "\n".join(msg_lines)
-    )
-    def _parse_digest(content: str) -> dict:
-        parsed = _extract_json_block(content)
-        return {
-            "summary": str(parsed.get("summary") or "").strip()[:400],
-            "topics": [str(x).strip()[:60] for x in (parsed.get("topics") or []) if str(x).strip()][:6],
-            "pending": [str(x).strip()[:80] for x in (parsed.get("pending") or []) if str(x).strip()][:4],
-        }
-
-    try:
-        _res = _parse_digest(_apifuli_daily_copy_chat(prompt))
-        if _res.get("summary"):
-            print("[daily-digest] via apifuli gpt-6.3-astra", flush=True)
-            return _res, "apifuli/gpt-6.3-astra"
-        print("[daily-digest] apifuli empty summary, fallback to agy", flush=True)
-    except Exception as exc:
-        print(f"[daily-digest] apifuli failed ({type(exc).__name__}: {exc}), fallback to agy", flush=True)
     body = json.dumps({
         "model": "gemini-4-hydrogen-low",
         "messages": [{"role": "user", "content": prompt}],
@@ -7614,7 +8099,37 @@ def _summarize_group_day_ai(group_name: str, date_text: str, msg_lines: list[str
     with _ur.urlopen(req, timeout=28.0) as resp:
         data = json.loads(resp.read().decode("utf-8", "ignore"))
     content = (((data.get("choices") or [{}])[0].get("message") or {}).get("content")) or ""
-    model_used = str(data.get("model") or "gemini-4-hydrogen-low")
+    return content, str(data.get("model") or "gemini-4-hydrogen-low")
+
+
+def _parse_digest(content: str) -> dict:
+    parsed = _extract_json_block(content)
+    return {
+        "summary": str(parsed.get("summary") or "").strip()[:400],
+        "topics": [str(x).strip()[:60] for x in (parsed.get("topics") or []) if str(x).strip()][:6],
+        "pending": [str(x).strip()[:80] for x in (parsed.get("pending") or []) if str(x).strip()][:4],
+    }
+
+
+def _summarize_group_day_ai(group_name: str, date_text: str, msg_lines: list[str]) -> tuple[dict, str]:
+    """旧 /reports/daily/digest 兼容路径：apifuli 优先，失败回退 agy。"""
+    prompt = (
+        f"请阅读 QQ 群「{group_name}」在 {date_text} 的群聊精选片段，提炼真正有信息量的群日报摘要。\n"
+        "要求：\n"
+        "1. 严格输出 JSON 对象，包含 3 个字段：summary（2~3句干练自然人话，概括今天核心讨论、技术折腾、有趣梗或赛文战果，禁止空话套话）、"
+        "topics（3~5条短标签+要点数组，每条18字以内）、pending（0~3条当日未决问题或待办数组，没有就给空数组[]）。\n"
+        "2. 禁止编造群里没提到的用户名或事件。\n\n"
+        "群聊记录如下：\n" + "\n".join(msg_lines)
+    )
+    try:
+        _res = _parse_digest(_apifuli_daily_copy_chat(prompt))
+        if _res.get("summary"):
+            print("[daily-digest] via apifuli gpt-6.3-astra", flush=True)
+            return _res, "apifuli/gpt-6.3-astra"
+        print("[daily-digest] apifuli empty summary, fallback to agy", flush=True)
+    except Exception as exc:
+        print(f"[daily-digest] apifuli failed ({type(exc).__name__}: {exc}), fallback to agy", flush=True)
+    content, model_used = _digest_agy_chat(prompt)
     return _parse_digest(content), model_used
 
 
@@ -7707,6 +8222,92 @@ def daily_digest_generate(db: sqlite3.Connection, payload: dict) -> dict:
             generated.append(_format_digest_row(row_saved))
 
     return {"ok": True, "date": date_text, "count": len(generated), "digests": generated}
+
+
+def _digest_gateway(db: sqlite3.Connection, payload: dict) -> dict:
+    """群日报插件网关：归档读取/模型/存档留在核心，编排在 group-daily 插件。
+
+    action=day_groups {date, group_id} -> 当日各群（已滤机器人）消息行+已有摘要
+    action=model {prompt, stage} -> primary=apifuli 链 / fallback=agy 链原始文本
+    action=save {...} -> upsert group_digests 并回格式化摘要
+    旧 POST /reports/daily/digest（daily_digest_generate）保留作兼容兜底。
+    """
+    action = str(payload.get("action") or "").strip()
+    params = payload.get("params") if isinstance(payload.get("params"), dict) else {}
+    if action == "model":
+        prompt = str(params.get("prompt") or "")
+        if not prompt:
+            return {"ok": False, "error": "prompt required"}
+        if str(params.get("stage") or "primary") == "fallback":
+            content, model_used = _digest_agy_chat(prompt)
+            return {"ok": True, "content": content, "model": model_used}
+        try:
+            content = _apifuli_daily_copy_chat(prompt)
+        except Exception as exc:
+            print(f"[daily-digest] gateway apifuli failed ({type(exc).__name__}: {exc})", flush=True)
+            raise
+        print("[daily-digest] via apifuli gpt-6.3-astra", flush=True)
+        return {"ok": True, "content": content, "model": "apifuli/gpt-6.3-astra"}
+    if action == "day_groups":
+        group_raw = str(params.get("group_id") or "").strip()
+        group_id = resolve_group_id(db, group_raw) if group_raw else ""
+        date_text = china_date_text(str(params.get("date") or "").strip())
+        start, end = china_day_range(date_text)
+        bot_ids = _daily_bot_ids(db)
+        by_gid: dict[str, list[dict]] = {}
+        gnames: dict[str, str] = {}
+        for r in _query_day_messages(db, start, end, group_id):
+            gid = str(r["group_id"] or "").strip()
+            sid = str(r["sender_id"] or "").strip()
+            sname = str(r["sender_name"] or sid)
+            if not gid or _is_likely_bot(sid, sname, bot_ids):
+                continue
+            by_gid.setdefault(gid, []).append({
+                "occurred_at": float(r["occurred_at"] or 0.0),
+                "sender_id": sid, "sender_name": sname,
+                "text": str(r["text"] or ""),
+            })
+            if r["group_name"]:
+                gnames[gid] = str(r["group_name"])
+        groups = []
+        for gid, rows in by_gid.items():
+            existing = db.execute(
+                "SELECT * FROM group_digests WHERE platform='qq' AND group_id=? AND day=?",
+                (gid, date_text)).fetchone()
+            groups.append({
+                "group_id": gid,
+                "group_name": gnames.get(gid) or group_display_name(db, gid) or gid,
+                "existing": _format_digest_row(existing) if existing else None,
+                "rows": rows,
+            })
+        return {"ok": True, "date": date_text, "group_id": group_id, "groups": groups}
+    if action == "save":
+        gid = str(params.get("group_id") or "").strip()
+        date_text = china_date_text(str(params.get("date") or "").strip())
+        summary = str(params.get("summary") or "").strip()
+        if not gid or not summary:
+            return {"ok": False, "error": "group_id and summary required"}
+        topics = [str(x) for x in (params.get("topics") or [])]
+        pending = [str(x) for x in (params.get("pending") or [])]
+        db.execute(
+            "INSERT INTO group_digests (platform, group_id, group_name, day, summary, topics_json, decisions_json, people_json, pending_json, msg_count, char_count, model, created_at, verified, unverified_ids) "
+            "VALUES ('qq', ?, ?, ?, ?, ?, '[]', '[]', ?, ?, ?, ?, ?, 1, '[]') "
+            "ON CONFLICT(platform, group_id, day) DO UPDATE SET "
+            "group_name=excluded.group_name, summary=excluded.summary, topics_json=excluded.topics_json, "
+            "pending_json=excluded.pending_json, msg_count=excluded.msg_count, char_count=excluded.char_count, "
+            "model=excluded.model, created_at=excluded.created_at, verified=1",
+            (gid, str(params.get("group_name") or gid), date_text, summary,
+             json.dumps(topics, ensure_ascii=False),
+             json.dumps(pending, ensure_ascii=False),
+             int(params.get("msg_count") or 0), int(params.get("char_count") or 0),
+             str(params.get("model") or ""), time.time()))
+        db.commit()
+        row_saved = db.execute(
+            "SELECT * FROM group_digests WHERE platform='qq' AND group_id=? AND day=?",
+            (gid, date_text)).fetchone()
+        return {"ok": True, "digest": _format_digest_row(row_saved) if row_saved else None}
+    return {"ok": False, "error": f"unknown digest gateway action {action}"}
+
 
 class Api(BaseHTTPRequestHandler):
     db_path = ""
@@ -8131,17 +8732,28 @@ class Api(BaseHTTPRequestHandler):
                 try:
                     # days=0 表示「全部」—— 以前 max(...,1) 把它改成 1 天，
                     # 于是「我全部的虎杯成绩」画出来是空的（2026-11-06 实测）。
-                    days = min(max(int(query.get("days", ["3650"])[0]), 0), 3650)
+                    days = min(max(int(query.get("days", ["0"])[0]), 0), 3650)
                 except ValueError:
-                    days = 30
+                    days = 0
                 contest_key = query.get("contest", [""])[0].strip()
                 group_id_param = resolve_group_id(db, query.get("group_id", [""])[0].strip())
-                return self.bytes(
-                    render_score_chart(db, user_id, name, source_group, days, metric,
-                                       contest=contest_key, group_id=group_id_param,
-                                       contest_user=query.get("user", [""])[0].strip()),
-                    "image/png",
-                )
+                selector = query.get("user", [""])[0].strip()
+                resolved_user, candidates = resolve_score_chart_user(
+                    db, contest_key or source_group, group_id_param, selector)
+                if candidates:
+                    return self.json({
+                        "error": "ambiguous_user", "candidates": candidates,
+                        "message": (f"「{selector}」匹配到多个选手：{'、'.join(candidates)}。"
+                                    "请 @ 他或用 QQ 号查。"),
+                    }, HTTPStatus.CONFLICT)
+                png = render_score_chart(db, user_id,
+                                         "" if resolved_user.isdecimal() else (resolved_user or name),
+                                         source_group, days, metric,
+                                         contest=contest_key, group_id=group_id_param,
+                                         contest_user=resolved_user)
+                if png is None:
+                    return self.json({"error": "no_score_records"}, HTTPStatus.NOT_FOUND)
+                return self.bytes(png, "image/png")
             if request.path in {
                 "/competition/live", "/competition/live/text", "/reports/live-competition.png",
             }:
@@ -8202,8 +8814,8 @@ class Api(BaseHTTPRequestHandler):
                     metric = (query.get("metric", ["speed"])[0] or "speed").lower()
                     mode = (query.get("mode", ["rank"])[0] or "rank").lower()
                     if mode == "trend":
-                        # 曲线模式（所有者 2026-11-06 要的「近一个月成绩曲线图」）
-                        span = days if days > 0 else 30
+                        # 曲线默认全部历史（days=0）；显式 days=N 才是近 N 天。
+                        span = days
                         who = (query.get("user", [""])[0] or "").strip()
                         return self.bytes(render_contest_trend(db, key, group_id, name, scope, span, who), "image/png")
                     return self.bytes(render_contest_chart(db, key, group_id, name, scope, days, metric), "image/png")
@@ -8372,6 +8984,7 @@ class Api(BaseHTTPRequestHandler):
             "/library/classify",
             "/library/single/start", "/contest/session/start",
             "/library/session/sent", "/ai-contest/text", "/ai-contest/policy", "/bot-guard/accounts", "/reports/daily/digest",
+            "/reports/daily/digest-gateway",
         }:
             return self.json({"error": "not found"}, HTTPStatus.NOT_FOUND)
         try:
@@ -8469,6 +9082,15 @@ class Api(BaseHTTPRequestHandler):
             db = connect(self.db_path)
             try:
                 return self.json(daily_digest_generate(db, payload))
+            except Exception as exc:
+                return self.json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_GATEWAY)
+            finally:
+                db.close()
+
+        if request.path == "/reports/daily/digest-gateway":
+            db = connect(self.db_path)
+            try:
+                return self.json(_digest_gateway(db, payload))
             except Exception as exc:
                 return self.json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_GATEWAY)
             finally:
@@ -8633,11 +9255,25 @@ class Api(BaseHTTPRequestHandler):
             archived = False
             ai_contest_archived = False
             parsed = parse_typing_score(text)
+            china_time = timezone(timedelta(hours=8))
+            competition_date = datetime.fromtimestamp(
+                occurred_at, china_time).date().isoformat()
+            contest_valid = (
+                contest_score_valid(db, parsed, text, group_id, occurred_at,
+                                    competition_date)
+                if parsed and platform == "qq" else True
+            )
+            if parsed and platform == "qq" and not contest_valid:
+                print(f"[fm-domain] contest score rejected segment="
+                      f"{parsed.get('segment_id')} group={group_id} "
+                      f"chars={parsed.get('characters')} date={competition_date}",
+                      flush=True)
             # Every recognized QQ typing score is part of the shared archive.
             # The old group allowlist made new or unlisted groups fail silently.
             if parsed and platform == "qq":
                 record = {
                     **parsed,
+                    "contest_score_valid": contest_valid,
                     "source": "cosmobot_live",
                     "group_id": group_id,
                     "group_name": group_name,
@@ -8656,10 +9292,8 @@ class Api(BaseHTTPRequestHandler):
                 parsed
                 and platform == "qq"
                 and str(parsed.get("segment_id")) == "555"
-                and platform == "qq"
+                and contest_valid
             ):
-                china_time = timezone(timedelta(hours=8))
-                competition_date = datetime.fromtimestamp(occurred_at, china_time).date().isoformat()
                 record = {
                     **parsed,
                     "source": "cosmobot_live",
@@ -8936,7 +9570,11 @@ def render_contest_rank_table(db: sqlite3.Connection, query: dict) -> bytes:
     label, scope = CONTEST_LABELS.get(key, (raw_contest or "赛文", "global"))
     group = resolve_group_id(db, query_value(query, "group_id").strip())
     days = query_int(query, "days", 0, 0, 3660)
-    limit = query_int(query, "limit", 12, 1, 60)
+    limit = query_int(query, "limit", 40, 1, 100)
+    if limit == 12:
+        # 旧版 bot 写死 limit=12；新版式几十人一图，12 视为默认全榜。
+        # 前三/前十走 3/10，不受影响。bot 重启加载新代码后此垫片可删。
+        limit = 40
     today = date.today().isoformat()
     room = group if scope == "group" else ""
 
@@ -8954,7 +9592,7 @@ def render_contest_rank_table(db: sqlite3.Connection, query: dict) -> bytes:
         # 群赛文（999）没有单独的官方归档表，只走官网实时；四大赛文才有今日官网成绩库
         if scope != "group":
             for item in db.execute(
-                "SELECT user_name, speed, source_json FROM competition_scores "
+                "SELECT user_id, user_name, speed, source_json FROM competition_scores "
                 "WHERE competition_date=? AND source_group=?", (today, label)
             ).fetchall():
                 name = str(item["user_name"] or "?")
@@ -8964,6 +9602,7 @@ def render_contest_rank_table(db: sqlite3.Connection, query: dict) -> bytes:
                     payload = {}
                 word_rate = float(payload.get("word_rate") or payload.get("word_ratio") or 0)
                 archive[canonical_name(name)] = {
+                    "user_id": str(item["user_id"] or payload.get("user_id") or ""),
                     "user_name": name,
                     "best": float(item["speed"] or 0),
                     "accuracy": float(payload.get("acc") or payload.get("accuracy") or 0),
@@ -8981,6 +9620,7 @@ def render_contest_rank_table(db: sqlite3.Connection, query: dict) -> bytes:
             base = archive.get(ident, {})
             ratio = float(item.get("word_ratio") or 0)
             merged_official[ident] = {
+                "user_id": str(item.get("user_id") or base.get("user_id") or ""),
                 "user_name": name,
                 "best": float(item.get("speed") or base.get("best") or 0),
                 "accuracy": float(item.get("acc") or base.get("accuracy") or 0),
@@ -8997,7 +9637,8 @@ def render_contest_rank_table(db: sqlite3.Connection, query: dict) -> bytes:
 
     else:
         # 群赛文 / 555：默认今天；用户明确说最近 N 天才按区间
-        sql = ("SELECT user_id, user_name, speed, accuracy, code_length, word_rate, raw_text "
+        sql = ("SELECT user_id, user_name, speed, accuracy, code_length, word_rate, raw_text, "
+               "duration_ms, char_count "
                "FROM contest_scores WHERE contest_key=? AND group_id=?")
         params = [key, room]
         if days > 0:
@@ -9022,7 +9663,8 @@ def render_contest_rank_table(db: sqlite3.Connection, query: dict) -> bytes:
             ident = canonical(name) or str(row["user_id"] or name)
             entry = merged.get(ident)
             if entry is None:
-                entry = {"user_name": name, "best": 0.0, "accuracy": 0.0, "code_length": 0.0,
+                entry = {"user_id": str(row["user_id"] or ""), "user_name": name,
+                         "best": 0.0, "accuracy": 0.0, "code_length": 0.0,
                          "word_rate": 0.0, "key": 0.0, "correction": 0.0, "n": 0}
                 merged[ident] = entry
             speed = float(row["speed"] or 0)
@@ -9041,6 +9683,10 @@ def render_contest_rank_table(db: sqlite3.Connection, query: dict) -> bytes:
                     payload = {}
                 entry["key"] = float(payload.get("key") or payload.get("hit_rate") or 0)
                 entry["correction"] = float(payload.get("correction") or payload.get("correction_count") or 0)
+                if row["duration_ms"]:
+                    entry["duration_sec"] = float(row["duration_ms"]) / 1000
+                if row["char_count"]:
+                    entry["characters"] = float(row["char_count"])
         rows_data = sorted(merged.values(), key=lambda item: -float(item["best"] or 0))
         source_label = "成绩库（今日）" if days <= 0 else f"成绩库（最近 {days} 天）"
 
@@ -9067,6 +9713,8 @@ def render_contest_rank_table(db: sqlite3.Connection, query: dict) -> bytes:
                 payload555 = {}
             word_rate555 = float(row["word_rate"] or 0)
             rows.append({
+                "user_id": str(row["user_id"] or ""),
+                "characters": float(payload555.get("characters") or 0),
                 "user_name": str(row["user_name"] or row["user_id"] or "?"),
                 "best": float(row["speed"] or 0),
                 "key": float(payload555.get("keystroke") or payload555.get("key") or 0),
@@ -9084,24 +9732,24 @@ def render_contest_rank_table(db: sqlite3.Connection, query: dict) -> bytes:
     no_retype_contests = {"HB", "100000"}
     show_retype = key not in no_retype_contests and any(float(r.get("correction") or 0) > 0 for r in rows)
 
-    GOLD, SILVER, BRONZE = (255, 216, 77), (226, 236, 248), (201, 123, 62)
+    GOLD, SILVER, BRONZE = (194, 162, 98), (168, 176, 186), (174, 128, 94)
     ROW_TINTS = [(54, 46, 22), (39, 45, 56), (50, 38, 28)]
     DIMMED = (128, 141, 160)
-    CYAN = (91, 219, 194)
-    RED = (246, 116, 130)
+    CYAN = (128, 182, 152)
+    RED = (196, 142, 130)
 
     def speed_color(value):
         if value < 100:
             return (145, 164, 190)
         if value < 130:
-            return (100, 181, 246)
+            return (124, 166, 194)
         if value < 150:
             return CYAN
         if value < 180:
             return GOLD
         if value < 200:
-            return (255, 154, 102)
-        return (239, 116, 166)
+            return (202, 154, 118)
+        return (196, 142, 162)
 
     def accuracy_color(value):
         if value <= 0:
@@ -9109,27 +9757,27 @@ def render_contest_rank_table(db: sqlite3.Connection, query: dict) -> bytes:
         if value < 90:
             return RED
         if value < 95:
-            return (255, 154, 102)
+            return (202, 154, 118)
         if value < 98:
             return CYAN
-        return (126, 224, 156)
+        return (128, 182, 152)
 
     def correction_color(value):
         if value <= 0:
             return DIMMED
         if value <= 5:
-            return (126, 224, 156)
+            return (128, 182, 152)
         if value <= 15:
-            return (113, 164, 255)
+            return (124, 166, 194)
         if value <= 25:
-            return (255, 154, 102)
+            return (202, 154, 118)
         return RED
 
     def word_rate_color(value):
         if value <= 0:
             return DIMMED
         if value >= 55:
-            return (126, 224, 156)
+            return (128, 182, 152)
         if value >= 45:
             return CYAN
         return DIMMED
@@ -9138,9 +9786,9 @@ def render_contest_rank_table(db: sqlite3.Connection, query: dict) -> bytes:
         if value <= 0:
             return DIMMED
         if value >= 9:
-            return (255, 154, 102)
+            return (202, 154, 118)
         if value >= 7:
-            return (100, 181, 246)
+            return (124, 166, 194)
         return DIMMED
 
     font_path = os.environ.get("FM_REPORT_FONT", "/assets/msyh.ttc")
@@ -9196,73 +9844,17 @@ def render_contest_rank_table(db: sqlite3.Connection, query: dict) -> bytes:
             except Exception:
                 pass
         if contest_title:
-            subtitle = f"{today}  |  《{contest_title}》  |  第555段  |  {when}  |  {source_label}"
+            subtitle = (f"{today}  ·  《{contest_title}》  ·  第555段"
+                        f"  ·  共 {len(rows)} 人")
 
-    width = 1240
-    row_height = 78
-    height = 238 + max(1, len(rows)) * row_height + 96
-    image = Image.new("RGB", (width, height), (20, 24, 31))
-    draw = ImageDraw.Draw(image)
-    draw.rectangle((0, 0, width, 12), fill=(78, 205, 181))
-    draw.text((48, 34), title, font=font(44), fill=(248, 250, 253))
-    draw.text((48, 98), subtitle, font=font(24), fill=(198, 209, 224))
-
-    if show_retype:
-        columns = [(52, "排名"), (120, "成员"), (500, "速度"), (620, "击键"),
-                   (730, "码长"), (830, "打词率"), (960, "重打"), (1050, "键准")]
-        col_acc = 1050
-    else:
-        columns = [(52, "排名"), (120, "成员"), (500, "速度"), (620, "击键"),
-                   (730, "码长"), (830, "打词率"), (960, "键准")]
-        col_acc = 960
-    draw.rounded_rectangle((40, 154, 1200, 210), radius=8, fill=(35, 43, 55))
-    for x, name in columns:
-        draw.text((x, 166), name, font=font(22), fill=(200, 210, 226))
-    if not rows:
-        text = "今天官网还没有这个赛文的成绩。" if official else "今天还没有这个赛文的成绩。"
-        draw.text((52, 240), text, font=font(24), fill=(200, 120, 120))
-    for index, item in enumerate(rows, 1):
-        top = 224 + (index - 1) * row_height
-        fill = ROW_TINTS[index - 1] if index <= 3 else ((29, 36, 47) if index % 2 else (25, 31, 41))
-        draw.rounded_rectangle((40, top, 1200, top + 68), radius=7, fill=fill)
-        if index == 1:
-            draw.rounded_rectangle((40, top, 50, top + 68), radius=3, fill=GOLD)
-        elif index == 2:
-            draw.rounded_rectangle((40, top, 50, top + 68), radius=3, fill=SILVER)
-        elif index == 3:
-            draw.rounded_rectangle((40, top, 50, top + 68), radius=3, fill=BRONZE)
-        rank_color = [GOLD, SILVER, BRONZE][index - 1] if index <= 3 else (219, 226, 237)
-        raw_name = str(item.get("user_name") or "unknown")
-        name = raw_name
-        while name and draw.textlength(name, font=font(21)) > 330:
-            name = name[:-1]
-        if name != raw_name:
-            name += "…"
-        speed = float(item.get("best") or 0)
-        draw.text((58, top + 17), str(index), font=font(24), fill=rank_color)
-        draw.text((120, top + 17), name, font=font(23), fill=(244, 247, 252))
-        draw.text((500, top + 17), f"{speed:.2f}", font=font(23), fill=speed_color(speed))
-        key_val = float(item.get("key") or 0)
-        draw.text((620, top + 17), f"{key_val:.2f}" if key_val > 0 else "—", font=font(23), fill=key_color(key_val))
-        code_len = float(item.get("code_length") or 0)
-        draw.text((730, top + 17), f"{code_len:.2f}" if code_len > 0 else "—", font=font(23), fill=(186, 197, 214))
-        wr = float(item.get("word_rate") or 0)
-        draw.text((830, top + 17), f"{wr:.2f}%" if wr > 0 else "—", font=font(23), fill=word_rate_color(wr))
-        if show_retype:
-            corr = float(item.get("correction") or 0)
-            draw.text((960, top + 17), f"{corr:.0f}" if corr > 0 else "—", font=font(23), fill=correction_color(corr))
-        acc = float(item.get("accuracy") or 0)
-        draw.text((col_acc, top + 17), f"{acc:.2f}%" if acc > 0 else "—", font=font(23), fill=accuracy_color(acc))
-    footer = f"共 {len(rows)} 人 | 每人保留当日最高速度" if official else f"共 {len(rows)} 人 | 每人保留最高速度（成绩条数 {sum(int(r.get('n') or 0) for r in rows)}）"
-    draw.text((48, height - 62), footer, font=font(19), fill=(150, 163, 182))
-    legend = f"数据来源：{source_label} · 颜色：速度分档 · 键准 ≥98 绿、<90 红"
-    if not show_retype:
-        legend += " · 本赛文不能重打，未列重打" if key in no_retype_contests else " · 今日暂无重打数据，未列"
-    draw.text((48, height - 36), legend, font=font(16), fill=(124, 136, 154))
-    output = io.BytesIO()
-    image.save(output, "PNG", optimize=True)
-    return output.getvalue()
-
+    footer = (f"共 {len(rows)} 人" if official
+              else f"共 {len(rows)} 人 | 成绩条数 {sum(int(r.get('n') or 0) for r in rows)}")
+    empty_text = "今天官网还没有这个赛文的成绩。" if official else "今天还没有这个赛文的成绩。"
+    return _render_rank_table_image(
+        db, title, subtitle, rows,
+        footer=f"数据来源：{source_label}" if key == "555" else footer,
+        empty_text=empty_text,
+        last_label="回改" if official else "重打")
 
 def _official_rows_for(db, key, label, room, limit):
     """官方赛排行榜：官网实时优先，今日官网成绩库兜底。"""
@@ -9276,7 +9868,7 @@ def _official_rows_for(db, key, label, room, limit):
 
     archive = {}
     for item in db.execute(
-        "SELECT user_name, speed, source_json FROM competition_scores WHERE competition_date=? AND source_group=?",
+        "SELECT user_id, user_name, speed, source_json FROM competition_scores WHERE competition_date=? AND source_group=?",
         (today, label),
     ).fetchall():
         name = str(item["user_name"] or "?")
@@ -9284,17 +9876,30 @@ def _official_rows_for(db, key, label, room, limit):
             payload = json.loads(item["source_json"] or "{}")
         except (TypeError, ValueError):
             payload = {}
-        archive[canon(name)] = {"user_name": name, "best": float(item["speed"] or 0),
-                                "accuracy": float(payload.get("acc") or payload.get("accuracy") or 0)}
+        wr = float(payload.get("word_rate") or 0)
+        archive[canon(name)] = {
+            "user_id": str(item["user_id"] or payload.get("user_id") or ""),
+            "user_name": name, "best": float(item["speed"] or 0),
+            "accuracy": float(payload.get("acc") or payload.get("accuracy") or 0),
+            "key": float(payload.get("key") or payload.get("hit_rate") or 0),
+            "code_length": float(payload.get("code_length") or payload.get("kpw") or 0),
+            "word_rate": wr * 100 if 0 < wr <= 1 else wr,
+            "correction": float(payload.get("correction") or payload.get("correction_count") or 0)}
     live = contest_live_rows(key, room)
     merged = {}
     for item in live:
         name = str(item.get("name") or "?")
         ident = canon(name) or name
         base = archive.get(ident, {})
-        merged[ident] = {"user_name": name,
-                         "best": float(item.get("speed") or base.get("best") or 0),
-                         "accuracy": float(item.get("acc") or base.get("accuracy") or 0)}
+        merged[ident] = {
+            "user_id": str(item.get("user_id") or base.get("user_id") or ""),
+            "user_name": name,
+            "best": float(item.get("speed") or base.get("best") or 0),
+            "accuracy": float(item.get("acc") or base.get("accuracy") or 0),
+            "key": float(item.get("key") or item.get("hit_rate") or base.get("key") or 0),
+            "code_length": float(item.get("code") or base.get("code_length") or 0),
+            "word_rate": float(base.get("word_rate") or 0),
+            "correction": float(item.get("back") or base.get("correction") or 0)}
     for ident, base in archive.items():
         merged.setdefault(ident, base)
     return sorted(merged.values(), key=lambda i: -float(i["best"] or 0))[:limit]
@@ -9302,93 +9907,52 @@ def _official_rows_for(db, key, label, room, limit):
 
 def render_all_ranks(db, group_id: str, limit: int = 5) -> bytes:
     """「全部排行榜」：各官方赛文统一表格风格，叠成一张图。"""
-    from PIL import Image, ImageDraw, ImageFont
+    from PIL import Image, ImageDraw
     from datetime import date
 
     sections = [("100000", "锦标赛"), ("HB", "虎杯"), ("99999", "极速杯"), ("100004", "极速联赛")]
-    font_path = os.environ.get("FM_REPORT_FONT", "/assets/msyh.ttc")
-    try:
-        font = lambda size: ImageFont.truetype(font_path, size)
-    except Exception:
-        font = lambda size: ImageFont.load_default()
-
     data = [(label, _official_rows_for(db, key, label, "", limit)) for key, label in sections]
-    row_h = 46
-    header = 150
-    per_section = 44 + max(1, limit) * row_h + 18
-    height = header + len(data) * per_section + 60
-    width = 1240
-    image = Image.new("RGB", (width, height), (20, 24, 31))
+    for _label, rows in data:
+        _rank_resolve_qqs(db, rows)
+    avatars = _rank_avatars([row for _label, rows in data for row in rows])
+
+    header = 130
+    per_section = 42 + 32 + max(1, limit) * _RANK_ROW_H + 20
+    height = header + len(data) * per_section + 88
+    image = Image.new("RGB", (_RANK_WIDTH, height), _RANK_BG)
     draw = ImageDraw.Draw(image)
-    draw.rectangle((0, 0, width, 12), fill=(78, 205, 181))
-    draw.text((48, 38), "FM 赛文排行榜 · 全部", font=font(40), fill=(244, 247, 252))
-    draw.text((48, 98), f"{date.today().isoformat()}  |  锦标赛 / 虎杯 / 极速杯 / 极速联赛  |  今日  |  官网优先",
-              font=font(22), fill=(159, 172, 193))
-
-    GOLD, SILVER, BRONZE = (255, 207, 92), (196, 204, 216), (214, 150, 96)
-    DIMMED = (128, 141, 160)
-
-    def speed_color(value):
-        if value < 100:
-            return (145, 164, 190)
-        if value < 130:
-            return (100, 181, 246)
-        if value < 150:
-            return (91, 219, 194)
-        if value < 180:
-            return GOLD
-        if value < 200:
-            return (255, 154, 102)
-        return (239, 116, 166)
-
-    def accuracy_color(value):
-        if value <= 0:
-            return DIMMED
-        if value < 90:
-            return (246, 116, 130)
-        if value < 95:
-            return (255, 154, 102)
-        if value < 98:
-            return (91, 219, 194)
-        return (126, 224, 156)
+    draw.text((_RANK_MARGIN, 32), "FM 赛文排行榜 · 全部",
+              font=_rank_font(38), fill=_RANK_TITLE)
+    draw.text((_RANK_MARGIN, 88),
+              f"{date.today().isoformat()}  ·  锦标赛 / 虎杯 / 极速杯 / 极速联赛  ·  今日  ·  官网优先",
+              font=_rank_font(20), fill=_RANK_SUB)
 
     y = header
     for label, rows in data:
-        draw.text((48, y), f"FM {label}排行榜", font=font(30), fill=(235, 239, 245))
-        draw.text((300, y + 8), "（今日 · 官网优先）", font=font(18), fill=DIMMED)
-        y += 44
-        draw.rounded_rectangle((40, y, 1200, y + 40), radius=6, fill=(35, 43, 55))
-        for x, name in [(52, "排名"), (120, "成员"), (620, "速度"), (860, "键准")]:
-            draw.text((x, y + 8), name, font=font(18), fill=(184, 196, 214))
-        y += 46
-        if not rows:
-            draw.text((60, y + 4), "今天官网还没有这个赛文的成绩。", font=font(20), fill=(200, 120, 120))
-            y += 40
-        for index, item in enumerate(rows, 1):
-            fill = (29, 36, 47) if index % 2 else (25, 31, 41)
-            draw.rounded_rectangle((40, y, 1200, y + row_h - 8), radius=6, fill=fill)
-            rank_color = [GOLD, SILVER, BRONZE][index - 1] if index <= 3 else (219, 226, 237)
-            raw_name = str(item.get("user_name") or "?")
-            name = raw_name
-            while name and draw.textlength(name, font=font(20)) > 460:
-                name = name[:-1]
-            if name != raw_name:
-                name += "…"
-            speed = float(item["best"] or 0)
-            acc = float(item.get("accuracy") or 0)
-            draw.text((58, y + 6), str(index), font=font(20), fill=rank_color)
-            draw.text((120, y + 6), name, font=font(20), fill=(235, 239, 245))
-            draw.text((620, y + 6), f"{speed:.2f}", font=font(20), fill=speed_color(speed))
-            draw.text((860, y + 6), f"{acc:.2f}%" if acc > 0 else "—", font=font(20), fill=accuracy_color(acc))
-            y += row_h
-        y += 10
+        draw.text((_RANK_MARGIN, y), f"FM {label}排行榜",
+                  font=_rank_font(26), fill=_RANK_NAME)
+        draw.text((_RANK_MARGIN + draw.textlength(f"FM {label}排行榜",
+                                                  font=_rank_font(26)) + 14, y + 7),
+                  "今日 · 官网优先", font=_rank_font(17), fill=_RANK_SUB)
+        y += 42
+        _draw_rank_header(draw, y, "回改")
+        y += 32
+        if rows:
+            y = _draw_rank_rows(image, draw, rows, y, avatars)
+        else:
+            draw.text((52, y + 8), "今天官网还没有这个赛文的成绩。",
+                      font=_rank_font(20), fill=(196, 142, 130))
+            y += _RANK_ROW_H
+        y += 20
 
-    draw.text((48, height - 36), "颜色：速度分档（<130 蓝 / <150 青 / <180 金 / <200 橙 / ≥200 粉）· 键准 ≥98 绿、<90 红",
-              font=font(15), fill=(96, 106, 122))
+    draw.line((_RANK_MARGIN, height - 86, _RANK_WIDTH - _RANK_MARGIN, height - 86),
+              fill=_RANK_LINE, width=1)
+    _draw_rank_speed_legend(draw, _RANK_MARGIN, height - 70)
+    draw.text((_RANK_MARGIN, height - 40), "数据来源：官网实时 / 官网成绩（今日）",
+              font=_rank_font(17), fill=(104, 114, 126))
     output = io.BytesIO()
     image.save(output, "PNG", optimize=True)
     return output.getvalue()
-
 
 
 

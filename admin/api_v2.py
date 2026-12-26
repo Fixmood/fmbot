@@ -3075,7 +3075,9 @@ def apifuli_status(fetch_models=False) -> dict:
         except ApiError:
             raise
         except Exception as exc:
-            out["ok"] = False
+            # 上游 403 等故障时降级为已知模型列表，页面照常可用
+            out["models"] = sorted(set(APIFULI_EFFORTS) | {"codex-auto-review"})
+            out["models_fallback"] = True
             out["error"] = f"拉取模型失败：{type(exc).__name__}: {str(exc)[:160]}"
     return out
 

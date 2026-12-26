@@ -1,0 +1,10 @@
+id: card-like
+name: 名片点赞
+version: 1.0.0
+api_version: 1
+author: FM
+description: 纯规则名片点赞。赞我/求赞给自己点满，赞@某人给对方点满，好友10非好友50，已点满有回复。
+config:
+  bot_name: fm
+  owner_label: 主人
+  notice_cooldown_seconds: 600

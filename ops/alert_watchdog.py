@@ -15,7 +15,6 @@ CHECKS = [
     ("fmbot", "FM 核心", "http://172.20.0.1:18800/health"),
     ("agy", "Gemini 桥", "http://172.20.0.1:18788/health"),
     ("bili", "B站桥", "http://172.20.0.1:18790/health"),
-    ("douyin", "抖音桥", "http://172.20.0.1:18789/health"),
     ("world", "世界桥", "http://172.20.0.1:18791/health"),
     ("codex", "Codex 桥", "tcp://172.20.0.1:18787"),
     ("admin", "后台", "http://fm-admin:8090/login"),

@@ -3,7 +3,7 @@ import { Toaster, toast } from 'sonner'
 import {
   Activity, Bell, BookOpen, Brain, Compass, Cpu, FileText, Globe, History, Inbox, LayoutDashboard, LogOut,
   Menu, MessagesSquare, Moon, PanelLeftClose, PanelLeftOpen, Puzzle, QrCode, ScrollText, Search, Settings, ShieldCheck, Sparkles,
-  RefreshCw, Sun, Trophy, Tv, Undo2, UserRound, Users, Video,
+  RefreshCw, Sun, Trophy, Tv, Undo2, UserRound, Users,
 } from 'lucide-react'
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar'
 import { Button } from '@/components/ui/button'
@@ -88,7 +88,6 @@ const NAV_ALIAS: Record<string, string> = {
   library: 'typing_hub',
   typing: 'typing_hub',
   bili: 'explore',
-  douyin: 'explore',
   world: 'explore',
   qq: 'channels',
   plugins: 'channels',
@@ -106,7 +105,6 @@ const SUB_TITLE: Record<string, string> = {
   library: '文库与赛文',
   typing: '跟打与番茄',
   bili: 'B站冲浪',
-  douyin: '抖音连接',
   world: '世界足迹',
   qq: 'QQ 连接',
   plugins: '策略开关',
@@ -124,7 +122,6 @@ const CMD_SUB_ITEMS: NavItem[] = [
   { key: 'library', title: '文库与赛文', icon: BookOpen },
   { key: 'typing', title: '跟打与番茄', icon: Trophy },
   { key: 'bili', title: 'B站冲浪', icon: Tv },
-  { key: 'douyin', title: '抖音连接', icon: Video },
   { key: 'world', title: '世界足迹', icon: Compass },
   { key: 'qq', title: 'QQ 连接', icon: QrCode },
   { key: 'plugins', title: '策略开关', icon: Puzzle },
@@ -823,7 +820,7 @@ export function FmApp() {
       </div>
 
       {/* 手机底部导航 */}
-      <nav aria-label='底部导航' className='fm-bottomnav fixed z-30 backdrop-blur-xl md:hidden'>
+      <nav aria-label='底部导航' className='fm-bottomnav fixed z-30 md:hidden'>
         <div className='flex h-14 items-stretch'>
           {[
             { key: 'overview', title: '概览', icon: LayoutDashboard },
@@ -859,7 +856,7 @@ export function FmApp() {
 
 
       <Sheet open={drawerOpen} onOpenChange={setDrawerOpen}>
-        <SheetContent side='left' className='fm-drawer w-[86vw] max-w-sm gap-0 overflow-y-auto bg-black p-5'>
+        <SheetContent side='left' className='fm-drawer w-[86vw] max-w-sm gap-0 overflow-y-auto bg-black p-5 pt-[calc(1.25rem+env(safe-area-inset-top))]'>
           <SheetHeader className='p-0 pb-2 text-left'>
             <SheetTitle className='text-[28px] font-semibold'>FM</SheetTitle>
           </SheetHeader>

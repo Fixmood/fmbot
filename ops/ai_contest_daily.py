@@ -11,10 +11,10 @@ import os
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
-ROOT = Path("/opt/fm-cosmobot")
-CONFIG = ROOT / "runtime" / "config.toml"
+ROOT = Path("/opt/fmbot")
+CONFIG = ROOT / "legacy-runtime" / "config.toml"
 LOCK = Path(os.environ.get("FM_AI_CONTEST_LOCK", "/tmp/ai_contest_daily.lock"))
-DOMAIN = os.environ.get("FM_DOMAIN_URL", "http://fm-domain:8077")
+DOMAIN = os.environ.get("FM_DOMAIN_URL", "http://172.20.0.4:8077")
 CHINA = timezone(timedelta(hours=8))
 
 

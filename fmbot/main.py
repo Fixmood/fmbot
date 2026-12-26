@@ -14,6 +14,7 @@ from .hot_reload import HandlerReloader
 from .llm import LLMRouter
 from .matrix import MatrixClient
 from .onebot import OneBotClient
+from .plugin_loader import run_plugin_scheduler
 from .persona import HumanlikeManager
 from .react import ReactEngine
 from .server import create_http_server
@@ -40,8 +41,10 @@ async def _run_drivers(ob: OneBotClient, mx: MatrixClient, cfg) -> None:
         tasks.append(asyncio.create_task(mx.run_forever()))
     if tasks:
         background = ChatBackground(ob, mx, cfg)
+        tasks.append(asyncio.create_task(run_plugin_scheduler(ob.plugins)))
         tasks.extend((
             asyncio.create_task(background.run(background.sync_controls, 30)),
+            asyncio.create_task(background.run(background.deliver_due, 20)),
             asyncio.create_task(background.run(background.proactive_tick, 300)),
         ))
         await asyncio.gather(*tasks)
@@ -72,7 +75,7 @@ def main() -> None:
     registry.mx_client = mx
     autonomy = AutonomyEngine(cfg, store, react, notify_cb=onebot_handlers.notify_owner if cfg.onebot_enabled else None)
 
-    httpd = create_http_server(cfg, vault, store, tools, react, autonomy)
+    httpd = create_http_server(cfg, vault, store, tools, react, autonomy, plugin_host=ob.plugins)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     threading.Thread(target=_autonomy_worker, args=(autonomy, cfg.autonomy_interval_sec), daemon=True).start()
     if reloader is not None:

@@ -1386,708 +1386,6 @@ export function ProxyPage() {
   )
 }
 
-/* ── 18. 抖音连接 ── */
-export function DouyinPage() {
-  const [st, setSt] = useState<any>({
-    status: 'idle',
-    logged_in: false,
-    nickname: '',
-    qr_data_url: '',
-    message: '可导入电脑浏览器 Cookie 或通过扫码接入抖音小号',
-  })
-  const [autoCfg, setAutoCfg] = useState<any>({
-    enabled: true,
-    interval_min: 30,
-    count: 2,
-    quiet_hours: true,
-    auto_like: false,
-    auto_share_enabled: false,
-    auto_share_group_id: '',
-    auto_share_daily_limit: 2,
-    auto_share_sent_today: 0,
-    is_quiet_now: false,
-    running_auto: false,
-    last_run_at: 0,
-    next_run_at: 0,
-    last_error: '',
-  })
-  const [records, setRecords] = useState<any[]>([])
-  const [stats, setStats] = useState<any>({ total: 0, today: 0, auto: 0, qq: 0, manual: 0 })
-  const [srcFilter, setSrcFilter] = useState<'all' | 'auto' | 'qq' | 'manual'>('all')
-  const [kwFilter, setKwFilter] = useState('')
-  const [groups, setGroups] = useState<any[]>([])
-  const [shareTarget, setShareTarget] = useState<any | null>(null)
-  const [shareGid, setShareGid] = useState('')
-  const [sharing, setSharing] = useState(false)
-
-  const [showAuth, setShowAuth] = useState(false)
-  const [authTab, setAuthTab] = useState<'cookie' | 'qr'>('cookie')
-  const [busy, setBusy] = useState(false)
-  const [browsing, setBrowsing] = useState(false)
-  const [query, setQuery] = useState('')
-  const [cookieText, setCookieText] = useState('')
-  const [zoomSrc, setZoomSrc] = useState('')
-  const prevStatus = useRef('')
-  const prevRunning = useRef(false)
-
-  const loadHistory = useCallback(async () => {
-    try {
-      const r: any = await fmGet('/api/v2/douyin/history?limit=48&lite=1', 25000)
-      if (r) {
-        setRecords(Array.isArray(r.records) ? r.records : [])
-        if (r.stats) setStats(r.stats)
-      }
-    } catch {}
-  }, [])
-
-  const loadAutoCfg = useCallback(async () => {
-    try {
-      const r: any = await fmGet('/api/v2/douyin/auto/config', 10000)
-      if (r) {
-        setAutoCfg(r)
-        if (prevRunning.current && !r.running_auto) {
-          loadHistory()
-        }
-        prevRunning.current = Boolean(r.running_auto)
-      }
-    } catch {}
-  }, [loadHistory])
-
-  const loadStatus = useCallback(async () => {
-    try {
-      const r: any = await fmGet('/api/v2/douyin/status', 10000)
-      if (r) {
-        setSt(r)
-        if (!r.logged_in && prevStatus.current !== 'logged_in') {
-          setShowAuth(true)
-        } else if (prevStatus.current && prevStatus.current !== 'logged_in' && r.logged_in) {
-          toast.success('抖音小号已登录接入！')
-          setShowAuth(false)
-          loadAutoCfg()
-        } else if (prevStatus.current === 'loading' && r.status === 'waiting_qr') {
-          toast.info('二维码已就绪，请用抖音小号 App 扫码')
-        } else if (prevStatus.current === 'loading' && r.status === 'captcha_required') {
-          toast.error('触发抖音安全验证，已自动暂停')
-        } else if (prevStatus.current === 'loading' && r.status === 'error') {
-          toast.error(r.message || '拉起失败')
-        }
-        prevStatus.current = r.status || ''
-      }
-    } catch {}
-  }, [loadAutoCfg])
-
-  const refreshAll = useCallback(async () => {
-    await Promise.all([loadStatus(), loadAutoCfg(), loadHistory()])
-  }, [loadStatus, loadAutoCfg, loadHistory])
-
-  useEffect(() => {
-    refreshAll()
-    fmGet('/api/v2/groups').then((g: any) => {
-      const arr = (Array.isArray(g) ? g : (g?.groups || g?.items || [])).filter((x: any) => x.platform !== 'private' && x.kind !== 'private')
-      setGroups(arr)
-      if (arr.length && !shareGid) {
-        setShareGid(String(arr[0].group_id || arr[0].id || ''))
-      }
-    }).catch(() => {})
-  }, [refreshAll])
-
-  // 扫码/加载/自主巡航执行期间自动轻量轮询刷新
-  useEffect(() => {
-    const needFast = st?.status === 'loading' || st?.status === 'waiting_qr' || autoCfg?.running_auto
-    const timer = setInterval(() => {
-      if (st?.status === 'loading' || st?.status === 'waiting_qr') loadStatus()
-      if (autoCfg?.running_auto) loadAutoCfg()
-    }, needFast ? 2800 : 25000)
-    return () => clearInterval(timer)
-  }, [st?.status, autoCfg?.running_auto, loadStatus, loadAutoCfg])
-
-  // 即使在待机时也每 30 秒自动同步一次最新自主刷视频手账
-  useEffect(() => {
-    const t = setInterval(() => { loadAutoCfg(); loadHistory() }, 30000)
-    return () => clearInterval(t)
-  }, [loadAutoCfg, loadHistory])
-
-  const startLogin = async () => {
-    setBusy(true)
-    try {
-      const r: any = await fmPost('/api/v2/douyin/login', {}, 15000)
-      prevStatus.current = r?.status || 'loading'
-      setSt(r)
-      if (r?.logged_in) toast.success('抖音小号已登录')
-      else if (r?.status === 'waiting_qr') toast.info('二维码已刷新，请用抖音小号 App 扫码')
-      else if (r?.status === 'loading') toast.info('正在拉起抖音网页版并生成二维码…')
-    } catch (e: any) {
-      toast.error('拉起失败：' + e.message)
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  const importCookies = async () => {
-    const raw = cookieText.trim()
-    if (!raw) { toast.error('请先粘贴抖音网页版 Cookie 内容'); return }
-    setBusy(true)
-    try {
-      const r: any = await fmPost('/api/v2/douyin/cookies/import', { cookie_text: raw }, 48000)
-      if (r) setSt(r)
-      if (r?.logged_in) {
-        setCookieText('')
-        setShowAuth(false)
-        toast.success(`Cookie 导入成功（已写入 ${r.imported_count || ''} 条），FM 现在可自主刷抖音啦！`)
-        loadAutoCfg()
-      } else {
-        toast.error(r?.message || '未能验证为已登录状态，请检查复制的是否是完整 Request Header Cookie')
-      }
-    } catch (e: any) {
-      toast.error(e.message || '导入失败')
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  const updateAutoCfg = async (patch: Record<string, unknown>, tip?: string) => {
-    try {
-      const r: any = await fmPost('/api/v2/douyin/auto/config', patch, 12000)
-      if (r) setAutoCfg(r)
-      if (tip) toast.success(tip)
-    } catch (e: any) {
-      toast.error(e.message || '保存配置失败')
-    }
-  }
-
-  const triggerAutoNow = async () => {
-    if (!st?.logged_in) { toast.error('请先接入抖音小号'); return }
-    try {
-      const r: any = await fmPost('/api/v2/douyin/auto/run', {}, 12000)
-      setAutoCfg((prev: any) => ({ ...prev, running_auto: true }))
-      prevRunning.current = true
-      toast.info(r?.message || '已派发 FM 自主去刷一轮，约 10~15 秒后自动入库')
-    } catch (e: any) {
-      toast.error(e.message || '触发失败')
-    }
-  }
-
-  const browseNow = async (mode: 'feed' | 'search') => {
-    if (mode === 'search' && !query.trim()) { toast.error('请先输入搜索关键词'); return }
-    setBrowsing(true)
-    try {
-      const r: any = await fmPost('/api/v2/douyin/browse', {
-        mode,
-        query: mode === 'search' ? query.trim() : '',
-        count: 2,
-        source: 'manual',
-      }, 65000)
-      if (r?.ok) {
-        toast.success(`已抓取 ${(r.videos || []).length} 条并写入观看记录`)
-        if (mode === 'search') setQuery('')
-        loadHistory()
-      } else {
-        toast.error(r?.message || r?.error || '刷视频失败')
-        loadStatus()
-      }
-    } catch (e: any) {
-      toast.error('刷视频失败：' + e.message)
-    } finally {
-      setBrowsing(false)
-    }
-  }
-
-  const deleteRecord = async (id: string) => {
-    try {
-      await fmPost('/api/v2/douyin/history/delete', { id }, 12000)
-      setRecords((prev) => prev.filter((x) => x.id !== id))
-      setStats((s: any) => ({ ...s, total: Math.max(0, Number(s.total || 0) - 1) }))
-      toast.success('已移除该条记录')
-    } catch (e: any) { toast.error(e.message) }
-  }
-
-  const clearHistory = async () => {
-    if (!(await confirmAsk('清空全部观看手账？', '将删除全部已保存的抖音浏览历史与截图缩略图，不会清除小号登录态。', true))) return
-    try {
-      await fmPost('/api/v2/douyin/history/delete', { all: true }, 12000)
-      setRecords([])
-      setStats({ total: 0, today: 0, auto: 0, qq: 0, manual: 0 })
-      toast.success('已清空观看手账')
-    } catch (e: any) { toast.error(e.message) }
-  }
-
-  const logout = async () => {
-    if (!(await confirmAsk('退出抖音小号？', '将清除小号登录 Cookie 并暂停自主巡航，已保存的观看记录会保留。', true))) return
-    setBusy(true)
-    try {
-      await fmPost('/api/v2/douyin/logout', {}, 20000)
-      prevStatus.current = 'idle'
-      setShowAuth(true)
-      await refreshAll()
-      toast.success('已退出并清理抖音小号 Cookie')
-    } catch (e: any) {
-      toast.error(e.message)
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  const shareToQQ = async () => {
-    if (!shareTarget || !shareGid) return
-    setSharing(true)
-    try {
-      const text = `我刚在抖音刷到一个视频挺有意思：\n@${shareTarget.author}「${shareTarget.title}」`
-        + (shareTarget.comment ? `\n${shareTarget.comment}` : '')
-        + (shareTarget.url ? `\n${shareTarget.url}` : '')
-      const r: any = await fmPost('/api/v2/actions/run', {
-        name: 'send_message',
-        kind: 'group',
-        chat_id: shareGid,
-        text,
-      }, 15000)
-      if (r?.ok === false) throw new Error(r?.error || '发送失败')
-      toast.success(`已分享到 QQ 群 ${shareGid}`)
-      setShareTarget(null)
-    } catch (e: any) {
-      toast.error('发送失败：' + e.message)
-    } finally {
-      setSharing(false)
-    }
-  }
-
-  const filteredRecords = useMemo(() => {
-    const q = kwFilter.trim().toLowerCase()
-    const seen = new Set<string>()
-    return records.filter((r) => {
-      const key = `${r.author || ''}|${String(r.title || '').trim()}`
-      if (seen.has(key)) return false
-      seen.add(key)
-      if (srcFilter !== 'all' && r.source !== srcFilter) return false
-      if (!q) return true
-      return [r.author, r.title, r.comment, r.query].some((f) => String(f || '').toLowerCase().includes(q))
-    })
-  }, [records, srcFilter, kwFilter])
-
-  const fmtClock = (ts?: number) => {
-    if (!ts) return '—'
-    const d = new Date(ts * 1000)
-    return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
-  }
-
-  const srcBadge = (s: string) => {
-    if (s === 'auto') return { label: '自主巡航', cls: 'bg-violet-600/90 text-white' }
-    if (s === 'qq') return { label: 'QQ 唤起', cls: 'bg-emerald-600/90 text-white' }
-    return { label: '手动探索', cls: 'bg-zinc-800/85 text-white' }
-  }
-
-  return (
-    <div className='space-y-4'>
-      <PageHeader
-        title='抖音冲浪中心'
-        desc='小号接入后，FM 会按设定节奏自主定时刷抖音、写下观后感并融进群聊记忆；所有看过的视频都会持久化记录在这里'
-        actions={
-          <div className='flex flex-wrap items-center gap-2'>
-            <Button variant='outline' size='sm' onClick={refreshAll}>
-              <RefreshCw className='mr-1.5 size-3.5' />刷新全部
-            </Button>
-            {(st?.logged_in || st?.status === 'waiting_qr' || st?.status === 'captcha_required') && (
-              <Button variant='destructive' size='sm' disabled={busy} onClick={logout}>退出小号</Button>
-            )}
-          </div>
-        }
-      />
-
-      {/* 1. 顶部紧凑账号状态条 */}
-      <Card>
-        <CardContent className='flex flex-wrap items-center justify-between gap-3 py-3.5'>
-          <div className='flex flex-wrap items-center gap-3'>
-            <div className='flex items-center gap-2'>
-              <span className={`inline-block size-2.5 rounded-full ${st?.logged_in ? 'bg-emerald-500 animate-pulse' : st?.status === 'captcha_required' ? 'bg-destructive' : 'bg-zinc-400'}`} />
-              <span className='text-sm font-semibold'>
-                {st?.logged_in ? `小号已在线${st.nickname ? ' · ' + st.nickname : ''}` : st?.status === 'captcha_required' ? '触发安全验证已暂停' : '抖音小号未登录'}
-              </span>
-            </div>
-            <div className='flex flex-wrap items-center gap-1.5 text-[11px]'>
-              <Badge variant='secondary'>累计已刷 {stats.total || 0} 条</Badge>
-              <Badge variant='secondary'>今日 {stats.today || 0} 条</Badge>
-              <Badge variant='outline'>自主 {stats.auto || 0}</Badge>
-              <Badge variant='outline'>QQ 唤起 {stats.qq || 0}</Badge>
-            </div>
-          </div>
-          <div className='flex flex-wrap items-center gap-2'>
-            <Button size='sm' variant='outline' className='h-7 text-xs' onClick={() => setShowAuth((v) => !v)}>
-              <Cookie className='mr-1.5 size-3.5' />{showAuth ? '收起账号接入面板' : (st?.logged_in ? '更新 Cookie / 重新登录' : '接入抖音小号')}
-            </Button>
-          </div>
-        </CardContent>
-      </Card>
-
-      {/* 可折叠小号接入区（未登录时自动展开，已登录时默认收起节省空间） */}
-      {showAuth && (
-        <Card>
-          <CardHeader className='flex flex-row flex-wrap items-center justify-between gap-2 pb-3'>
-            <div>
-              <CardTitle className='text-sm font-semibold'>抖音小号接入</CardTitle>
-              <CardDescription className='text-xs'>{st?.message || '推荐直接粘贴电脑浏览器 Cookie，可彻底绕开服务器机房 IP 二次验证'}</CardDescription>
-            </div>
-            <div className='flex items-center gap-1 rounded-lg border bg-muted/40 p-0.5'>
-              <button type='button' onClick={() => setAuthTab('cookie')}
-                className={`rounded-md px-2.5 py-1 text-xs font-medium transition ${authTab === 'cookie' ? 'bg-background shadow-sm text-foreground' : 'text-muted-foreground hover:text-foreground'}`}>
-                <Cookie className='mr-1 inline size-3.5' />导入浏览器 Cookie（推荐）
-              </button>
-              <button type='button' onClick={() => setAuthTab('qr')}
-                className={`rounded-md px-2.5 py-1 text-xs font-medium transition ${authTab === 'qr' ? 'bg-background shadow-sm text-foreground' : 'text-muted-foreground hover:text-foreground'}`}>
-                <QrCode className='mr-1 inline size-3.5' />服务器扫码登录
-              </button>
-            </div>
-          </CardHeader>
-          <CardContent className='space-y-3'>
-            {authTab === 'cookie' ? (
-              <div className='grid gap-3 md:grid-cols-2'>
-                <div className='rounded-xl border bg-muted/25 p-3 text-xs text-muted-foreground space-y-1.5 leading-relaxed'>
-                  <div className='font-semibold text-foreground'>3 步极简导入（零风控）：</div>
-                  <div>1. 在你当前电脑浏览器打开 <span className='font-mono text-foreground'>www.douyin.com</span> 登录你的<b>抖音小号</b>；</div>
-                  <div>2. 若装了 <span className='font-mono text-foreground'>Cookie-Editor</span> 插件，直接点 <b>Export → JSON</b>（或按 F12 → 网络 → 复制请求头里的完整 <span className='font-mono text-foreground'>Cookie:</span> 值）；</div>
-                  <div>3. 粘贴到右侧点击「导入并启用」，仅需导入一次即可持久化保存。</div>
-                </div>
-                <div className='flex flex-col gap-2'>
-                  <Textarea
-                    rows={4}
-                    value={cookieText}
-                    onChange={(e) => setCookieText(e.target.value)}
-                    placeholder='粘贴 JSON 或 Cookie 字符串…'
-                    className='font-mono text-xs flex-1'
-                  />
-                  <div className='flex items-center justify-end gap-2'>
-                    <Button size='sm' disabled={busy} onClick={importCookies}>
-                      {busy ? '导入验证中…' : '导入并启用小号'}
-                    </Button>
-                  </div>
-                </div>
-              </div>
-            ) : (
-              <div className='flex flex-col items-center gap-3'>
-                {st?.qr_data_url && !st?.logged_in ? (
-                  <div className='relative group w-full max-w-lg cursor-zoom-in' onClick={() => setZoomSrc(st.qr_data_url)}>
-                    <img src={st.qr_data_url} alt='抖音二维码截图' className='w-full h-auto rounded-xl border bg-white p-1.5 shadow-sm' />
-                    <span className='absolute bottom-2.5 right-2.5 rounded-md bg-black/65 px-2 py-0.5 text-[11px] text-white inline-flex items-center gap-1'>
-                      <Maximize2 className='size-3' />放大查看
-                    </span>
-                  </div>
-                ) : (
-                  <div className='flex h-36 w-full max-w-lg items-center justify-center rounded-xl border border-dashed text-xs text-muted-foreground text-center px-4'>
-                    {st?.status === 'loading' ? '正在启动浏览器拉取二维码（约 5~15 秒）…' : '点击下方按钮生成服务器浏览器二维码（若遇机房风控建议切回 Cookie 导入）'}
-                  </div>
-                )}
-                <Button size='sm' disabled={busy || st?.status === 'loading'} onClick={startLogin}>
-                  {busy || st?.status === 'loading' ? '拉起中…' : (st?.status === 'waiting_qr' ? '刷新二维码' : '打开扫码登录')}
-                </Button>
-              </div>
-            )}
-          </CardContent>
-        </Card>
-      )}
-
-      {/* 2. FM 自主巡航控制台 + 即时探索（两栏等高） */}
-      <div className='grid gap-4 lg:grid-cols-12'>
-        <Card className='lg:col-span-7'>
-          <CardHeader className='flex flex-row flex-wrap items-center justify-between gap-2 pb-3'>
-            <div className='flex items-center gap-2'>
-              <Bot className='size-4 text-primary' />
-              <div>
-                <CardTitle className='text-sm font-semibold'>FM 自主巡航刷抖音</CardTitle>
-                <CardDescription className='text-xs'>无需经过允许，FM 按周期自主逛推荐流并写下观后感融进聊天记忆</CardDescription>
-              </div>
-            </div>
-            <Button
-              size='sm'
-              variant={autoCfg?.enabled ? 'default' : 'outline'}
-              className='h-7 text-xs'
-              onClick={() => updateAutoCfg({ enabled: !autoCfg?.enabled }, !autoCfg?.enabled ? '已开启 FM 自主定时刷抖音' : '已暂停自主定时巡航')}
-            >
-              {autoCfg?.enabled ? '自主巡航：已开启' : '自主巡航：已暂停'}
-            </Button>
-          </CardHeader>
-          <CardContent className='space-y-3'>
-            <div className='flex flex-wrap items-center justify-between gap-3 rounded-xl border bg-muted/25 p-3'>
-              <div className='flex flex-wrap items-center gap-2 text-xs'>
-                <span className='text-muted-foreground inline-flex items-center gap-1'><Clock className='size-3.5' />巡航间隔：</span>
-                {[15, 30, 60, 120].map((m) => (
-                  <Button key={m} size='sm' variant={Number(autoCfg?.interval_min) === m ? 'default' : 'outline'} className='h-6 px-2.5 text-[11px]'
-                    onClick={() => updateAutoCfg({ interval_min: m }, `巡航频率已设为每 ${m} 分钟`)}>
-                    {m >= 60 ? `${m / 60} 小时` : `${m} 分钟`}
-                  </Button>
-                ))}
-              </div>
-              <div className='flex items-center gap-1.5 text-xs'>
-                <span className='text-muted-foreground'>每轮：</span>
-                {[1, 2, 3].map((n) => (
-                  <Button key={n} size='sm' variant={Number(autoCfg?.count) === n ? 'default' : 'outline'} className='h-6 px-2 text-[11px]'
-                    onClick={() => updateAutoCfg({ count: n }, `每轮看 ${n} 条视频`)}>
-                    {n} 条
-                  </Button>
-                ))}
-              </div>
-            </div>
-            <div className='flex flex-wrap items-center justify-between gap-2 rounded-xl border bg-muted/15 px-3 py-2 text-xs'>
-              <div className='flex flex-wrap items-center gap-2'>
-                <Button size='sm' variant={autoCfg?.quiet_hours !== false ? 'default' : 'outline'} className='h-6 px-2.5 text-[11px]'
-                  onClick={() => updateAutoCfg({ quiet_hours: !(autoCfg?.quiet_hours !== false) }, autoCfg?.quiet_hours !== false ? '已关闭夜间休眠' : '已开启夜间休眠（01:30-07:30）')}>
-                  <Moon className='mr-1 size-3' />夜间休眠 01:30-07:30：{autoCfg?.quiet_hours !== false ? '开' : '关'}
-                </Button>
-                <Button size='sm' variant={autoCfg?.auto_like ? 'default' : 'outline'} className='h-6 px-2.5 text-[11px]'
-                  onClick={() => updateAutoCfg({ auto_like: !autoCfg?.auto_like }, autoCfg?.auto_like ? '已关闭低频点赞养号' : '已开启低频点赞养号（约 25% 概率）')}>
-                  <Heart className='mr-1 size-3' />低频点赞养号：{autoCfg?.auto_like ? '开' : '关'}
-                </Button>
-              </div>
-              <Button size='sm' variant={autoCfg?.auto_share_enabled ? 'default' : 'outline'} className='h-6 px-2.5 text-[11px]'
-                onClick={() => updateAutoCfg({ auto_share_enabled: !autoCfg?.auto_share_enabled }, autoCfg?.auto_share_enabled ? '已关闭每日主动冒泡发群' : '已开启每日精选主动冒泡发群')}>
-                <Send className='mr-1 size-3' />每日主动冒泡：{autoCfg?.auto_share_enabled ? '开' : '关'}
-              </Button>
-            </div>
-            {autoCfg?.auto_share_enabled && (
-              <div className='flex flex-wrap items-center justify-between gap-2 rounded-xl border border-primary/25 bg-primary/5 px-3 py-2 text-xs'>
-                <div className='flex flex-wrap items-center gap-2'>
-                  <span className='text-muted-foreground'>冒泡目标群：</span>
-                  <select
-                    value={String(autoCfg?.auto_share_group_id || '')}
-                    onChange={(e) => updateAutoCfg({ auto_share_group_id: e.target.value }, '已保存主动冒泡目标 QQ 群')}
-                    className='h-7 rounded-md border bg-background px-2 text-xs'
-                  >
-                    <option value=''>请选择 QQ 群…</option>
-                    {groups.map((g: any) => {
-                      const gid = String(g.group_id || g.id || '')
-                      return <option key={gid} value={gid}>{g.name || g.group_name || `群聊 ${gid}`}（{gid}）</option>
-                    })}
-                  </select>
-                </div>
-                <div className='flex flex-wrap items-center gap-1.5'>
-                  <span className='text-muted-foreground'>每日上限：</span>
-                  {[1, 2].map((lim) => (
-                    <Button key={lim} size='sm' variant={Number(autoCfg?.auto_share_daily_limit || 2) === lim ? 'default' : 'outline'} className='h-6 px-2 text-[11px]'
-                      onClick={() => updateAutoCfg({ auto_share_daily_limit: lim }, `每日主动冒泡上限设为 ${lim} 条`)}>
-                      {lim} 条
-                    </Button>
-                  ))}
-                  <Badge variant='secondary' className='text-[10px] font-mono'>
-                    今日 {autoCfg?.auto_share_sent_today || 0}/{autoCfg?.auto_share_daily_limit || 2}
-                  </Badge>
-                </div>
-              </div>
-            )}
-            <div className='flex flex-wrap items-center justify-between gap-2 text-xs'>
-              <div className='text-muted-foreground space-x-3'>
-                <span>上次巡航：<b className='text-foreground font-mono'>{fmtClock(autoCfg?.last_run_at)}</b></span>
-                <span>下次预计：<b className='text-foreground font-mono'>{autoCfg?.enabled ? fmtClock(autoCfg?.next_run_at) : '已暂停'}</b></span>
-                {autoCfg?.quiet_hours && autoCfg?.is_quiet_now && (
-                  <Badge variant='outline' className='text-[10px]'>夜间休眠中</Badge>
-                )}
-              </div>
-              <Button size='sm' className='h-7 text-xs' disabled={!st?.logged_in || Boolean(autoCfg?.running_auto)} onClick={triggerAutoNow}>
-                <Play className='mr-1.5 size-3' />{autoCfg?.running_auto ? 'FM 正在刷视频中…' : '立即自主刷一轮'}
-              </Button>
-            </div>
-            {autoCfg?.last_error && (
-              <div className='rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-700 dark:text-amber-300'>
-                最近提示：{autoCfg.last_error}
-              </div>
-            )}
-            {autoCfg?.auto_comment_last_error && (
-              <div className='flex items-center justify-between gap-2 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-1.5 text-[11px] text-rose-700 dark:text-rose-300'>
-                <span>自动评论提示：{autoCfg.auto_comment_last_error}</span>
-                <button type='button' className='shrink-0 underline hover:no-underline'
-                  onClick={() => updateAutoCfg({ auto_comment_last_error: '' }, '已清除提示')}>清除</button>
-              </div>
-            )}
-          </CardContent>
-        </Card>
-
-        <Card className='lg:col-span-5'>
-          <CardHeader className='pb-3'>
-            <div className='flex items-center gap-2'>
-              <Search className='size-4 text-primary' />
-              <div>
-                <CardTitle className='text-sm font-semibold'>即时探索与 QQ 记忆联动</CardTitle>
-                <CardDescription className='text-xs'>随时让 FM 按关键词搜视频，或在 QQ 里说「刷两条抖音看看」/ 直接甩抖音链接</CardDescription>
-              </div>
-            </div>
-          </CardHeader>
-          <CardContent className='space-y-3'>
-            <div className='flex gap-2'>
-              <Input value={query} onChange={(e) => setQuery(e.target.value)}
-                onKeyDown={(e) => { if (e.key === 'Enter') browseNow('search') }}
-                placeholder='关键词搜抖音视频…' className='h-8 min-w-0 text-xs' />
-              <Button size='sm' className='h-8 text-xs shrink-0' disabled={!st?.logged_in || browsing} onClick={() => browseNow('search')}>
-                {browsing ? '处理中…' : '搜 2 条'}
-              </Button>
-            </div>
-            <div className='flex items-center justify-between gap-2 rounded-xl border bg-muted/20 p-2.5 text-xs text-muted-foreground'>
-              <div className='leading-relaxed'>
-                <div className='font-medium text-foreground'>记忆模式已开启（静默记录 · 聊到再提）</div>
-                <div>自主刷到的内容会自动记入手账与近期记忆，群友聊到相关话题时 FM 会自然接梗；需要单独发群也可在下方卡片点分享。</div>
-              </div>
-              <Button size='sm' variant='outline' className='h-7 shrink-0 text-xs' disabled={!st?.logged_in || browsing} onClick={() => browseNow('feed')}>
-                手动刷 2 条
-              </Button>
-            </div>
-          </CardContent>
-        </Card>
-      </div>
-
-      {/* 3. 核心展示区：FM 抖音观看手账（视频历史流） */}
-      <Card>
-        <CardHeader className='flex flex-row flex-wrap items-center justify-between gap-3 pb-3'>
-          <div>
-            <CardTitle className='text-sm font-semibold'>FM 抖音观看手账（{filteredRecords.length}）</CardTitle>
-            <CardDescription className='text-xs'>记录 FM 自主巡航、QQ 群友唤起以及手动探索看过的全部视频画面与观后感（最多保留近 100 条）</CardDescription>
-          </div>
-          <div className='flex flex-wrap items-center gap-2'>
-            <div className='flex items-center rounded-lg border bg-muted/40 p-0.5 text-xs'>
-              {([['all', '全部'], ['auto', '自主巡航'], ['qq', 'QQ 唤起'], ['manual', '手动']] as const).map(([k, lbl]) => (
-                <button key={k} type='button' onClick={() => setSrcFilter(k)}
-                  className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition ${srcFilter === k ? 'bg-background shadow-sm text-foreground' : 'text-muted-foreground hover:text-foreground'}`}>
-                  {lbl}
-                </button>
-              ))}
-            </div>
-            <Input value={kwFilter} onChange={(e) => setKwFilter(e.target.value)} placeholder='筛选作者 / 文案…' className='h-7 w-full min-w-0 text-xs sm:w-44' />
-            {records.length > 0 && (
-              <Button size='sm' variant='ghost' className='h-7 text-xs text-muted-foreground hover:text-destructive' onClick={clearHistory}>
-                <Trash2 className='mr-1 size-3.5' />清空
-              </Button>
-            )}
-          </div>
-        </CardHeader>
-        <CardContent>
-          {filteredRecords.length > 0 ? (
-            <div className='grid gap-4 sm:grid-cols-2 xl:grid-cols-3'>
-              {filteredRecords.map((rec: any) => {
-                const sb = srcBadge(rec.source)
-                const thumbSrc = rec.thumb_url || rec.thumb_data_url || ''
-                return (
-                  <div key={rec.id} className='group flex flex-col overflow-hidden rounded-xl border bg-card transition hover:shadow-md'>
-                    <div className='relative aspect-video w-full overflow-hidden bg-muted'>
-                      {thumbSrc ? (
-                        <img
-                          src={thumbSrc}
-                          alt={rec.title || '视频截图'}
-                          loading='lazy'
-                          onClick={() => setZoomSrc(thumbSrc)}
-                          className='size-full object-cover cursor-zoom-in transition duration-300 group-hover:scale-[1.02]'
-                        />
-                      ) : (
-                        <div className='flex size-full items-center justify-center text-xs text-muted-foreground'>暂无画面缩略图</div>
-                      )}
-                      <span className={`absolute left-2.5 top-2.5 rounded-md px-2 py-0.5 text-[10px] font-medium shadow-sm ${sb.cls}`}>
-                        {sb.label}{rec.query ? ` · ${rec.query}` : ''}
-                      </span>
-                      <span className='absolute bottom-2 left-2.5 rounded bg-black/65 px-1.5 py-0.5 font-mono text-[10px] text-white'>
-                        {rec.time_str || ''}
-                      </span>
-                      {thumbSrc && (
-                        <button type='button' onClick={() => setZoomSrc(thumbSrc)}
-                          className='absolute bottom-2 right-2 rounded bg-black/65 p-1 text-white opacity-0 transition group-hover:opacity-100' title='放大查看'>
-                          <Maximize2 className='size-3.5' />
-                        </button>
-                      )}
-                    </div>
-                    <div className='flex flex-1 flex-col justify-between gap-2.5 p-3'>
-                      <div className='space-y-1.5'>
-                        <div className='flex items-center justify-between gap-2'>
-                          <span className='truncate text-xs font-semibold text-foreground'>
-                            @{rec.author || '抖音用户'}
-                            {rec.liked && <span className='ml-1.5 rounded bg-rose-500/15 px-1 py-0.5 text-[10px] font-normal text-rose-500'>♥ 已赞</span>}
-                          </span>
-                          <div className='flex shrink-0 items-center gap-1'>
-                            {groups.length > 0 && (
-                              <button type='button' onClick={() => setShareTarget(rec)} title='分享到 QQ 群'
-                                className='rounded p-1 text-muted-foreground hover:bg-muted hover:text-foreground'>
-                                <Send className='size-3.5' />
-                              </button>
-                            )}
-                            <button type='button' onClick={() => deleteRecord(rec.id)} title='删除记录'
-                              className='rounded p-1 text-muted-foreground hover:bg-destructive/10 hover:text-destructive'>
-                              <Trash2 className='size-3.5' />
-                            </button>
-                          </div>
-                        </div>
-                        <p className='line-clamp-2 text-xs text-muted-foreground leading-relaxed' title={rec.title}>{rec.title}</p>
-                        {Array.isArray(rec.comments) && rec.comments.length > 0 && (
-                          <p className='line-clamp-1 text-[10px] text-muted-foreground/80' title={rec.comments.join(' | ')}>
-                            热评：{rec.comments[0]}
-                          </p>
-                        )}
-                      </div>
-                      {rec.comment && (
-                        <details className='group/comment rounded-lg bg-muted/50 px-2.5 py-2 text-[11px] leading-relaxed text-foreground/90'>
-                          <summary className='cursor-pointer list-none'>
-                            <span className='mr-1 inline-flex items-center gap-1 font-semibold text-primary'>
-                              <Sparkles className='size-3' />FM 观后感
-                            </span>
-                            <span className='line-clamp-1 text-muted-foreground group-open/comment:hidden'>{rec.comment}</span>
-                            <span className='text-[10px] text-primary group-open/comment:hidden'>展开</span>
-                          </summary>
-                          <div className='pt-1'>{rec.comment}</div>
-                        </details>
-                      )}
-                    </div>
-                  </div>
-                )
-              })}
-            </div>
-          ) : (
-            <Empty>
-              {records.length === 0
-                ? '暂无观看记录，开启上方「自主巡航」或点「立即自主刷一轮」，FM 刷过的视频就会逐条记录在这里。'
-                : '当前筛选条件下没有匹配的视频记录。'}
-            </Empty>
-          )}
-        </CardContent>
-      </Card>
-
-      {/* 放大看截图弹窗 */}
-      {zoomSrc && (
-        <div className='fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4' onClick={() => setZoomSrc('')}>
-          <div className='relative max-w-4xl w-full rounded-2xl bg-black/40 p-2 shadow-2xl' onClick={(e) => e.stopPropagation()}>
-            <button type='button' onClick={() => setZoomSrc('')} className='absolute right-4 top-4 rounded-full bg-black/75 p-1.5 text-white hover:bg-black'>
-              <X className='size-4' />
-            </button>
-            <img src={zoomSrc} alt='高清视频截图' className='mx-auto h-[85svh] w-full rounded-xl bg-black object-contain' />
-          </div>
-        </div>
-      )}
-
-      {/* 分享到指定 QQ 群弹窗 */}
-      {shareTarget && (
-        <div className='fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4' onClick={() => setShareTarget(null)}>
-          <div className='w-full max-w-md rounded-2xl border bg-background p-4 shadow-xl space-y-3' onClick={(e) => e.stopPropagation()}>
-            <div className='flex items-center justify-between'>
-              <h3 className='text-sm font-semibold'>分享视频感想给 QQ 群</h3>
-              <button type='button' onClick={() => setShareTarget(null)} className='rounded p-1 hover:bg-muted'><X className='size-4' /></button>
-            </div>
-            <div className='rounded-lg border bg-muted/30 p-2.5 text-xs space-y-1'>
-              <div className='font-semibold'>@{shareTarget.author}</div>
-              <p className='line-clamp-2 text-muted-foreground'>{shareTarget.title}</p>
-              {shareTarget.comment && <p className='text-primary pt-1'>FM：{shareTarget.comment}</p>}
-            </div>
-            <div className='space-y-1.5'>
-              <label className='text-xs text-muted-foreground'>选择目标 QQ 群</label>
-              <select value={shareGid} onChange={(e) => setShareGid(e.target.value)}
-                className='h-9 w-full rounded-md border bg-background px-2.5 text-xs'>
-                {groups.map((g: any) => {
-                  const gid = String(g.group_id || g.id || '')
-                  return <option key={gid} value={gid}>{g.name || g.group_name || `群聊 ${gid}`}（{gid}）</option>
-                })}
-              </select>
-            </div>
-            <div className='flex justify-end gap-2 pt-1'>
-              <Button variant='outline' size='sm' onClick={() => setShareTarget(null)}>取消</Button>
-              <Button size='sm' disabled={sharing || !shareGid} onClick={shareToQQ}>
-                {sharing ? '发送中…' : '立即发群'}
-              </Button>
-            </div>
-          </div>
-        </div>
-      )}
-    </div>
-  )
-}
-
 /* ── 19. B站冲浪 ── */
 export function BiliPage() {
   const [st, setSt] = useState<any>({
@@ -2149,6 +1447,25 @@ export function BiliPage() {
   const [cmtText, setCmtText] = useState('')
   const [dynText, setDynText] = useState('')
   const [writing, setWriting] = useState(false)
+  const [profile, setProfile] = useState<any>(null)
+  const [profileSummary, setProfileSummary] = useState('')
+  const [profileKw, setProfileKw] = useState('')
+  const [bangumi, setBangumi] = useState<any[]>([])
+  const [bangumiKw, setBangumiKw] = useState('')
+  const [bangumiResults, setBangumiResults] = useState<any[]>([])
+  const [timeline, setTimeline] = useState<any[]>([])
+  const [weekly, setWeekly] = useState<any[]>([])
+  const [dream, setDream] = useState<any>(null)
+  const [dm, setDm] = useState<any>(null)
+  const [dynSync, setDynSync] = useState<any>(null)
+  const [cmt, setCmt] = useState<any>(null)
+  const [dreamStart, setDreamStart] = useState('23:30')
+  const [dreamEnd, setDreamEnd] = useState('07:30')
+  const [sharePreview, setSharePreview] = useState<any>(null)
+  const [extraBusy, setExtraBusy] = useState('')
+  const [scoreFilter, setScoreFilter] = useState('all')
+  const [moodFilter, setMoodFilter] = useState('all')
+  const [pickFilter, setPickFilter] = useState('all')
 
   const prevStatus = useRef('')
   const prevRunning = useRef(false)
@@ -2192,9 +1509,170 @@ export function BiliPage() {
     } catch {}
   }, [])
 
+  const loadExtra = useCallback(async () => {
+    try {
+      const [p, b, w, s, d, dmRes, dynRes, cmtRes]: any[] = await Promise.all([
+        fmGet('/api/v2/bili/profile', 12000).catch(() => null),
+        fmGet('/api/v2/bili/bangumi/list', 12000).catch(() => null),
+        fmGet('/api/v2/bili/weekly/list', 12000).catch(() => null),
+        fmGet('/api/v2/bili/share/preview', 12000).catch(() => null),
+        fmGet('/api/v2/bili/dream/state', 12000).catch(() => null),
+        fmGet('/api/v2/bili/dm/list', 12000).catch(() => null),
+        fmGet('/api/v2/bili/dynsync/list', 12000).catch(() => null),
+        fmGet('/api/v2/bili/cmt/list', 12000).catch(() => null),
+      ])
+      if (p?.profile) {
+        setProfile(p.profile)
+        setProfileSummary((prev: string) => prev || p.profile.summary || '')
+        setProfileKw((prev: string) => prev || (p.profile.like_keywords || []).join('、'))
+      }
+      if (b) setBangumi(Array.isArray(b.items) ? b.items : [])
+      if (w) setWeekly(Array.isArray(w.items) ? w.items : [])
+      if (s) setSharePreview(s)
+      if (dmRes) setDm(dmRes)
+      if (dynRes) setDynSync(dynRes)
+      if (cmtRes) setCmt(cmtRes)
+      if (d) {
+        setDream(d)
+        if (d.config?.sleep_start) setDreamStart(d.config.sleep_start)
+        if (d.config?.sleep_end) setDreamEnd(d.config.sleep_end)
+      }
+    } catch {}
+  }, [])
+
+  const toggleDm = async () => {
+    setExtraBusy('dmcfg')
+    try {
+      await fmPost('/api/v2/bili/auto/config', { dm_enabled: !dm?.enabled }, 15000)
+      const r: any = await fmGet('/api/v2/bili/dm/list', 12000).catch(() => null)
+      if (r) setDm(r)
+      toast.success(!dm?.enabled ? 'B站私信回复已开启' : 'B站私信回复已关闭')
+    } catch (e: any) { toast.error(e.message) } finally { setExtraBusy('') }
+  }
+
+  const pollDm = async () => {
+    setExtraBusy('dmpoll')
+    try {
+      await fmPost('/api/v2/bili/dm/poll', {}, 40000)
+      const r: any = await fmGet('/api/v2/bili/dm/list', 12000).catch(() => null)
+      if (r) setDm(r)
+      toast.success('已检查一遍私信')
+    } catch (e: any) { toast.error(e.message) } finally { setExtraBusy('') }
+  }
+
+
+  const toggleSocial = async (kind: 'dyn' | 'cmt') => {
+    const cur = kind === 'dyn' ? dynSync : cmt
+    const key = kind === 'dyn' ? 'dyn_sync_enabled' : 'cmt_reply_enabled'
+    const listPath = kind === 'dyn' ? '/api/v2/bili/dynsync/list' : '/api/v2/bili/cmt/list'
+    setExtraBusy(kind + 'cfg')
+    try {
+      await fmPost('/api/v2/bili/auto/config', { [key]: !cur?.enabled }, 15000)
+      const r: any = await fmGet(listPath, 12000).catch(() => null)
+      if (r) (kind === 'dyn' ? setDynSync : setCmt)(r)
+      toast.success(!cur?.enabled ? '已开启' : '已关闭')
+    } catch (e: any) { toast.error(e.message) } finally { setExtraBusy('') }
+  }
+
+  const pollSocial = async (kind: 'dyn' | 'cmt') => {
+    const base = kind === 'dyn' ? '/api/v2/bili/dynsync' : '/api/v2/bili/cmt'
+    setExtraBusy(kind + 'poll')
+    try {
+      await fmPost(base + '/poll', {}, 40000)
+      const r: any = await fmGet(base + '/list', 12000).catch(() => null)
+      if (r) (kind === 'dyn' ? setDynSync : setCmt)(r)
+      toast.success('已检查一遍')
+    } catch (e: any) { toast.error(e.message) } finally { setExtraBusy('') }
+  }
+
+  const saveProfile = async () => {
+    setExtraBusy('profile')
+    try {
+      const r: any = await fmPost('/api/v2/bili/profile', { summary: profileSummary, like_keywords: profileKw }, 15000)
+      if (r?.profile) setProfile(r.profile)
+      toast.success('口味画像已保存，挑片立刻按新口味来')
+    } catch (e: any) { toast.error(e.message) } finally { setExtraBusy('') }
+  }
+
+  const searchBangumi = async () => {
+    if (!bangumiKw.trim()) { toast.error('先输入番名'); return }
+    setExtraBusy('bgsearch')
+    try {
+      const r: any = await fmGet('/api/v2/bili/bangumi/search?q=' + encodeURIComponent(bangumiKw.trim()), 20000)
+      setBangumiResults(Array.isArray(r?.results) ? r.results : [])
+      if (!r?.results?.length) toast.info('没搜到这部番')
+    } catch (e: any) { toast.error(e.message) } finally { setExtraBusy('') }
+  }
+
+  const addBangumi = async (seasonId: number) => {
+    setExtraBusy('bgadd' + seasonId)
+    try {
+      const r: any = await fmPost('/api/v2/bili/bangumi/add', { season_id: seasonId }, 30000)
+      toast.success(r?.message || '已加入追番')
+      setBangumiResults((prev) => prev.map((x) => x.season_id === seasonId ? { ...x, followed: true } : x))
+      loadExtra()
+    } catch (e: any) { toast.error(e.message) } finally { setExtraBusy('') }
+  }
+
+  const watchBangumi = async (seasonId: number) => {
+    setExtraBusy('bgwatch' + seasonId)
+    try {
+      const r: any = await fmPost('/api/v2/bili/bangumi/watch', { season_id: seasonId }, 60000)
+      toast.success(`看完第${r?.entry?.ep_title || '?'}话，观后感已存入番剧记忆`)
+      loadExtra()
+    } catch (e: any) { toast.error(e.message) } finally { setExtraBusy('') }
+  }
+
+  const checkBangumi = async () => {
+    setExtraBusy('bgcheck')
+    try {
+      const r: any = await fmPost('/api/v2/bili/bangumi/check', {}, 40000)
+      if (r?.items) setBangumi(r.items)
+      toast.success(r?.notices?.length ? `有更新：${r.notices.map((n: any) => n.title).join('、')}` : '追的番暂无新集')
+    } catch (e: any) { toast.error(e.message) } finally { setExtraBusy('') }
+  }
+
+  const loadTimeline = async () => {
+    setExtraBusy('timeline')
+    try {
+      const r: any = await fmGet('/api/v2/bili/bangumi/timeline', 20000)
+      setTimeline(Array.isArray(r?.days) ? r.days : [])
+    } catch (e: any) { toast.error(e.message) } finally { setExtraBusy('') }
+  }
+
+  const genWeekly = async () => {
+    setExtraBusy('weekly')
+    try {
+      const r: any = await fmPost('/api/v2/bili/weekly/generate', { force: true }, 70000)
+      if (r?.items) setWeekly(r.items)
+      toast.success('周记已生成')
+      loadExtra()
+    } catch (e: any) { toast.error(e.message) } finally { setExtraBusy('') }
+  }
+
+  const genDream = async () => {
+    setExtraBusy('dream')
+    try {
+      const r: any = await fmPost('/api/v2/bili/dream/generate', {}, 70000)
+      if (r?.ok === false) throw new Error(r?.error || '生成失败')
+      toast.success(r?.skipped ? (r?.message || '今天的梦已经做过了') : `梦已生成：《${r?.entry?.title || ''}》`)
+      loadExtra()
+    } catch (e: any) { toast.error(e.message) } finally { setExtraBusy('') }
+  }
+
+  const saveDreamCfg = async (patch: Record<string, any>) => {
+    setExtraBusy('dreamcfg')
+    try {
+      const r: any = await fmPost('/api/v2/bili/dream/config', patch, 15000)
+      if (r?.ok === false) throw new Error(r?.error || '保存失败')
+      if (r) setDream(r)
+      toast.success('睡眠设置已保存')
+    } catch (e: any) { toast.error(e.message) } finally { setExtraBusy('') }
+  }
+
   const refreshAll = useCallback(async () => {
-    await Promise.all([loadStatus(true), loadAutoCfg(), loadHistory()])
-  }, [loadStatus, loadAutoCfg, loadHistory])
+    await Promise.all([loadStatus(true), loadAutoCfg(), loadHistory(), loadExtra()])
+  }, [loadStatus, loadAutoCfg, loadHistory, loadExtra])
 
   useEffect(() => {
     refreshAll()
@@ -2411,10 +1889,18 @@ export function BiliPage() {
       if (seen.has(key)) return false
       seen.add(key)
       if (srcFilter !== 'all' && r.source !== srcFilter) return false
+      if (moodFilter !== 'all' && r.mood !== moodFilter) return false
+      if (pickFilter !== 'all' && !String(r.pick_source || '').startsWith(pickFilter)) return false
+      if (scoreFilter === 'high' && !(r.score != null && r.score >= 8)) return false
+      if (scoreFilter === 'mid' && !(r.score != null && r.score >= 6 && r.score < 8)) return false
+      if (scoreFilter === 'low' && !(r.score != null && r.score < 6)) return false
+      if (scoreFilter === 'unscored' && r.score != null) return false
       if (!q) return true
-      return [r.author, r.title, r.comment, r.query, r.bvid, r.tname].some((f) => String(f || '').toLowerCase().includes(q))
+      return [r.author, r.title, r.comment, r.query, r.bvid, r.tname, r.mood, r.pick_reason].some((f) => String(f || '').toLowerCase().includes(q))
     })
-  }, [records, srcFilter, kwFilter])
+  }, [records, srcFilter, kwFilter, scoreFilter, moodFilter, pickFilter])
+
+  const moodOptions = useMemo(() => Array.from(new Set(records.map((r) => r.mood).filter(Boolean))), [records])
 
   const fmtClock = (ts?: number) => {
     if (!ts) return '—'
@@ -2838,6 +2324,292 @@ export function BiliPage() {
         </CardContent>
       </Card>
 
+      {/* 3.5 口味画像 + 追番 + 周记 */}
+      <div className='grid gap-4 xl:grid-cols-3'>
+        <Card>
+          <CardHeader className='pb-3'>
+            <CardTitle className='text-sm font-semibold'>FM 口味画像</CardTitle>
+            <CardDescription className='text-xs'>
+              边刷边学，已打分 {profile?.scored_count || 0} 条；高分（≥8）自动点赞收藏，今日点赞 {autoCfg?.like_count_today || 0}/{autoCfg?.like_daily_limit ?? 5}、收藏 {autoCfg?.fav_count_today || 0}/{autoCfg?.fav_daily_limit ?? 3}，不投币不关注
+            </CardDescription>
+          </CardHeader>
+          <CardContent className='space-y-2.5'>
+            <div className='flex flex-wrap gap-1.5 text-[11px]'>
+              {(profile?.like_tnames || []).map((x: string) => <span key={'t' + x} className='rounded-full bg-sky-500/15 px-2 py-0.5 text-sky-600 dark:text-sky-400'>{x}</span>)}
+              {(profile?.like_authors || []).map((x: string) => <span key={'a' + x} className='rounded-full bg-violet-500/15 px-2 py-0.5 text-violet-600 dark:text-violet-400'>@{x}</span>)}
+              {(profile?.dislike_keywords || []).map((x: string) => <span key={'d' + x} className='rounded-full bg-zinc-500/15 px-2 py-0.5 text-muted-foreground line-through'>{x}</span>)}
+              {!profile?.like_tnames?.length && !profile?.like_authors?.length && <span className='text-muted-foreground'>画像还在攒，刷几轮就有了</span>}
+            </div>
+            <Textarea value={profileSummary} onChange={(e) => setProfileSummary(e.target.value)} rows={2} className='text-xs' placeholder='口味总结（可手改）' />
+            <Input value={profileKw} onChange={(e) => setProfileKw(e.target.value)} className='h-8 text-xs' placeholder='喜欢的关键词，用、分隔' />
+            <Button size='sm' disabled={extraBusy === 'profile'} onClick={saveProfile}>
+              <Save className='mr-1.5 size-3.5' />保存画像
+            </Button>
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader className='pb-3'>
+            <CardTitle className='text-sm font-semibold'>追番与番剧记忆</CardTitle>
+            <CardDescription className='text-xs'>评分达 {autoCfg?.bangumi_threshold ?? 8} 分自动追；看一集写一篇观后感存记忆（拿不到字幕会如实标注降级）</CardDescription>
+          </CardHeader>
+          <CardContent className='space-y-2.5'>
+            <div className='flex gap-2'>
+              <Input value={bangumiKw} onChange={(e) => setBangumiKw(e.target.value)} className='h-8 min-w-0 flex-1 text-xs' placeholder='搜番名，如 葬送的芙莉莲'
+                onKeyDown={(e) => { if (e.key === 'Enter') searchBangumi() }} />
+              <Button size='sm' variant='outline' disabled={extraBusy === 'bgsearch'} onClick={searchBangumi}>
+                <Search className='mr-1 size-3.5' />搜番
+              </Button>
+              <Button size='sm' variant='outline' disabled={extraBusy === 'bgcheck'} onClick={checkBangumi}>查更新</Button>
+              <Button size='sm' variant='ghost' disabled={extraBusy === 'timeline'} onClick={loadTimeline}>时间线</Button>
+            </div>
+            {bangumiResults.length > 0 && (
+              <div className='space-y-1.5'>
+                {bangumiResults.slice(0, 4).map((r: any) => (
+                  <div key={r.season_id} className='flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-xs'>
+                    <span className='min-w-0 truncate'>{r.title} <span className='text-muted-foreground'>{r.score ? `${r.score}分` : ''} {r.styles}</span></span>
+                    <Button size='sm' variant={r.followed ? 'ghost' : 'outline'} className='h-6 shrink-0 text-[11px]' disabled={r.followed || extraBusy === 'bgadd' + r.season_id} onClick={() => addBangumi(r.season_id)}>
+                      {r.followed ? '在追了' : '追番'}
+                    </Button>
+                  </div>
+                ))}
+              </div>
+            )}
+            {timeline.length > 0 && (
+              <div className='max-h-28 space-y-1 overflow-y-auto text-[11px] text-muted-foreground'>
+                {timeline.filter((d: any) => d.episodes?.length).slice(0, 4).map((d: any) => (
+                  <div key={d.date}><span className='font-medium text-foreground'>{d.date}{d.is_today ? ' 今天' : ''}</span>：{d.episodes.slice(0, 4).map((e: any) => e.title).join('、')}</div>
+                ))}
+              </div>
+            )}
+            {bangumi.length === 0 ? (
+              <p className='text-xs text-muted-foreground'>还没追的番，搜一部加上，或者等画像关键词触发自动追番。</p>
+            ) : bangumi.map((item: any) => (
+              <div key={item.season_id} className='rounded-lg border px-2.5 py-2 text-xs space-y-1'>
+                <div className='flex items-center justify-between gap-2'>
+                  <span className='min-w-0 truncate font-medium'>《{item.title}》<span className='ml-1 font-normal text-muted-foreground'>{item.rating ? `${item.rating}分` : ''} · {item.latest_desc || `共${item.total_eps}话`} · 已看 {(item.watched_ep_ids || []).length} 话</span></span>
+                  <Button size='sm' className='h-6 shrink-0 text-[11px]' disabled={extraBusy === 'bgwatch' + item.season_id} onClick={() => watchBangumi(item.season_id)}>
+                    <Play className='mr-1 size-3' />看下一集
+                  </Button>
+                </div>
+                {item.update_notice && <p className='text-amber-600 dark:text-amber-400'>{item.update_notice}</p>}
+                {(item.memory || []).slice(0, 2).map((mem: any) => (
+                  <details key={mem.ep_id + mem.ts} className='rounded bg-muted/50 px-2 py-1.5'>
+                    <summary className='cursor-pointer list-none text-[11px]'>
+                      <span className='font-medium'>第{mem.ep_title}话 {mem.long_title}</span>
+                      <span className='ml-1 text-muted-foreground'>{mem.time_str} · {mem.based_on}</span>
+                    </summary>
+                    <p className='pt-1 leading-relaxed text-foreground/90'>{mem.review}</p>
+                  </details>
+                ))}
+              </div>
+            ))}
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader className='pb-3'>
+            <CardTitle className='text-sm font-semibold'>B站周记与好片分享</CardTitle>
+            <CardDescription className='text-xs'>
+              每周日晚 {autoCfg?.weekly_hour ?? 21}:00 自动写周记；自动分享{sharePreview?.auto_share_enabled ? '已开启' : '未开启'}{sharePreview?.auto_share_group_id ? `（群 ${sharePreview.auto_share_group_id}）` : '（还没选群，只预览不发送）'}
+            </CardDescription>
+          </CardHeader>
+          <CardContent className='space-y-2.5'>
+            <div className='flex flex-wrap gap-2'>
+              <Button size='sm' disabled={extraBusy === 'weekly'} onClick={genWeekly}>
+                <Sparkles className='mr-1.5 size-3.5' />立即生成周记
+              </Button>
+              {sharePreview?.share_text && (
+                <Button size='sm' variant='outline' onClick={() => copyText(sharePreview.share_text).then(() => toast.success('分享文案已复制'))}>
+                  复制好片分享文案
+                </Button>
+              )}
+            </div>
+            {weekly.length === 0 ? (
+              <p className='text-xs text-muted-foreground'>还没有周记，点上方按钮生成第一篇。</p>
+            ) : weekly.slice(0, 3).map((w: any, i: number) => (
+              <details key={w.id} open={i === 0} className='rounded-lg border px-2.5 py-2 text-xs'>
+                <summary className='cursor-pointer list-none font-medium'>
+                  {w.title} <span className='font-normal text-muted-foreground'>{w.time_str} · 本周 {w.record_count} 条</span>
+                </summary>
+                <p className='whitespace-pre-wrap pt-1.5 leading-relaxed text-foreground/90'>{w.content}</p>
+              </details>
+            ))}
+            {sharePreview?.share_text && (
+              <div className='rounded-lg bg-muted/50 px-2.5 py-2 text-[11px] leading-relaxed'>
+                <div className='mb-0.5 font-medium text-muted-foreground'>好片分享预览（{sharePreview.would_send ? '巡航时会自动发' : 'dry-run，未发送'}）</div>
+                <p className='whitespace-pre-wrap'>{sharePreview.share_text}</p>
+              </div>
+            )}
+          </CardContent>
+        </Card>
+      </div>
+
+
+      {/* 3.5 B站私信回复 */}
+      <Card>
+        <CardHeader className='pb-3'>
+          <CardTitle className='flex flex-wrap items-center gap-2 text-sm font-semibold'>
+            <MessageSquare className='size-4' />FM B站私信回复
+            <span className={`rounded-full px-2 py-0.5 text-[11px] font-normal ${dm?.enabled ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400' : 'bg-muted text-muted-foreground'}`}>
+              {!dm ? '加载中' : dm.enabled ? '开启' : '已关闭'}
+            </span>
+          </CardTitle>
+          <CardDescription className='text-xs'>
+            每 30 秒看一遍私信，新消息延迟 20–90 秒按 FM 人设回复；广告链接不回，今日已回 {dm?.today_total ?? 0}/{dm?.daily_limit ?? 20}，每人每天最多 {dm?.per_user_daily ?? 5} 条。
+            {dm?.pending ? ` 待回复 ${dm.pending} 条。` : ''}
+            {dm?.last_error ? ` 上次检查失败：${dm.last_error}` : ''}
+          </CardDescription>
+        </CardHeader>
+        <CardContent className='space-y-2.5'>
+          <div className='flex flex-wrap items-center gap-2 text-xs'>
+            <Button size='sm' variant='outline' disabled={extraBusy === 'dmcfg'} onClick={toggleDm}>
+              {dm?.enabled ? '关闭私信回复' : '开启私信回复'}
+            </Button>
+            <Button size='sm' variant='outline' disabled={extraBusy === 'dmpoll'} onClick={pollDm}>
+              立即检查私信
+            </Button>
+          </div>
+          {!dm?.records?.length ? (
+            <p className='text-xs text-muted-foreground'>还没有私信记录。给 FM 的 B 站小号发一条私信试试。</p>
+          ) : dm.records.slice(0, 10).map((r: any, i: number) => (
+            <div key={i} className='rounded-lg border px-2.5 py-2 text-xs'>
+              <span className='font-medium'>{r.name || '网友'}</span>
+              <span className='ml-1 text-muted-foreground'>{r.time_str} · {{ replied: '已回复', queued: '待回复', skipped_ad: '广告不回', skipped_limit: '限额跳过', failed: '发送失败', uncertain: '结果不确定', baseline: '基线' }[r.kind as string] || r.kind}</span>
+              {r.text ? <p className='pt-1 text-foreground/90'>对方：{r.text}</p> : null}
+              {r.reply ? <p className='pt-0.5 text-foreground/90'>FM：{r.reply}</p> : null}
+              {r.detail ? <p className='pt-0.5 text-muted-foreground'>{r.detail}</p> : null}
+            </div>
+          ))}
+        </CardContent>
+      </Card>
+
+
+      {/* 3.55 说说同步B站动态 */}
+      <Card>
+        <CardHeader className='pb-3'>
+          <CardTitle className='flex flex-wrap items-center gap-2 text-sm font-semibold'>
+            <MessageSquare className='size-4' />说说同步 B站动态
+            <span className={`rounded-full px-2 py-0.5 text-[11px] font-normal ${dynSync?.enabled ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400' : 'bg-muted text-muted-foreground'}`}>
+              {!dynSync ? '加载中' : dynSync.enabled ? '开启' : '已关闭'}
+            </span>
+          </CardTitle>
+          <CardDescription className='text-xs'>
+            QQ空间说说发成功后延迟 3–10 分钟同步同一内容到 B站动态（带配图），每天最多 {dynSync?.daily_limit ?? 4} 条，今日已同步 {dynSync?.today_total ?? 0} 条，存量不补发。
+            {dynSync?.pending ? ` 待同步 ${dynSync.pending} 条。` : ''}
+            {dynSync?.last_error ? ` 上次检查失败：${dynSync.last_error}` : ''}
+          </CardDescription>
+        </CardHeader>
+        <CardContent className='space-y-2.5'>
+          <div className='flex flex-wrap items-center gap-2 text-xs'>
+            <Button size='sm' variant='outline' disabled={extraBusy === 'dyncfg'} onClick={() => toggleSocial('dyn')}>
+              {dynSync?.enabled ? '关闭同步' : '开启同步'}
+            </Button>
+            <Button size='sm' variant='outline' disabled={extraBusy === 'dynpoll'} onClick={() => pollSocial('dyn')}>
+              立即检查说说
+            </Button>
+          </div>
+          {!dynSync?.records?.length ? (
+            <p className='text-xs text-muted-foreground'>还没有同步记录。下一条说说发出后会自动同步过来。</p>
+          ) : dynSync.records.slice(0, 10).map((r: any, i: number) => (
+            <div key={i} className='rounded-lg border px-2.5 py-2 text-xs'>
+              <span className='text-muted-foreground'>{r.time_str} · {{ synced: '已同步', queued: '待同步', skipped_private: '非公开跳过', skipped_stale: '太旧跳过', skipped_limit: '限额跳过', failed: '同步失败', uncertain: '结果不确定', baseline: '基线' }[r.kind as string] || r.kind}</span>
+              {r.text ? <p className='pt-1 text-foreground/90'>{r.text}</p> : null}
+              {r.detail ? <p className='pt-0.5 text-muted-foreground'>{r.detail}</p> : null}
+              {r.url ? <a className='pt-0.5 block text-primary' href={r.url} target='_blank' rel='noreferrer'>{r.url}</a> : null}
+            </div>
+          ))}
+        </CardContent>
+      </Card>
+
+      {/* 3.56 B站评论区回复 */}
+      <Card>
+        <CardHeader className='pb-3'>
+          <CardTitle className='flex flex-wrap items-center gap-2 text-sm font-semibold'>
+            <MessageSquare className='size-4' />FM B站评论区回复
+            <span className={`rounded-full px-2 py-0.5 text-[11px] font-normal ${cmt?.enabled ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400' : 'bg-muted text-muted-foreground'}`}>
+              {!cmt ? '加载中' : cmt.enabled ? '开启' : '已关闭'}
+            </span>
+          </CardTitle>
+          <CardDescription className='text-xs'>
+            有人楼中楼回复 FM 的评论或 @FM 时，延迟 1–5 分钟按人设接话；广告链接不回，今日已回 {cmt?.today_total ?? 0}/{cmt?.daily_limit ?? 10}，每人每天最多 {cmt?.per_user_daily ?? 3} 条，夜间静默。
+            {cmt?.pending ? ` 待回复 ${cmt.pending} 条。` : ''}
+            {cmt?.last_error ? ` 上次检查失败：${cmt.last_error}` : ''}
+          </CardDescription>
+        </CardHeader>
+        <CardContent className='space-y-2.5'>
+          <div className='flex flex-wrap items-center gap-2 text-xs'>
+            <Button size='sm' variant='outline' disabled={extraBusy === 'cmtcfg'} onClick={() => toggleSocial('cmt')}>
+              {cmt?.enabled ? '关闭评论回复' : '开启评论回复'}
+            </Button>
+            <Button size='sm' variant='outline' disabled={extraBusy === 'cmtpoll'} onClick={() => pollSocial('cmt')}>
+              立即检查提醒
+            </Button>
+          </div>
+          {!cmt?.records?.length ? (
+            <p className='text-xs text-muted-foreground'>还没有评论回复记录。有人回复或 @ 她时会出现在这里。</p>
+          ) : cmt.records.slice(0, 10).map((r: any, i: number) => (
+            <div key={i} className='rounded-lg border px-2.5 py-2 text-xs'>
+              <span className='font-medium'>{r.name || '网友'}</span>
+              <span className='ml-1 text-muted-foreground'>{r.time_str} · {{ replied: '已回复', queued: '待回复', skipped_ad: '广告不回', skipped_empty: '只有@不回', skipped_biz: '非评论跳过', skipped_limit: '限额跳过', failed: '发送失败', uncertain: '结果不确定', baseline: '基线' }[r.kind as string] || r.kind}</span>
+              {r.text ? <p className='pt-1 text-foreground/90'>对方：{r.text}</p> : null}
+              {r.reply ? <p className='pt-0.5 text-foreground/90'>FM：{r.reply}</p> : null}
+              {r.detail ? <p className='pt-0.5 text-muted-foreground'>{r.detail}</p> : null}
+            </div>
+          ))}
+        </CardContent>
+      </Card>
+
+      {/* 3.6 做梦日记 */}
+      <Card>
+        <CardHeader className='pb-3'>
+          <CardTitle className='flex flex-wrap items-center gap-2 text-sm font-semibold'>
+            <Moon className='size-4' />FM 做梦日记
+            <span className={`rounded-full px-2 py-0.5 text-[11px] font-normal ${dream?.sleeping ? 'bg-indigo-500/15 text-indigo-600 dark:text-indigo-400' : 'bg-amber-500/15 text-amber-600 dark:text-amber-400'}`}>
+              {!dream ? '加载中' : !dream.enabled ? '已关闭' : dream.sleeping ? '睡着了' : '醒着'}
+            </span>
+          </CardTitle>
+          <CardDescription className='text-xs'>
+            每晚 {dream?.config?.sleep_start || '23:30'}–{dream?.config?.sleep_end || '07:30'} 睡觉做梦，醒来写日记；睡觉只是拟人状态，FM 照常回消息。群里喊「fm 昨晚梦到什么」能听简版，你私聊问是完整版。
+            {dream?.latest ? ` 昨晚的梦：《${dream.latest.title}》` : ' 还没有梦。'}
+            {dream?.meta?.last_error ? ` 上次生成失败：${dream.meta.last_error}（会自动重试）` : ''}
+          </CardDescription>
+        </CardHeader>
+        <CardContent className='space-y-2.5'>
+          <div className='flex flex-wrap items-center gap-2 text-xs'>
+            <Button size='sm' disabled={extraBusy === 'dream'} onClick={genDream}>
+              <Sparkles className='mr-1.5 size-3.5' />立即做梦/生成
+            </Button>
+            <Button size='sm' variant='outline' disabled={extraBusy === 'dreamcfg'}
+              onClick={() => saveDreamCfg({ enabled: !dream?.enabled })}>
+              {dream?.enabled ? '关闭做梦' : '开启做梦'}
+            </Button>
+            <span className='flex items-center gap-1.5'>
+              <Input type='time' value={dreamStart} onChange={(e) => setDreamStart(e.target.value)} className='h-8 w-28 text-xs' />
+              <span className='text-muted-foreground'>睡</span>
+              <Input type='time' value={dreamEnd} onChange={(e) => setDreamEnd(e.target.value)} className='h-8 w-28 text-xs' />
+              <span className='text-muted-foreground'>醒</span>
+              <Button size='sm' variant='outline' disabled={extraBusy === 'dreamcfg'}
+                onClick={() => saveDreamCfg({ sleep_start: dreamStart, sleep_end: dreamEnd })}>
+                <Save className='mr-1 size-3.5' />保存时段
+              </Button>
+            </span>
+          </div>
+          {!dream?.items?.length ? (
+            <p className='text-xs text-muted-foreground'>还没有梦，点「立即做梦/生成」补一篇，或者等今晚睡醒自动生成。</p>
+          ) : dream.items.slice(0, 7).map((d: any, i: number) => (
+            <details key={d.date} open={i === 0} className='rounded-lg border px-2.5 py-2 text-xs'>
+              <summary className='cursor-pointer list-none font-medium'>
+                {d.date}《{d.title}》
+                <span className='ml-1 font-normal text-muted-foreground'>{d.sleep_date} 夜 · {d.time_str}{(d.materials || []).length ? ` · 素材：${d.materials.join('、')}` : ''}</span>
+              </summary>
+              <p className='whitespace-pre-wrap pt-1.5 leading-relaxed text-foreground/90'>🌙 {d.dream}</p>
+              <p className='whitespace-pre-wrap pt-1.5 leading-relaxed text-foreground/90'>📔 {d.diary}</p>
+            </details>
+          ))}
+        </CardContent>
+      </Card>
+
       {/* 4. FM B站观看手账 */}
       <Card>
         <CardHeader className='flex flex-row flex-wrap items-center justify-between gap-3 pb-3'>
@@ -2855,6 +2627,23 @@ export function BiliPage() {
               ))}
             </div>
             <Input value={kwFilter} onChange={(e) => setKwFilter(e.target.value)} placeholder='筛选 UP / 标题…' className='h-7 w-full min-w-0 text-xs sm:w-44' />
+            <select value={scoreFilter} onChange={(e) => setScoreFilter(e.target.value)} className='h-7 rounded-md border bg-background px-1.5 text-[11px]'>
+              <option value='all'>全部分数</option>
+              <option value='high'>≥8 高分</option>
+              <option value='mid'>6–8 分</option>
+              <option value='low'>{'<6'} 分</option>
+              <option value='unscored'>未打分</option>
+            </select>
+            <select value={moodFilter} onChange={(e) => setMoodFilter(e.target.value)} className='h-7 rounded-md border bg-background px-1.5 text-[11px]'>
+              <option value='all'>全部心情</option>
+              {moodOptions.map((m: string) => <option key={m} value={m}>{m}</option>)}
+            </select>
+            <select value={pickFilter} onChange={(e) => setPickFilter(e.target.value)} className='h-7 rounded-md border bg-background px-1.5 text-[11px]'>
+              <option value='all'>全部来源</option>
+              <option value='热门'>热门</option>
+              <option value='画像搜索'>画像搜索</option>
+              <option value='关注更新'>关注更新</option>
+            </select>
             {records.length > 0 && (
               <Button size='sm' variant='ghost' className='h-7 text-xs text-muted-foreground hover:text-destructive' onClick={clearHistory}>
                 <Trash2 className='mr-1 size-3.5' />清空
@@ -2882,7 +2671,12 @@ export function BiliPage() {
                       <span className={`absolute left-2.5 top-2.5 rounded-md px-2 py-0.5 text-[10px] font-medium shadow-sm ${sb.cls}`}>
                         {sb.label}{rec.query ? ` · ${rec.query}` : ''}
                       </span>
-                      {rec.has_subtitle && (
+                      {rec.score != null && (
+                        <span className='absolute right-2.5 top-2.5 rounded-md bg-rose-600/95 px-1.5 py-0.5 text-[11px] font-bold text-white shadow-sm'>
+                          {Number(rec.score).toFixed(1)}分{rec.mood ? ` · ${rec.mood}` : ''}
+                        </span>
+                      )}
+                      {rec.has_subtitle && rec.score == null && (
                         <span className='absolute right-2.5 top-2.5 rounded-md bg-emerald-600/90 px-1.5 py-0.5 text-[10px] font-medium text-white'>含字幕</span>
                       )}
                       <span className='absolute bottom-2 left-2.5 rounded bg-black/65 px-1.5 py-0.5 font-mono text-[10px] text-white'>
@@ -3434,7 +3228,7 @@ export function WorldPage() {
                   <>
                     <div className='pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 size-8 rounded-full bg-rose-500/30 animate-ping'
                       style={{ left: fmPos.x, top: fmPos.y }} />
-                    <div className='pointer-events-none absolute -translate-x-1/2 -translate-y-[150%] rounded-full border border-white/25 bg-zinc-900/85 px-2.5 py-0.5 text-[11px] font-medium text-white shadow-md backdrop-blur-xs'
+                    <div className='pointer-events-none absolute -translate-x-1/2 -translate-y-[150%] rounded-full border border-white/25 bg-zinc-900 px-2.5 py-0.5 text-[11px] font-medium text-white shadow-md'
                       style={{ left: fmPos.x, top: fmPos.y }}>
                       FM 在这
                     </div>
@@ -3464,7 +3258,7 @@ export function WorldPage() {
                   </Button>
                 </div>
 
-                <div className='pointer-events-none absolute top-3 left-3 flex items-center gap-2 rounded-full border bg-background/85 px-3 py-1 text-[11px] text-foreground shadow-sm backdrop-blur-md'>
+                <div className='pointer-events-none absolute top-3 left-3 flex items-center gap-2 rounded-full border bg-background px-3 py-1 text-[11px] text-foreground shadow-sm'>
                   <span className={cn('size-2 rounded-full', st.life_phase === 'sleep' ? 'bg-indigo-500' : (['breakfast','lunch','afternoon_tea','dinner'].includes(st.life_phase) ? 'bg-amber-500' : 'bg-emerald-500'))} />
                   <span className='font-medium'>
                     {st.life_phase === 'sleep'

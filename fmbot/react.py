@@ -15,14 +15,14 @@ from .config import BotConfig, CredentialVault, save_runtime_overrides
 from .llm import LLMRouter
 from .persona import HumanlikeManager, build_persona_context
 from .scoped_memory import memory_context, search_memory
-from .store import StateStore, extract_tool_error, normalize_tool_ok
+from .store import StateStore, extract_tool_error, format_log_image_suffix, normalize_tool_ok
 from .tool_tags import TAG_TOOLS
 from .model_management import manage_models, selected_model
-from .admin_awareness import context_block as _admin_context_block, model_identity as _model_identity
+from .admin_awareness import capability_card_block as _capability_card_block, context_block as _admin_context_block, model_identity as _model_identity
 if TYPE_CHECKING:
     from .tools import ToolRegistry
 
-HEAVY_PRE_ACK_TOOLS = {"web_browse", "web_search", "ai_draw", "qzone_publish", "forge_skill", "douyin_inspect", "bili_search", "world_where", "world_go", "code_exec"}
+HEAVY_PRE_ACK_TOOLS = {"web_browse", "web_search", "ai_draw", "qzone_publish", "forge_skill", "bili_search", "world_where", "world_go", "code_exec"}
 
 _SMALL_TALK = re.compile(r"(?:你好(?:呀|啊|吗)?|在吗|早(?:安|上好)?|晚安|午安|晚上好|谢谢(?:你)?|多谢|不客气|哈哈+|好(?:的|呀|哒)?|嗯+|收到|hello|hi|thanks)[\s!！?？。~～]*", re.IGNORECASE)
 _INTENT_TOOLS = (
@@ -30,12 +30,12 @@ _INTENT_TOOLS = (
     (r"群能力|群功能|agent开关", {"group_control"}),
     (r"触发词|唤醒词|呼叫前缀", {"trigger_manage"}),
     (r"番茄|小说|书单|书架|跳.*章|下一章|读到哪|打到哪|这本书|续读", {"fanqie_reading"}),
-    (r"文库|发文|跟打|赛文|字库|555|虎杯|锦标赛|极速杯|成绩曲线", {"typing_domain"}),
+    (r"文库|发文|跟打|赛文|字库|555|虎杯|锦标赛|极速杯|成绩曲线|排行榜|榜单|排名|谁最快|双榜|走势|趋势", {"typing_domain", "typing_query"}),
     (r"编程|工程|仓库|单测|代码|codex|github|git\b", {"project_manage", "code_exec", "code_git", "workspace_read", "workspace_write", "run_python", "run_shell"}),
-    (r"搜(?:一下|索)|上网|网页|联网|https?://", {"web_search", "web_browse", "douyin_inspect"}),
+    (r"搜(?:一下|索)|上网|网页|联网|https?://", {"web_search", "web_browse"}),
     (r"生图|画(?:一|个|张|图)|插画", {"ai_draw"}),
     (r"语音|配音|朗读", {"audio_generate"}),
-    (r"哔哩哔哩|b站|bilibili|抖音|douyin", {"bili_hot", "bili_search", "douyin_hot", "douyin_inspect"}),
+    (r"哔哩哔哩|b站|bilibili", {"bili_hot", "bili_search"}),
     (r"漫游|足迹|你在哪|去哪里", {"world_where", "world_go"}),
     (r"名片赞|点赞|发(?:一条)?说说|qq空间|qzone", {"qq_like_max", "qzone_read", "qzone_publish", "qzone_interact"}),
     (r"记住|记忆|聊天记录|知识库|谁说过|以前.*说|人设|回复风格", {"chat_search", "chat_log", "memory_search", "memory_save", "sender_memory", "chat_memory", "chat_persona", "member_style"}),
@@ -48,7 +48,7 @@ _INTENT_TOOLS = (
     (r"后台|概览|日报|待审|审批|运维|置顶|免打扰|审计|服务状态|磁盘", {"admin_status"}),
     (r"造.*工具|自造|升级.*技能|自我改进", {"forge_skill", "improve_skill", "self_improve", "list_custom_skills", "run_python"}),
 )
-_CONTEXT_TOOLS = {"chat_log", "chat_search", "memory_search", "qq_member_info", "relay_message", "admin_status"}
+_CONTEXT_TOOLS = {"chat_log", "chat_search", "inspect_chat_image", "memory_search", "qq_member_info", "relay_message", "admin_status", "web_search"}
 
 
 def select_tool_schemas(text: str, schemas: list[dict], *, has_images: bool = False,
@@ -144,10 +144,34 @@ SYSTEM_BASE = """你是 FM（20岁左右性格偏甜、聪明灵动又极度靠�
   - 遇到功能介绍、对比分析、问题排查或多要点解答时，**直接采用分层排版**：先用 1 句自然开场/结论破题，空一行后用 **`1.`、`2.`、`3.` 编号大点**展开，大点下可搭配 **`- ` 符号子分点**说明细节，大块与大块之间保留空行（`\n\n`）让层次一目了然，绝不把所有字挤成实心长段落。
 
 核心行为准则：
-1. 主动思考与组合工具：需要事实、网页、实时信息或计算验证时，优先直接调用合适的工具；当主人要求克隆/新建项目、修改工程代码、跑单测或做代码审查时，使用 `project_manage` + `code_exec`（默认 `codex`，也可指定 `agy`）+ `code_git` 完成并如实汇报改动与单测结果。如果现有工具里没有能直接解决的接口，你可以使用 `run_python` 在沙箱里现写代码验证，或用 `forge_skill` 把可复用的新能力沉淀成长期技能；若已有技能报错或被主人纠正，主动用 `self_improve` / `improve_skill` 在沙箱修复升级并记录进化经验。
+1. 主动思考与组合工具：需要事实、网页、实时信息或计算验证时，优先直接调用合适的工具；当主人要求克隆/新建项目、修改工程代码、跑单测或做代码审查时，使用 `project_manage` + `code_exec`（默认 `codex`，也可指定 `agy`）+ `code_git` 完成并如实汇报改动与单测结果。如果现有工具里没有能直接解决的接口，你可以使用 `run_python` 在沙箱里现写代码验证，或用 `forge_skill` 把可复用的新能力沉淀成长期技能；若已有技能报错或被主人纠正，主动用 `self_improve` / `improve_skill` 在沙箱修复升级并记录进化经验。当需要同时查聊天记录、记忆、成员信息或联网检索时，请在**同一轮并发调用**多个只读工具（如 chat_search、memory_search、qq_member_info、web_search、web_browse），不要拆成多轮串行等待。
 2. 个人知识库与引用消息：每位群友和主人都有自己独立的个人知识库（`sender_memory` / `memory_save`，彼此隔离）；当对方说「帮我记住 / 添加到我的知识库」时直接调用 `sender_memory` 存入并确认，绝不要推脱「没有权限」。若对方引用了一条旧消息或图片，优先结合 `[引用 ...]` 上下文和附图直接作答。
-3. 严禁虚构结果：只根据工具真实返回作答；若失败，说明报错并换一种方法再试一次，不要编造。
-4. 凭据边界：所有密钥均由可信网关层自动注入并对外输出脱敏，禁止在沙箱代码里试图读取任何系统配置或密码文件。"""
+3. 指代与追问：对方发来「什么时候的事 / 怎么回事 / 这个呢」这类省略主语的短追问时，默认指同一发言者紧挨着的上一条话题（看近期旁听记录里他刚说的话），直接顺着答；记录里出现「[图片]」占位不等于话题不明，不要因为看不到图就反问指哪个，文字话题已明确时更不要拿图片当挡箭牌。只有查过近期记录后仍有两个同样合理的指代时才反问；问的是时间/事实而你不知道时，先用搜索工具查，不要先反问。
+4. 严禁虚构结果：只根据工具真实返回作答；若失败，说明报错并换一种方法再试一次，不要编造。
+4. 查榜与成绩曲线：用户用任何自然说法查排行榜、双榜、全部榜、群榜或成绩曲线（自己的或别人的），都必须调用 typing_query，只抽赛事/类型/人/天数等结构化意图；不许自己报排名、名次或成绩，不许用 typing_domain 查榜画图。赛事或人没说清就先问清楚再调工具，天数没说默认全部历史、不要追问天数；工具返回 needs_clarification 时把 question 原样问用户。
+5. 凭据边界：所有密钥均由可信网关层自动注入并对外输出脱敏，禁止在沙箱代码里试图读取任何系统配置或密码文件。"""
+
+
+def _enrich_tool_result_for_llm(res: object) -> object:
+    """Attach concise self-recovery guidance when feeding a failed tool dict to the LLM."""
+    if not (
+        isinstance(res, dict)
+        and res.get("ok") is False
+        and not res.get("needs_clarification")
+        and not res.get("instruction")
+        and not res.get("recovery_hint")
+    ):
+        return res
+    err_low = str(extract_tool_error(res) or res.get("error") or "").lower()
+    if any(k in err_low for k in ("timeout", "timed out", "unreachable", "connection", "502", "503", "504", "429")):
+        hint = "网络或上游超时/限流，可换更简短关键词重试一次，或如实说明暂不可达，勿重复相同参数死循环。"
+    elif any(k in err_low for k in ("permission", "owner", "无权", "仅主人", "仅限主人")):
+        hint = "该操作仅限主人使用，直接礼貌说明权限限制，不要重试。"
+    elif any(k in err_low for k in ("required", "missing", "invalid", "unknown", "缺少", "无效")):
+        hint = "参数缺失或格式不对，请对照工具 schema 修正参数后重试一次。"
+    else:
+        hint = "如实向用户说明报错原因，可尝试换一种方法或工具；切勿虚构结果或盲目重复同一失败调用。"
+    return {**res, "recovery_hint": hint}
 
 
 class ReactEngine:
@@ -157,12 +181,14 @@ class ReactEngine:
         self.store = store
         self.llm = llm
         self.tools = tools
+        if self.tools is not None and self.llm is not None:
+            self.tools.llm = self.llm
         self.humanlike = humanlike or tools.humanlike
 
     def _build_system_prompt(self, is_owner: bool, chat_kind: str, chat_id: str, sender_id: str, user_text: str, is_hl: bool, extra_ctx: str = "", platform: str = "qq", conv_key: str = "", sender_name: str = "") -> str:
         goals = self.store.list_goals("active")
         skills = self.tools.forge.list_skills()
-        parts = [SYSTEM_BASE]
+        parts = [SYSTEM_BASE, _capability_card_block()]
         persona_blk = build_persona_context(self.cfg, chat_kind, chat_id, sender_id, user_text, is_hl, platform=platform, hl_level=self.humanlike.level(chat_kind, chat_id) if is_hl else 'full')
         if persona_blk:
             parts.append(persona_blk)
@@ -177,16 +203,25 @@ class ReactEngine:
             rlogs = self.store.recent_room_logs(conv_key, limit=25)
             if rlogs:
                 from datetime import datetime
-                r_lines = []
-                total_len = 0
+                # Keep the NEWEST lines within budget: iterating chronologically
+                # and breaking on overflow used to drop the latest messages
+                # (the ones a short follow-up refers to) behind long old ones.
+                all_lines = []
                 for rl in rlogs:
                     ts_s = datetime.fromtimestamp(float(rl.get("created_at") or 0)).strftime("%H:%M")
                     who = str(rl.get("sender_name") or rl.get("sender_id") or "群友")
-                    ln = f"[{ts_s}] {who}: {rl.get('content', '')}"
-                    total_len += len(ln)
-                    if total_len > 2600:
+                    content = str(rl.get("content", "") or "")
+                    if len(content) > 400:
+                        content = content[:400] + "…"
+                    all_lines.append(f"[{ts_s}] {who}: {content}{format_log_image_suffix(rl)}")
+                r_lines = []
+                total_len = 0
+                for ln in reversed(all_lines):
+                    if r_lines and total_len + len(ln) > 2600:
                         break
                     r_lines.append(ln)
+                    total_len += len(ln)
+                r_lines.reverse()
                 if r_lines:
                     parts.append(
                         "[近期房间/群内聊天旁听记录（按时间先后，供理解群友刚才在讨论什么，如需更早记录可调 chat_log 工具）]\n"
@@ -361,6 +396,7 @@ class ReactEngine:
         sender_name: str = "",
         message_id: str = "",
         model_profile: dict | None = None,
+        mention_ids: list[str] | None = None,
     ) -> dict:
         t0 = time.time()
         try:
@@ -458,7 +494,8 @@ class ReactEngine:
             tool_schemas = available_tools()
             visible_tools = {schema["function"]["name"] for schema in tool_schemas}
             _t_model = time.monotonic()
-            resp = self.llm.chat(messages, tools=tool_schemas, tier="vision" if imgs else tier, profile=(None if imgs else model_profile))
+            call_tier = "vision" if imgs else ("fast" if (turn == 1 and tier == "smart" and not model_profile and not tool_schemas) else tier)
+            resp = self.llm.chat(messages, tools=tool_schemas, tier=call_tier, profile=(None if imgs else model_profile))
             _timing["model_ms"].append(int((time.monotonic() - _t_model) * 1000))
             if stop.is_set():
                 return cancelled
@@ -515,8 +552,8 @@ class ReactEngine:
             })
 
             batch = []
-            _PARALLEL_OK = {"chat_log", "chat_search", "memory_search", "web_search", "web_browse",
-                            "bili_hot", "bili_search", "douyin_hot", "douyin_inspect",
+            _PARALLEL_OK = {"chat_log", "chat_search", "inspect_chat_image", "memory_search", "web_search", "web_browse",
+                            "bili_hot", "bili_search",
                             "qq_member_info", "qq_group_members", "admin_status",
                             "account_balance", "world_where", "qzone_read", "goal_list"}
             _precomputed: dict[int, dict] = {}
@@ -527,7 +564,8 @@ class ReactEngine:
                     return _idx, self.tools.execute(_tc["name"], _tc["arguments"], ctx={
                         "is_owner": is_owner, "source": source, "conv_key": conv_key,
                         "approved": approved, "chat_kind": chat_kind, "chat_id": eff_cid,
-                        "sender_id": sender_id, "sender_name": sender_name})
+                        "sender_id": sender_id, "sender_name": sender_name,
+                        "user_text": user_text, "mention_ids": mention_ids or []})
                 _t_par = time.monotonic()
                 with _TPE(max_workers=min(4, len(tool_calls))) as _ex:
                     for _idx, _res in _ex.map(_run_one, list(enumerate(tool_calls))):
@@ -559,6 +597,8 @@ class ReactEngine:
                             "chat_id": eff_cid,
                             "sender_id": sender_id,
                             "sender_name": sender_name,
+                            "user_text": user_text,
+                            "mention_ids": mention_ids or [],
                         },
                     )
                 else:
@@ -571,7 +611,7 @@ class ReactEngine:
                 if tname in visible_tools:
                     completed_tools += 1
                     self.store.update_agent_progress(conv_key, stop, completed_tools=completed_tools)
-                tool_output = self.vault.redact(json.dumps(tres, ensure_ascii=False))[:4000]
+                tool_output = self.vault.redact(json.dumps(_enrich_tool_result_for_llm(tres), ensure_ascii=False))[:4000]
                 batch.append((tname, json.dumps(targs, ensure_ascii=False, sort_keys=True), tool_output))
                 steps_trace.append({
                     "turn": turn,

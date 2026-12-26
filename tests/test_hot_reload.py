@@ -31,7 +31,7 @@ def test_hot_reload_keeps_connections_and_inflight_handlers(tmp_path, capsys, mo
     reloader = HandlerReloader(sources, tools=registry, react=engine, onebot=client)
     live_tools, live_react, live_onebot = engine.tools, client.react, client._event_handlers
     pending = client._pending
-    client._daily_liked["day"] = {"100"}
+    client._archived_by_url["https://img.test/a"] = "media:fm_archive_1"
     registry.ws_action = client.send_action_sync
     store.set_kv("conversation", "preserved")
 
@@ -112,7 +112,7 @@ def test_hot_reload_keeps_connections_and_inflight_handlers(tmp_path, capsys, mo
     assert first_tools() is None
     assert live_onebot._ws is client._ws
     assert live_onebot._pending is pending and "echo" in pending
-    assert live_onebot._daily_liked == {"day": {"100"}}
+    assert live_onebot._archived_by_url == {"https://img.test/a": "media:fm_archive_1"}
     assert live_tools.coder is registry.coder and live_tools.ws_action == registry.ws_action
     assert live_react.store.get_kv("conversation") == "preserved"
     assert sum(schema["function"]["name"] == "reload_probe" for schema in live_tools.openai_schemas()) == 1

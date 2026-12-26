@@ -111,15 +111,70 @@ def run_shell_sandbox(command: str, workspace: Path, timeout_s: int = 15) -> dic
         return {"ok": False, "error": str(exc)}
 
 
-def browse_url_sandbox(url: str, workspace: Path, timeout_s: int = 25) -> dict:
+def browse_url_sandbox(url: str, workspace: Path, timeout_s: int = 12) -> dict:
     u = (url or "").strip()
     if not re.match(r"^https?://", u, re.IGNORECASE):
         return {"ok": False, "error": "Only http:// or https:// URLs are allowed"}
     if re.search(r"127\.0\.0\.1|localhost|172\.20\.", u):
         return {"ok": False, "error": "Internal service URLs are blocked in browser sandbox"}
-    # Try Playwright Chromium if available on host, else clean HTTP fetch
+
+    import html as _html
+    from urllib.request import ProxyHandler, Request, build_opener, urlopen
+
+    def _parse_html(raw_html: str) -> tuple[str, str]:
+        title_m = re.search(r"<title[^>]*>([\s\S]*?)</title>", raw_html, re.IGNORECASE)
+        title = _html.unescape(re.sub(r"\s+", " ", title_m.group(1)).strip()) if title_m else ""
+        clean = re.sub(r"<(script|style|noscript|svg)[^>]*>[\s\S]*?</\1>", " ", raw_html, flags=re.IGNORECASE)
+        clean = re.sub(r"<[^>]+>", " ", clean)
+        clean = _html.unescape(re.sub(r"\s+", " ", clean).strip())
+        return title, clean
+
+    def _is_js_shell(text: str) -> bool:
+        if len(text) < 220:
+            return True
+        low = text[:800].lower()
+        return any(k in low for k in (
+            "enable javascript",
+            "just a moment",
+            "checking your browser",
+            "attention required",
+            "请开启 javascript",
+            "please turn on javascript",
+        ))
+
+    headers = {
+        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+    }
+
+    http_result: dict | None = None
+    last_err = ""
+    # Fast path 1: direct HTTP
+    for via, opener, to_s in (
+        ("http", None, min(7.0, float(timeout_s))),
+        ("http_proxy", build_opener(ProxyHandler({"http": "http://172.20.0.1:7890", "https": "http://172.20.0.1:7890"})), 6.0),
+    ):
+        if via == "http_proxy" and os.environ.get("FMBOT_NO_BROWSE_PROXY"):
+            continue
+        try:
+            req = Request(u, headers=headers)
+            resp = (opener.open(req, timeout=to_s) if opener else urlopen(req, timeout=to_s))
+            with resp:
+                raw_bytes = resp.read(2 * 1024 * 1024)
+            raw_html = raw_bytes.decode("utf-8", errors="ignore")
+            title, clean = _parse_html(raw_html)
+            http_result = {"ok": True, "title": title, "text": clean[:5000], "via": via}
+            if clean and not _is_js_shell(clean):
+                return http_result
+            break
+        except Exception as exc:
+            last_err = str(exc)
+
+    # Slow path fallback: Playwright Chromium only for JS shells or HTTP failures
     pw_node = Path("/opt/fm-shadcn-ui/node_modules/playwright/index.mjs")
     if pw_node.is_file() and Path("/root/.cache/ms-playwright").is_dir():
+        pw_to_s = max(4, min(10, int(timeout_s)))
         js = f'''
 import {{ chromium }} from {str(pw_node)!r};
 import fs from 'fs';
@@ -130,12 +185,12 @@ const exec = fs.readdirSync('/root/.cache/ms-playwright')
 if (!exec) throw new Error('chrome binary not found');
 const browser = await chromium.launch({{ headless: true, executablePath: exec }});
 const page = await browser.newPage();
-await page.goto({u!r}, {{ waitUntil: 'domcontentloaded', timeout: {int(timeout_s) * 1000} }});
-await page.waitForTimeout(1200);
+await page.goto({u!r}, {{ waitUntil: 'domcontentloaded', timeout: {pw_to_s * 1000} }});
+await page.waitForTimeout(800);
 const title = await page.title();
 const text = await page.evaluate(() => (document.body?.innerText || '').slice(0, 5000));
 await browser.close();
-console.log(JSON.stringify({{ ok: true, title, text }}));
+console.log(JSON.stringify({{ ok: true, title, text, via: 'playwright' }}));
 '''
         with tempfile.NamedTemporaryFile("w", suffix=".mjs", dir=str(workspace), delete=True, encoding="utf-8") as tf:
             tf.write(js)
@@ -146,21 +201,13 @@ console.log(JSON.stringify({{ ok: true, title, text }}));
                     cwd=str(workspace),
                     capture_output=True,
                     text=True,
-                    timeout=timeout_s + 8,
+                    timeout=min(14, int(timeout_s) + 4),
                 )
                 if proc.returncode == 0 and proc.stdout.strip():
                     return json.loads(proc.stdout.strip().splitlines()[-1])
-            except Exception:
-                pass
-    # Fallback plain HTTP extract
-    try:
-        from urllib.request import Request, urlopen
-        req = Request(u, headers={"User-Agent": "Mozilla/5.0 FMBot/0.1"})
-        html = urlopen(req, timeout=12.0).read().decode("utf-8", errors="ignore")
-        title_m = re.search(r"<title[^>]*>([\s\S]*?)</title>", html, re.IGNORECASE)
-        clean = re.sub(r"<(script|style)[^>]*>[\s\S]*?</\1>", " ", html, flags=re.IGNORECASE)
-        clean = re.sub(r"<[^>]+>", " ", clean)
-        clean = re.sub(r"\s+", " ", clean).strip()
-        return {"ok": True, "title": (title_m.group(1).strip() if title_m else ""), "text": clean[:5000], "via": "http"}
-    except Exception as exc:
-        return {"ok": False, "error": str(exc)}
+            except Exception as exc:
+                last_err = last_err or str(exc)
+
+    if http_result and http_result.get("text"):
+        return http_result
+    return {"ok": False, "error": last_err or "Failed to fetch URL"}

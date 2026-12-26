@@ -1,0 +1,8 @@
+id: bili-scroll
+name: B站巡航
+version: 1.5.0
+api_version: 1
+author: FM
+description: 自己刷B站：候选池（热门+画像搜索+关注更新）挑片打分/心情/理由，高分自动点赞收藏、限额内自动评论，口味画像、追番、周记、好片分享预览、私信自动回复、QQ空间说说同步动态、评论区楼中楼/@自动回复。
+config:
+  persona_label: FM

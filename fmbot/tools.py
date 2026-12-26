@@ -19,15 +19,18 @@ from urllib.request import Request, urlopen
 from .code_agent import CodeProjectManager
 from .config import BotConfig, CredentialVault, WORKSPACE_DIR
 import base64
-from .media_bridge import fetch_bytes, generate_fish_tts, pick_meme_bytes, render_typst_png, to_cq_image, to_cq_record
+from .media_bridge import fetch_bytes, generate_fish_tts, pick_meme_bytes, read_archived_image, render_typst_png, to_cq_image, to_cq_record
 from .persona import HumanlikeManager
 from .model_management import account_balance, manage_models, selected_model
 from .admin_awareness import snapshot as _admin_snapshot
 from .tool_tags import TAG_TOOLS
 from .sandbox import browse_url_sandbox, run_python_sandbox, run_shell_sandbox
 from .skill_forge import SkillForge
-from .store import StateStore, extract_tool_error, normalize_tool_ok
-from .typing_quick import deliver_typing_result, novel_message_key
+from .store import StateStore, extract_tool_error, format_log_image_suffix, normalize_tool_ok
+from .typing_quick import (CONTEST_BLOCKED_NOTICE, _CONTESTS, _GROUP_NAMES,
+                           ai_contest_message, contest_content_block_reason,
+                           deliver_typing_result, novel_message_key,
+                           validate_typing_query_intent)
 from .scoped_memory import legacy_bridge_qq_id, memory_context, read_memory, scope_paths, search_memory, write_memory
 
 
@@ -46,9 +49,9 @@ def _http_json(url: str, payload: dict | None = None, timeout_s: float = 15.0, h
 
 
 # ── 搜索结果摘要压缩（apifuli 免费算力）──────────────────────────────
-# B站/抖音/网页搜索结果喂主力模型前先压成摘要，省主力上下文；
+# B站/网页搜索结果喂主力模型前先压成摘要，省主力上下文；
 # 失败/超时/开关关闭一律回退原文，绝不阻塞或弄丢搜索结果。
-_SEARCH_COMPRESS_TOOLS = {"web_search", "bili_search", "bili_hot", "douyin_hot", "douyin_inspect"}
+_SEARCH_COMPRESS_TOOLS = {"web_search", "bili_search", "bili_hot"}
 _SEARCH_COMPRESS_MIN_CHARS = 1200
 _SEARCH_COMPRESS_TIMEOUT_S = 15.0
 _SEARCH_COMPRESS_COOLDOWN_UNTIL = 0.0
@@ -144,6 +147,7 @@ class ToolRegistry:
         self.humanlike = humanlike or HumanlikeManager(cfg)
         self.coder = CodeProjectManager(cfg, store)
         self.ws_action = ws_action
+        self.llm = None
         self._specs: dict[str, dict] = {}
         self._handlers: dict[str, Callable[[dict, dict], Any]] = {}
         self._capability_cache: dict[tuple[str, str], tuple[float, bool]] = {}
@@ -215,6 +219,7 @@ class ToolRegistry:
         "workspace_read": "沙箱与自造",
         "chat_log": "记忆与聊记",
         "chat_search": "记忆与聊记",
+        "inspect_chat_image": "记忆与聊记",
         "memory_search": "记忆与聊记",
         "sender_memory": "记忆与聊记",
         "memory_save": "记忆与聊记",
@@ -231,11 +236,10 @@ class ToolRegistry:
         "relay_message": "QQ 生态",
         "bili_hot": "冲浪与足迹",
         "bili_search": "冲浪与足迹",
-        "douyin_hot": "冲浪与足迹",
-        "douyin_inspect": "冲浪与足迹",
         "world_where": "冲浪与足迹",
         "world_go": "冲浪与足迹",
         "typing_domain": "冲浪与足迹",
+        "typing_query": "冲浪与足迹",
         "fanqie_reading": "冲浪与足迹",
         "ai_draw": "创作与多媒体",
         "audio_generate": "创作与多媒体",
@@ -579,7 +583,7 @@ class ToolRegistry:
                     res = _http_json(
                         "https://api.tavily.com/search",
                         {"api_key": k, "query": q, "max_results": min(8, int(a.get("max_results") or 5))},
-                        timeout_s=15.0,
+                        timeout_s=8.0,
                     )
                     items = [{"title": r.get("title"), "url": r.get("url"), "content": str(r.get("content") or "")[:360]} for r in (res.get("results") or [])]
                     return {"ok": True, "query": q, "results": items}
@@ -922,25 +926,78 @@ class ToolRegistry:
             ck = str(ctx.get("conv_key") or "").strip()
             if not ck:
                 return {"ok": False, "error": "missing conv_key"}
-            lim = min(80, max(5, int(a.get("limit") or 30)))
             kw = str(a.get("keyword") or "").strip()
-            rows = self.store.recent_room_logs(ck, limit=lim, keyword=kw)
+            hours_raw = a.get("hours")
+            since_sender = str(a.get("since_sender") or "").strip()
+            bef = float(a.get("before_ts") or 0.0)
+            explicit_lim = a.get("limit")
+            since_ts = 0.0
+            since_sender_found: bool | None = None
+            if since_sender:
+                target_snd = (
+                    str(ctx.get("sender_id") or ctx.get("sender_name") or "").strip()
+                    if since_sender.lower() in ("me", "self", "我")
+                    else since_sender
+                )
+                ts_found = self.store.last_sender_log_ts(ck, target_snd)
+                if ts_found > 0:
+                    since_ts = ts_found
+                    since_sender_found = True
+                else:
+                    since_sender_found = False
+            elif hours_raw is not None:
+                try:
+                    hrs = max(0.1, min(72.0, float(hours_raw)))
+                    since_ts = time.time() - hrs * 3600.0
+                except (TypeError, ValueError):
+                    pass
+            default_lim = 180 if (since_sender or since_ts > 0) else 40
+            lim = min(250, max(5, int(explicit_lim or default_lim)))
+            if since_sender and since_sender_found is False and not explicit_lim:
+                lim = min(120, lim)
+            rows = self.store.recent_room_logs(ck, limit=lim, keyword=kw, since_ts=since_ts, before_ts=bef)
             from datetime import datetime
+            today = datetime.now().date()
             lines = []
+            max_len = 160 if len(rows) > 80 else 600
             for r in rows:
-                tstr = datetime.fromtimestamp(float(r.get("created_at") or 0)).strftime("%H:%M:%S")
+                dt = datetime.fromtimestamp(float(r.get("created_at") or 0))
+                tstr = dt.strftime("%H:%M:%S") if dt.date() == today else dt.strftime("%m-%d %H:%M")
                 who = str(r.get("sender_name") or r.get("sender_id") or "成员")
-                lines.append(f"[{tstr}] {who}: {r.get('content','')}")
-            return {"ok": True, "conv_key": ck, "count": len(lines), "lines": lines}
+                body = str(r.get("content") or "")
+                if len(body) > max_len:
+                    body = body[:max_len] + "…"
+                lines.append(f"[{tstr}] {who}: {body}{format_log_image_suffix(r)}")
+            earliest_ts = float(rows[0].get("created_at") or 0.0) if rows else 0.0
+            latest_ts = float(rows[-1].get("created_at") or 0.0) if rows else 0.0
+            truncated = len(rows) >= lim
+            out = {
+                "ok": True,
+                "conv_key": ck,
+                "count": len(lines),
+                "lines": lines,
+                "since_ts": since_ts,
+                "earliest_ts": earliest_ts,
+                "latest_ts": latest_ts,
+                "truncated": truncated,
+            }
+            if since_sender_found is not None:
+                out["since_sender_found"] = since_sender_found
+            if truncated and earliest_ts > 0:
+                out["hint"] = f"已达单次上限 {lim} 条，如需继续往前翻请传 before_ts={earliest_ts}"
+            return out
 
         self.register(
             "chat_log",
-            "读取当前群聊或 Matrix 房间最近的日常旁听聊天记录（支持按条数 limit 和关键词 keyword 过滤，只访问当前房间）。",
+            "读取当前群聊或 Matrix 房间日常旁听聊天记录（只访问当前房间）。总结大跨度聊天或「从我上次冒泡到现在聊了啥」时请传 since_sender='me' 或 hours=12, limit=200，可配合 before_ts 翻页。",
             {
                 "type": "object",
                 "properties": {
-                    "limit": {"type": "integer", "default": 30},
+                    "limit": {"type": "integer", "default": 40, "description": "返回条数上限（最大 250）"},
                     "keyword": {"type": "string", "description": "可选：按关键词或发言人名筛选"},
+                    "hours": {"type": "number", "description": "可选：拉取最近 N 小时（最大 72）"},
+                    "since_sender": {"type": "string", "description": "可选：填 'me' 自动从提问者上次冒泡时间往后拉，或填指定成员 QQ/昵称"},
+                    "before_ts": {"type": "number", "description": "可选：向前翻页的 UNIX 时间戳上限"},
                 },
             },
             _chat_log,
@@ -967,7 +1024,7 @@ class ToolRegistry:
             for r in res["rows"]:
                 tstr = datetime.fromtimestamp(float(r.get("created_at") or 0)).strftime("%Y-%m-%d %H:%M")
                 who = str(r.get("sender_name") or r.get("sender_id") or "成员")
-                lines.append(f"[{tstr}] ({r.get('conv_key','')}) {who}: {r.get('content','')}")
+                lines.append(f"[{tstr}] ({r.get('conv_key','')}) {who}: {r.get('content','')}{format_log_image_suffix(r)}")
             return {"ok": True, "scope": ck, "total_matches": res["total"], "returned": len(lines), "lines": lines}
 
         self.register(
@@ -984,6 +1041,90 @@ class ToolRegistry:
                 },
             },
             _chat_search,
+        )
+
+        def _detect_img_mime(data: bytes) -> str:
+            if data.startswith(b"\x89PNG\r\n\x1a\n"):
+                return "image/png"
+            if data.startswith(b"\xff\xd8\xff"):
+                return "image/jpeg"
+            if data.startswith((b"GIF87a", b"GIF89a")):
+                return "image/gif"
+            if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+                return "image/webp"
+            return "image/jpeg"
+
+        def _inspect_chat_image(a: dict, ctx: dict) -> dict:
+            try:
+                log_id = int(a.get("log_id") or 0)
+            except (TypeError, ValueError):
+                return {"ok": False, "error": "log_id 必须是整数"}
+            if log_id <= 0:
+                return {"ok": False, "error": "缺少有效的 log_id"}
+            row = self.store.get_room_log(log_id)
+            if not row:
+                return {"ok": False, "error": f"未找到聊天记录 log_id={log_id}"}
+            cur_ck = str(ctx.get("conv_key") or "").strip()
+            if not ctx.get("is_owner") and cur_ck and row["conv_key"] != cur_ck:
+                return {"ok": False, "error": "无权查看其他群聊或会话的历史图片"}
+            refs = row.get("image_urls") or []
+            if not refs:
+                return {"ok": False, "error": "该条记录没有关联图片"}
+            data_uris: list[str] = []
+            for ref in refs[:4]:
+                raw = b""
+                mime = ""
+                if ref.startswith("media:fm_archive_"):
+                    raw = read_archived_image(self.cfg, ref)
+                    if raw:
+                        mime = _detect_img_mime(raw)
+                elif ref.startswith(("http://", "https://")):
+                    try:
+                        raw, mime = fetch_bytes(ref, timeout_s=10.0)
+                    except Exception:
+                        raw = b""
+                if raw:
+                    if not mime or not mime.startswith("image/"):
+                        mime = _detect_img_mime(raw)
+                    data_uris.append(f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}")
+            if not data_uris:
+                return {"ok": False, "error": "该条记录没有可读取的归档图片（原链接可能已过期）"}
+            question = str(a.get("question") or "请准确转写图中的主要文字与对话信息，并简述画面内容。").strip()
+            content_parts = [{"type": "text", "text": question}]
+            for uri in data_uris:
+                content_parts.append({"type": "image_url", "image_url": {"url": uri}})
+            llm_router = self.llm
+            if llm_router is None:
+                from .llm import LLMRouter
+                llm_router = LLMRouter(self.cfg, self.vault)
+            res = llm_router.chat(
+                [{"role": "user", "content": content_parts}],
+                tools=None,
+                tier="vision",
+                timeout_s=60.0,
+            )
+            if not res.get("ok"):
+                return {"ok": False, "error": str(res.get("error") or "视觉模型调用失败")}
+            return {
+                "ok": True,
+                "log_id": log_id,
+                "sender": row["sender_name"],
+                "image_count": len(data_uris),
+                "description": str(res.get("content") or "").strip(),
+            }
+
+        self.register(
+            "inspect_chat_image",
+            "读取聊天记录中已归档的历史图片并用视觉模型识别文字与画面内容（先从旁听记录、chat_log 或 chat_search 获取 [可查历史图 log_id=...] 的编号再传入；普通群友仅限当前群）。",
+            {
+                "type": "object",
+                "properties": {
+                    "log_id": {"type": "integer", "description": "聊天记录编号 log_id"},
+                    "question": {"type": "string", "description": "可选：想重点确认图里的什么内容"},
+                },
+                "required": ["log_id"],
+            },
+            _inspect_chat_image,
         )
         self.register("memory_search", "检索当前会话共享记忆与当前发送者的个人记忆。",
                       {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
@@ -1136,13 +1277,11 @@ class ToolRegistry:
         self.register("qzone_read", "读取 FM 自己的 QQ 空间说说、好友动态(mode=feeds)或指定 QQ 的空间说说。", {"type": "object", "properties": {"target_uin": {"type": "string"}, "mode": {"type": "string", "default": "msg_list"}, "limit": {"type": "integer", "default": 6}}}, _qzone_read)
         self.register("qzone_interact", "对 QQ 空间说说点赞(like)、评论(comment)或删自己说说(delete)。", {"type": "object", "properties": {"action": {"type": "string", "enum": ["like", "comment", "delete"]}, "tid": {"type": "string"}, "content": {"type": "string"}, "target_uin": {"type": "string"}}, "required": ["action", "tid"]}, _qzone_interact, owner_only=True)
 
-        # 9. World, Bilibili, Douyin, Typing Domain, AI Draw
+        # 9. World, Bilibili, Typing Domain, AI Draw
         self.register("world_where", "查询 FM 当前真实世界坐标、城市、作息阶段、当前美食及周边景观。", {"type": "object", "properties": {}}, lambda _a, _c: _http_json(self.cfg.world_url.rstrip("/") + "/state?with_map=1", timeout_s=10.0))
         self.register("world_go", "让 FM 动身前往指定城市或地点漫步/兜风。", {"type": "object", "properties": {"destination": {"type": "string"}, "mode": {"type": "string", "default": "walk"}}, "required": ["destination"]}, lambda a, _c: _http_json(self.cfg.world_url.rstrip("/") + "/go", {"target": str(a.get("destination") or ""), "mode": str(a.get("mode") or "walk")}, timeout_s=15.0))
         self.register("bili_hot", "拉取 B 站热门视频榜与 FM 近期看过的 B 站记录。", {"type": "object", "properties": {"limit": {"type": "integer", "default": 5}}}, lambda a, _c: _http_json(f"{self.cfg.bili_url.rstrip('/')}/hot?limit={min(10, int(a.get('limit') or 5))}", timeout_s=10.0))
         self.register("bili_search", "在 B 站搜索视频、UP 主或番剧。", {"type": "object", "properties": {"keyword": {"type": "string"}}, "required": ["keyword"]}, lambda a, _c: _http_json(self.cfg.bili_url.rstrip("/") + "/search", {"keyword": str(a.get("keyword") or ""), "query": str(a.get("keyword") or "")}, timeout_s=12.0))
-        self.register("douyin_hot", "拉取抖音近期热门趋势与 FM 看过的短视频记录。", {"type": "object", "properties": {"limit": {"type": "integer", "default": 5}}}, lambda a, _c: _http_json(f"{self.cfg.douyin_url.rstrip('/')}/history?limit={min(10, int(a.get('limit') or 5))}", timeout_s=10.0))
-        self.register("douyin_inspect", "解析抖音分享链接或视频内容、热评。", {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}, lambda a, _c: _http_json(self.cfg.douyin_url.rstrip("/") + "/inspect", {"url": str(a.get("url") or "")}, timeout_s=18.0))
         def _novel_result(action: str, body: dict, ctx: dict) -> dict:
             base = self.cfg.domain_url.rstrip("/")
             if action == "search":
@@ -1236,7 +1375,7 @@ class ToolRegistry:
             is_group = ctx.get("chat_kind") == "group"
             group_id = (str(ctx.get("typing_group_id") or self.cfg.matrix_qq_bridges.get(cid, cid))
                         if is_group else "")
-            rank_group = str(a.get("group") or a.get("rank_group_id", group_id))
+            rank_group = str(a.get("group") or a.get("group_id") or a.get("rank_group_id", group_id))
             source = str(a.get("source") or "").strip()
             day = str(a.get("date") or "").strip()
             dates = {key: str(a[key]) for key in ("start_date", "end_date") if a.get(key)}
@@ -1311,6 +1450,43 @@ class ToolRegistry:
                     return {"ok": False, "error": "文库未找到符合题材或文体的文章"}
                 detail = get("/library/text", {"id": items[0]["text_id"], "chars": 20000})
                 return detail
+
+            # 指定了赛事的发文/取文绝不能落到随机历史赛文：
+            # 2026-12-21 模型传 contest=999，旧代码不认这个字段，
+            # contest_send 随机抽了别群赛文、随机段号发出去。
+            _contest_keys = {"999": "999", "群赛文": "999", "本群赛文": "999",
+                             "555": "555", "555赛文": "555", "ai赛文": "555",
+                             "HB": "HB", "虎杯": "HB", "100000": "100000", "锦标赛": "100000",
+                             "99999": "99999", "极速杯": "99999",
+                             "100004": "100004", "极速联赛": "100004",
+                             "666": "666", "777": "777", "晴分身": "777",
+                             "groupmatch": "groupmatch"}
+            specified_contest = (_contest_keys.get(str(a.get("contest") or "").strip())
+                                 or _contest_keys.get(q))
+            if act in ("contest_send", "contest_text", "contest_pick") and (specified_contest or a.get("text_id")):
+                if a.get("text_id") and not specified_contest:
+                    return {"ok": False, "error": "不能按 text_id 发赛文。发今日赛文用 live_contest_text 并填 contest（999=当前群群赛文），不要先取文再发。"}
+                if specified_contest in ("666", "777", "groupmatch"):
+                    return {"ok": False, "error": f"{specified_contest} 赛文没有可取的今日正文来源，不要拿别的赛文顶替。"}
+                if specified_contest == "555":
+                    if act != "contest_send":
+                        return {"ok": True, "text": get("/ai-contest/text", {"date": day} if day else None)}
+                    if not typing_enabled("ai_contest"):
+                        return {"ok": False, "disabled": True, "message": "本群未开启 AI 赛文功能。"}
+                    if not self._typing_transport_available(ctx):
+                        return {"ok": False, "error": "当前会话的消息适配器不可用"}
+                    contest = get("/ai-contest/text", {"date": day} if day else None)
+                    message = ai_contest_message(contest)
+                    if not message:
+                        return {"ok": False, "error": "今天的 555 赛文还没生成。"}
+                    reason = contest_content_block_reason(message)
+                    if reason:
+                        print(f"[fmbot-typing] contest text blocked category={reason} contest=555 chat={ctx.get('chat_id')}", flush=True)
+                        message = CONTEST_BLOCKED_NOTICE
+                    return self._deliver_typing_tool(act, {"status": "posted", "message": message}, ctx, lambda _: {})
+                if act != "contest_send":
+                    return {"ok": False, "error": "今日赛文不要先取文再发，直接用 live_contest_text 并填 contest（999=当前群群赛文），正文会发到当前会话。"}
+                act, q = "live_contest_text", specified_contest
 
             get_map = {
                 "leaderboard": ("/ai-contest/leaderboard", {"date": day} if day else None),
@@ -1404,6 +1580,9 @@ class ToolRegistry:
                         return {"ok": False, "error": error.get("message") or error.get("error") or str(exc), "http_status": exc.code}
                     return {"ok": False, "error": str(exc), "http_status": exc.code}
 
+            if not quick and act in ("contest_chart_image", "rank_table_image",
+                                     "ai_contest_leaderboard_image", "competition_score_image"):
+                return {"ok": False, "error": "查榜/成绩曲线请用 typing_query，只填结构化意图"}
             live_sources = {"HB": "tiger", "100000": "champ", "99999": "comp", "100004": "极速联赛",
                             "虎杯": "tiger", "锦标赛": "champ", "极速杯": "comp"}
             if act in ("contest_chart_image", "rank_table_image", "contest_top", "live_contest_text",
@@ -1411,9 +1590,16 @@ class ToolRegistry:
                 if not (quick and a.get("score_feedback")) and not typing_enabled("contest"):
                     return {"ok": False, "disabled": True, "error": "当前群没有开启赛文排行榜功能。"}
                 metric = str(a.get("metric") or "")
-                contest_key = q or ("999" if a.get("group") else "HB")
+                contest_key = ({"群赛文": "999", "本群赛文": "999", "虎杯": "HB",
+                                "锦标赛": "100000", "极速杯": "99999",
+                                "极速联赛": "100004"}.get(str(a.get("contest") or "").strip())
+                               or str(a.get("contest") or "").strip()
+                               or q or ("999" if (a.get("group") or a.get("group_id") or (act == "live_contest_text" and rank_group)) else "HB"))
                 chart_params = {"contest": contest_key, "group_id": rank_group,
-                                "days": int(days) if days is not None else 30, "user": user or str(a.get("user_id") or name),
+                                # 成绩曲线默认全部历史（0）；榜单等其它图保持原默认。
+                                "days": int(days) if days is not None else (
+                                    0 if act == "competition_score_image" or (act == "contest_chart_image" and a.get("mode") == "trend") else 30),
+                                "user": user or str(a.get("user_id") or name) or (uid if act == "contest_chart_image" else ""),
                                 "mode": str(a.get("mode") or "rank"), "limit": int(a.get("limit") or 12)}
                 if metric:
                     chart_params["metric"] = metric
@@ -1454,16 +1640,50 @@ class ToolRegistry:
                         content = live.get("content")
                         if not content:
                             return {"ok": False, "error": "公开赛事网站未提供赛文正文"}
-                        segment = {"champ": "100000", "comp": "99999", "tiger": "HB", "group": "999"}.get(live.get("kind"), "999")
-                        message = (f"[FM/赛文·{live.get('source') or live_source}] 《{live.get('title') or '公开赛文'}》"
-                                   f" [字数{len(content)}]\n{content}\n-----第{segment}段-FM发文")
+                        # 段号就是赛文身份：群赛文 999，极速联赛 100004，
+                        # 极速杯 99999，锦标赛 100000，虎杯 HB。
+                        segment = {"HB": "HB", "100000": "100000", "99999": "99999",
+                                   "100004": "100004", "999": "999"}.get(contest_key)
+                        if not segment:
+                            segment = "100004" if live.get("source") == "极速联赛" else {
+                                "champ": "100000", "comp": "99999", "tiger": "HB",
+                                "group": "999"}.get(live.get("kind"), "999")
+                        # 官网正文自带标题行和 -----第mhdzg段 之类尾巴，
+                        # 剥掉后只留一个正确段号的尾巴，字数用正文字数。
+                        body = re.sub(r"\s*-{3,}第[^\s-]*段(?:-[^\n]*)?$", "", content.strip())
+                        title = str(live.get("title") or "").strip()
+                        lines = body.split("\n")
+                        if title and lines and (lines[0] == title or lines[0].endswith(title) or title.endswith(lines[0])):
+                            body = "\n".join(lines[1:]).strip()
+                        word_number = int(live.get("word_number") or len(body))
+                        # 群赛文标题行标赛文所属日期（live 的 date，非发送日）；
+                        # 所有群赛文入口都汇到这里，999/叫赛文/指定群一致带日期。
+                        date_tag = f" {live['date']}" if segment == "999" and live.get("date") else ""
+                        message = (f"[FM/赛文·{live.get('source') or live_source}{date_tag}] 《{title or '公开赛文'}》"
+                                   f" [字数{word_number}]\n{body}\n-----第{segment}段-共{word_number}字-FM发文")
+                        reason = contest_content_block_reason(title + "\n" + body)
+                        if reason:
+                            print(f"[fmbot-typing] contest text blocked category={reason} contest={segment} chat={ctx.get('chat_id')}", flush=True)
+                            message = CONTEST_BLOCKED_NOTICE
                         return self._deliver_typing_tool(act, {"status": "posted", "message": message}, ctx, lambda _: {})
                     path = "/reports/live-competition.png"
                     chart_params = {"source": live.get("group_id") or live_source or live.get("kind"), "date": live["date"], "combined": 1}
                 url = f"{base}{path}?{urlencode(chart_params)}"
                 if quick and plat == "qq" and act == "rank_table_image" and a.get("forward_image"):
                     return {"ok": True, "image_url": f"{url}&_={time.time_ns()}"}
-                raw_png, mime = fetch_bytes(url, timeout_s=15.0)
+                try:
+                    raw_png, mime = fetch_bytes(url, timeout_s=15.0)
+                except HTTPError as exc:
+                    try:
+                        error = json.loads(exc.read(8192))
+                    except ValueError:
+                        error = None
+                    if isinstance(error, dict) and error.get("error") == "no_score_records":
+                        return {"ok": False, "not_found": True, "error": "no_score_records"}
+                    if isinstance(error, dict) and error.get("error") == "ambiguous_user":
+                        return {"ok": False, "ambiguous": True,
+                                "message": error.get("message") or "这个名字匹配到多个选手，请 @ 他或用 QQ 号查。"}
+                    raise
                 if not raw_png or mime.startswith("application/json"):
                     return {"ok": False, "error": "chart image unavailable"}
                 sent = self._send_media_to_ctx(ctx, "image", raw_png, filename=f"{act}.png", mime="image/png")
@@ -1473,7 +1693,7 @@ class ToolRegistry:
 
         self.register(
             "typing_domain",
-            "跟打、文库发段、历史及公开赛文、555、成绩与图表。发文、撤回和图表操作会直接向当前会话发送结果，无需复述。",
+            "跟打、文库发段、历史及公开赛文、555、成绩与图表。发文、撤回和图表操作会直接向当前会话发送结果，无需复述。发本群今日群999赛文可直接调用 action=live_contest_text, contest=999（由 FM 直接发，不依赖小二/sw）。",
             {
                 "type": "object",
                 "properties": {
@@ -1486,8 +1706,7 @@ class ToolRegistry:
                             "library_continue_previous", "library_stop", "library_recall_recent",
                             "contest_search", "contest_pick", "contest_send", "contest_today",
                             "live_contest_text", "live_contest_rank", "ai_contest_text", "ai_contest_publish",
-                            "ai_contest_leaderboard_image", "contest_chart_image", "rank_table_image",
-                            "competition_scores", "competition_summary", "competition_score_image", "score_analysis",
+                            "competition_scores", "competition_summary", "score_analysis",
                         ],
                     },
                     "query": {"type": "string"},
@@ -1508,7 +1727,7 @@ class ToolRegistry:
                     "mode": {"type": "string", "enum": ["rank", "trend"]},
                     "scope": {"type": "string", "enum": ["all", "contest", "typing"]},
                     "count": {"type": "integer", "description": "撤回最近发文的条数，默认 5。"},
-                    "days": {"type": "integer"},
+                    "days": {"type": "integer", "description": "成绩曲线天数：省略或 0=全部历史，N=近 N 天。"},
                     "user": {"type": "string"},
                     "limit": {"type": "integer"},
                 },
@@ -1516,13 +1735,133 @@ class ToolRegistry:
             },
             _typing_domain,
         )
+        def _typing_query(a: dict, ctx: dict) -> dict:
+            """自然语言查榜/曲线：模型只抽意图，这里校验后服务端出图。"""
+            command = validate_typing_query_intent(
+                a, str(ctx.get("user_text") or ""), ctx.get("mention_ids") or ())
+            if command.get("needs_clarification"):
+                return command
+            act = command["action"]
+            qctx = {**ctx, "typing_quick": True}
+
+            def one(args, label=""):
+                result = _typing_domain(args, qctx)
+                if result.get("disabled"):
+                    return {"ok": False, "disabled": True,
+                            "message": result.get("message") or result.get("error") or "当前会话未开启此功能。",
+                            "instruction": "把 message 告诉用户，不要重试。"}
+                if result.get("ambiguous"):
+                    return {"ok": False, "needs_clarification": True,
+                            "question": result.get("message") or "这个名字匹配到多个选手，请 @ 他或用 QQ 号查。",
+                            "instruction": "把 question 原样问用户，不要猜是哪个。"}
+                if result.get("not_found"):
+                    return {"ok": False, "not_found": True,
+                            "message": label or "没查到成绩记录。",
+                            "instruction": "把 message 告诉用户，不要换人重试。"}
+                if not result.get("ok"):
+                    return {"ok": False, "error": "图表发送失败",
+                            "instruction": "告诉用户发送失败请稍后再试，不要自己编排名或成绩。"}
+                return {"ok": True, "sent": True,
+                        "instruction": "图已由服务端发出。简短确认即可，不要复述或编造图里的排名/成绩。"}
+
+            if act == "double_ranks":
+                results = [one({"action": "rank_table_image", "query": q, "live": True}, title)
+                           for q, title in (("HB", "虎杯"), ("100000", "锦标赛"))]
+                sent = sum(1 for r in results if r.get("sent"))
+                if sent == 2:
+                    return results[0]
+                failed = [t for t, r in zip(("虎杯", "锦标赛"), results) if not r.get("sent")]
+                return {"ok": sent > 0, "sent": sent,
+                        "message": f"{'、'.join(failed)}排行榜发送失败。",
+                        "instruction": "把 message 告诉用户，不要自己编排名。"}
+            if act == "all_ranks":
+                boards = [(key, "", title) for key, title in _CONTESTS] + [
+                    ("999", gid, names[0] + "群赛文") for gid, names in _GROUP_NAMES.items()]
+                sent, failed = 0, []
+                for key, gid, title in boards:
+                    args = {"action": "rank_table_image", "query": key, "limit": 50}
+                    if gid:
+                        args["rank_group_id"] = gid
+                    result = _typing_domain(args, qctx)
+                    if result.get("disabled"):
+                        return {"ok": False, "disabled": True,
+                                "message": result.get("message") or "当前会话未开启此功能。",
+                                "instruction": "把 message 告诉用户，不要重试。"}
+                    if result.get("ok"):
+                        sent += 1
+                    else:
+                        failed.append(title)
+                return {"ok": sent > 0, "sent": sent, "failed": failed,
+                        "instruction": "图已由服务端发出；有失败就如实说哪几张失败，不要编造排名。"}
+            if act == "contest_chart_image":
+                args = dict(command)
+                mention = str(args.pop("mention_user_id", "") or "")
+                if mention and not args.get("user"):
+                    args["user"] = mention
+                titles = {"555": "555", "HB": "虎杯", "100000": "锦标赛",
+                          "99999": "极速杯", "100004": "极速联赛", "999": "群赛文", "all": ""}
+                range_text = f"近{args['days']}天" if args.get("days") else "全部历史"
+                title = titles.get(str(args.get("query")), "")
+                if args.pop("self", False):
+                    args["user"] = (str(ctx.get("sender_name") or ctx.get("sender_id") or "")
+                                    if args.get("query") in ("HB", "100000", "99999", "100004")
+                                    else str(ctx.get("sender_id") or ""))
+                    label = f"没查到你的{title}{range_text}成绩记录。"
+                else:
+                    who = str(args.get("user") or "")
+                    label = f"没查到{'QQ ' + who if who.isdecimal() else '「' + who + '」'}的{title}{range_text}成绩记录。"
+                return one(args, label)
+            return one(command)
+
+        self.register(
+            "typing_query",
+            "自然语言查打字排行榜/成绩曲线时必须用这个工具，不要用 typing_domain 查榜画图，"
+            "也不要自己报排名或成绩。你只抽结构化意图：kind=rank 查单个赛事榜、chart 查成绩曲线、"
+            "double_rank 虎杯+锦标赛双榜、all_ranks 全部榜、group_rank 群榜；"
+            "contest 只能填 tiger/championship/speed/speed_league/ai555/group/all；"
+            "chart 时 person_type=self 本人、name 别人（person_name 原样抄用户说的名字）、"
+            "mention 用户 @ 了对方；days 省略或 0=全部历史，N=近 N 天，用户没说天数就省略、不要追问天数。"
+            "赛事、人、天数只要有一项用户没说清或你拿不准，先问用户，不要猜着填。"
+            "工具返回 needs_clarification 时把 question 原样问用户；图由服务端出，你只简短确认。",
+            {
+                "type": "object",
+                "properties": {
+                    "kind": {"type": "string",
+                             "enum": ["rank", "chart", "double_rank", "all_ranks", "group_rank"]},
+                    "contest": {"type": "string",
+                                "enum": ["tiger", "championship", "speed", "speed_league",
+                                         "ai555", "group", "all"]},
+                    "person_type": {"type": "string", "enum": ["self", "name", "mention"]},
+                    "person_name": {"type": "string", "description": "person_type=name 时原样抄用户说的名字"},
+                    "group_name": {"type": "string", "description": "group_rank 时的群名；本群填 current。跨群仅支持：梦幻打字阁、五笔修炼基地、帝隆、仓颉之友、092五笔、小鹤进修班"},
+                    "days": {"type": "integer", "description": "0 或省略=全部历史，N=近 N 天"},
+                    "metric": {"type": "string", "enum": ["speed", "accuracy", "keystrokes"]},
+                },
+                "required": ["kind"],
+                "additionalProperties": False,
+            },
+            _typing_query,
+        )
         def _ai_draw(a, _c):
             """生图：按后台选择的主/备用通道调用，失败自动切备用。"""
             import json as _json
             from pathlib import Path as _P
             prompt = str(a.get("prompt") or "")
+            # FM 本人出镜的图（私聊自拍等）统一穿当日穿搭，与空间/B站同一套
+            if any(k in prompt for k in ("FM", "猫娘", "自拍", "selfie", "catgirl", "cat girl")) \
+                    and "wearing" not in prompt.lower():
+                try:
+                    import json as _oj
+                    import time as _ot
+                    _today = _ot.strftime("%Y-%m-%d", _ot.gmtime(_ot.time() + 8 * 3600))
+                    _saved = _oj.loads(_P("/opt/fm-agy-bridge/qzone/daily_outfit.json")
+                                       .read_text(encoding="utf-8", errors="ignore"))
+                    if str(_saved.get("date") or "") == _today and _saved.get("outfit"):
+                        prompt += f", wearing {_saved['outfit']} (her fixed outfit today, keep it exactly)"
+                except Exception:
+                    pass
             def _sel(name):
-                for d in ("/opt/fm-admin/data", "/opt/fm-cosmobot/runtime"):
+                for d in ("/opt/fm-admin/data", "/opt/fmbot/legacy-runtime"):
                     f = _P(d) / name
                     try:
                         if f.exists() and f.read_text(encoding="utf-8", errors="ignore").strip():
@@ -1533,7 +1872,7 @@ class ToolRegistry:
             providers = {}
             try:
                 import tomllib as _tomllib
-                raw = _tomllib.loads(_P("/opt/fm-cosmobot/runtime/config.toml").read_text(encoding="utf-8", errors="ignore"))
+                raw = _tomllib.loads(_P("/opt/fmbot/legacy-runtime/config.toml").read_text(encoding="utf-8", errors="ignore"))
                 providers = dict(((raw.get("llm") or {}).get("image_provider") or {}))
             except Exception:
                 providers = {}

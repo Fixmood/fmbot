@@ -1,0 +1,10 @@
+id: repeat-follow
+name: 跟风复读
+version: 1.0.0
+api_version: 1
+author: FM
+description: 群里连续相同消息第5条复读一次，主人自然说法开关本群复读，纯规则不走模型。
+config:
+  bot_name: fm
+  threshold: 5
+  max_len: 40

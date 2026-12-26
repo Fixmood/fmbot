@@ -1,0 +1,11 @@
+id: saved-image
+name: 存图
+version: 1.0.0
+api_version: 1
+author: FM
+description: 彼方格式存图/取图，纯规则不走模型。命名存图、关键词.jpg 取图、按群开关。
+config:
+  bot_name: fm
+  max_keyword_len: 30
+  max_fetch: 10
+  max_save_per_command: 4

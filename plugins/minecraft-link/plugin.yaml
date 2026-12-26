@@ -1,0 +1,8 @@
+id: minecraft-link
+name: Minecraft 联动
+version: 1.0.0
+api_version: 1
+author: FM
+description: 主人 QQ 私聊指挥 FM 在 Minecraft 里干活、问她游戏日常；只认主人私聊的明确游戏指令。
+config:
+  bridge_url: http://127.0.0.1:18765

@@ -1,0 +1,9 @@
+id: qzone
+name: QQ空间说说与互动
+version: 1.0.0
+api_version: 1
+author: FM
+description: 每天四个生活时段自动发带配图说说（硬上限4条/每时段1条/同主题防重/不确定不重试），每10分钟轮询评论点赞增量并互动回复。
+config:
+  persona_label: 一个20岁左右女生
+  image_url_base: ""

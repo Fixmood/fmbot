@@ -123,7 +123,11 @@ class LLMRouter:
         agy_model = agy_override or ("gemini-4-hydrogen-low" if tier == "fast" else "gemini-4-hydrogen-medium")
         codex_model = (getattr(self.cfg, "codex_model", "") or "").strip() or BotConfig.codex_model
         if tier == "fast":
-            agy_model = (self.cfg.agy_fast_model or "").strip() or agy_model
+            fast_override = (self.cfg.agy_fast_model or "").strip()
+            if fast_override:
+                agy_model = fast_override
+            elif agy_model.endswith("-medium"):
+                agy_model = agy_model[:-len("-medium")] + "-low"
             codex_model = (self.cfg.codex_fast_model or "").strip() or codex_model
             ds_model = (self.cfg.deepseek_fast_model or "").strip() or ds_model
         chain_map = {
