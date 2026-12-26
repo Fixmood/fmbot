@@ -2285,7 +2285,7 @@ def test_ai_draw_python310_loader_b64_send_proactive_light_and_qzone_throttle(tm
     from fmbot.react import SYSTEM_BASE
     assert "禁止动用重量级 `code_exec`" in SYSTEM_BASE
     monkeypatch.setattr(tools_mod, "load_image_providers", lambda *a, **k: merged)
-    card_txt = capability_card_block("/opt/fmbot/plugins", ttl=0.0)
+    card_txt = capability_card_block(str(Path(__file__).resolve().parents[1] / "plugins"), ttl=0.0)
     assert "生图通道" in card_txt and "gemini-3.1-flash-image" in card_txt
     assert sent_calls == [("image", "ai_draw.png", "image/png", len(png_bytes))]
 
@@ -2296,7 +2296,8 @@ def test_ai_draw_python310_loader_b64_send_proactive_light_and_qzone_throttle(tm
     assert rooms == [("qq_group_776227233", "776227233", "3471095459")]
 
     # 4. QZone plugin throttles polling to 30m and max 3 details per poll
-    spec = importlib.util.spec_from_file_location("qz_mod_chk", "/opt/fmbot/plugins/qzone/main.py")
+    qz_main = Path(__file__).resolve().parents[1] / "plugins" / "qzone" / "main.py"
+    spec = importlib.util.spec_from_file_location("qz_mod_chk", str(qz_main))
     qz_mod = importlib.util.module_from_spec(spec)
     sys.modules["qz_mod_chk"] = qz_mod
     spec.loader.exec_module(qz_mod)
