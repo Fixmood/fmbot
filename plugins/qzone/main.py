@@ -65,7 +65,9 @@ DEFAULT_CONFIG = {
 }
 
 AUTO_DAILY_HARD_LIMIT = 4
-INTERACT_POLL_SEC = 600
+INTERACT_POLL_SEC = 1800
+INTERACT_MAX_DETAIL_PER_POLL = 3
+INTERACT_DETAIL_AGE_SEC = 3 * 86400
 INTERACT_MAX_REPLY_DAY = 10
 INTERACT_MAX_REPLY_PERSON_DAY = 3
 INTERACT_MAX_LIKEBACK_DAY = 10
@@ -1045,7 +1047,9 @@ class QZonePlugin:
                 err = str((res or {}).get("message") or (res or {}).get("wording") or "msg_list failed")
                 fails = int(st.get("fail_count") or 0) + 1
                 st["fail_count"] = fails
-                st["fail_until"] = now + min(7200, 600 * (2 ** min(fails - 1, 3)))
+                _err_low = err.lower()
+                _hit_guard = any(m in err or m in _err_low for m in _LOGIN_MARKERS) or "rate-limit" in _err_low or "-10000" in err
+                st["fail_until"] = now + (3600 if _hit_guard else min(7200, 1800 * (2 ** min(fails - 1, 2))))
                 st["last_error"] = err[:200]
                 st["last_poll_at"] = now
                 self._save_qzone_interact_state(st)
@@ -1060,24 +1064,37 @@ class QZonePlugin:
             if st.get("detail_unsupported"):
                 return self._qzone_count_mode(st, posts, baseline, self_uin, now, stats)
             writes = 0
+            detail_calls = 0
             for post in posts:
                 tid = str(post.get("tid") or "")
                 if not tid or post.get("is_private"):
                     continue
                 ptime = float(post.get("time") or 0)
+                if ptime and now - ptime > INTERACT_DETAIL_AGE_SEC:
+                    continue
+                if detail_calls >= INTERACT_MAX_DETAIL_PER_POLL:
+                    break
+                if detail_calls > 0:
+                    time.sleep(2)
+                detail_calls += 1
                 old_post = bool(ptime and now - ptime > INTERACT_POST_AGE_SEC)
                 dres = self._gateway("get_qzone_msg_detail",
                                       {"tid": tid, "pos": 0, "num": 20}, timeout_s=22.0)
                 if not dres or dres.get("status") != "ok":
                     stats["detail_fail"] += 1
+                    err = str((dres or {}).get("message") or (dres or {}).get("wording") or "detail failed")
                     if stats["detail_fail"] == 1:
-                        err = str((dres or {}).get("message") or (dres or {}).get("wording") or "detail failed")
                         print(f"[qzone-interact] get_qzone_msg_detail failed: {err[:160]}", flush=True)
                         st["detail_error"] = err[:200]
                         if "unknown action" in err:
                             st["detail_unsupported"] = True
                             self._save_qzone_interact_state(st)
                             return self._qzone_count_mode(st, posts, baseline, self_uin, now, stats)
+                    _dlow = err.lower()
+                    if any(m in err or m in _dlow for m in _LOGIN_MARKERS) or "rate-limit" in _dlow or "-10000" in err:
+                        st["fail_until"] = now + 3600
+                        st["last_error"] = err[:200]
+                        break
                     continue
                 stats["detail_ok"] += 1
                 if baseline and stats["detail_ok"] == 1:

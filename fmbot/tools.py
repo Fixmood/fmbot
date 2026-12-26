@@ -130,6 +130,81 @@ def _compress_search_result(name: str, arguments: dict, res: dict) -> dict:
         return res
 
 
+def _parse_toml_image_providers(text: str) -> dict[str, dict]:
+    """Parse [llm.image_provider.<Name>] sections without requiring Python 3.11+ tomllib."""
+    try:
+        import tomllib as _tomllib
+        raw = _tomllib.loads(text)
+        return dict(((raw.get("llm") or {}).get("image_provider") or {}))
+    except ImportError:
+        pass
+    try:
+        import tomli as _tomli
+        raw = _tomli.loads(text)
+        return dict(((raw.get("llm") or {}).get("image_provider") or {}))
+    except ImportError:
+        pass
+    providers: dict[str, dict] = {}
+    cur: str | None = None
+    for line in (text or "").splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        m = re.match(r"^\[llm\.image_provider\.([^\]]+)\]$", s)
+        if m:
+            cur = m.group(1).strip().strip('"').strip("'")
+            providers[cur] = {}
+            continue
+        if s.startswith("["):
+            cur = None
+            continue
+        if cur is not None and "=" in s:
+            k, v = s.split("=", 1)
+            k = k.strip()
+            v = v.strip()
+            if v.startswith('"') and v.endswith('"') and len(v) >= 2:
+                val: object = v[1:-1]
+            elif v.startswith("'") and v.endswith("'") and len(v) >= 2:
+                val = v[1:-1]
+            elif v.lower() in ("true", "false"):
+                val = (v.lower() == "true")
+            else:
+                try:
+                    val = int(v)
+                except ValueError:
+                    try:
+                        val = float(v)
+                    except ValueError:
+                        val = v
+            providers[cur][k] = val
+    return providers
+
+
+def load_image_providers(
+    config_path: str = "/opt/fmbot/legacy-runtime/config.toml",
+    override_path: str = "/opt/fm-admin/data/image-providers-override.json",
+) -> dict[str, dict]:
+    """Load image providers from config.toml (Py3.10-safe) merged with admin overrides."""
+    providers: dict[str, dict] = {}
+    try:
+        cfg_p = Path(config_path)
+        if cfg_p.is_file():
+            providers = _parse_toml_image_providers(cfg_p.read_text(encoding="utf-8", errors="ignore"))
+    except Exception:
+        providers = {}
+    try:
+        ov_p = Path(override_path)
+        if ov_p.is_file():
+            ov = json.loads(ov_p.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(ov, dict):
+                for k, v in ov.items():
+                    if isinstance(v, dict):
+                        providers[k] = {**(providers.get(k) or {}), **v}
+    except Exception:
+        pass
+    return providers
+
+
 class ToolRegistry:
     def __init__(
         self,
@@ -1842,9 +1917,16 @@ class ToolRegistry:
             },
             _typing_query,
         )
-        def _ai_draw(a, _c):
-            """生图：按后台选择的主/备用通道调用，失败自动切备用。"""
-            import json as _json
+        def _sniff_img_fmt(raw_bytes: bytes) -> tuple[str, str]:
+            if raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+                return "png", "image/png"
+            if raw_bytes.startswith(b"RIFF") and raw_bytes[8:12] == b"WEBP":
+                return "webp", "image/webp"
+            return "jpg", "image/jpeg"
+
+        def _ai_draw(a, ctx):
+            """生图：Py3.10 安全解析全部通道，Gemini 主力 + 多级接力；支持 b64_json/url 直发防截断。"""
+            import base64 as _b64
             from pathlib import Path as _P
             prompt = str(a.get("prompt") or "")
             # FM 本人出镜的图（私聊自拍等）统一穿当日穿搭，与空间/B站同一套
@@ -1869,23 +1951,9 @@ class ToolRegistry:
                     except Exception:
                         pass
                 return ""
-            providers = {}
-            try:
-                import tomllib as _tomllib
-                raw = _tomllib.loads(_P("/opt/fmbot/legacy-runtime/config.toml").read_text(encoding="utf-8", errors="ignore"))
-                providers = dict(((raw.get("llm") or {}).get("image_provider") or {}))
-            except Exception:
-                providers = {}
-            try:
-                ov = _json.loads(_P("/opt/fm-admin/data/image-providers-override.json").read_text(encoding="utf-8"))
-                if isinstance(ov, dict):
-                    for k, v in ov.items():
-                        if isinstance(v, dict):
-                            providers[k] = {**(providers.get(k) or {}), **v}
-            except Exception:
-                pass
-            order = []
-            for name in (_sel("image-model-selection"), _sel("image-fallback-selection"), "Codex"):
+            providers = load_image_providers()
+            order: list[str] = []
+            for name in (_sel("image-model-selection"), _sel("image-fallback-selection"), "Gemini", "BCF", "WeiLai", "Codex", *providers.keys()):
                 if name and name not in order:
                     order.append(name)
             errors = []
@@ -1894,22 +1962,65 @@ class ToolRegistry:
                 base = str(prof.get("base_url") or "").rstrip("/")
                 model = str(prof.get("model") or "")
                 key = str(prof.get("api_key") or "")
-                if name == "Codex" or not base:
+                if name == "Codex" and not base:
                     base = self.cfg.codex_url.rstrip("/") + "/v1"
                     model = model or "fm-codex-image"
                     key = key or self.vault.codex_api_key
+                if not base:
+                    continue
                 url = base + ("/images/generations" if base.endswith("/v1") else "/v1/images/generations")
                 try:
                     res = _http_json(url, {"model": model, "prompt": prompt, "n": 1, "size": "1024x1024"},
-                                     headers={"Authorization": f"Bearer {key}"} if key else None, timeout_s=65.0)
+                                     headers={"Authorization": f"Bearer {key}"} if key else None, timeout_s=45.0)
                 except Exception as exc:
                     errors.append(f"{name}: {exc}")
                     continue
-                if isinstance(res, dict) and (res.get("data") or res.get("url")):
-                    res["_provider"] = name
+                if not isinstance(res, dict):
+                    errors.append(f"{name}: {str(res)[:200]}")
+                    continue
+                data0 = (res.get("data") or [{}])[0] if isinstance(res.get("data"), list) and res.get("data") else {}
+                b64_data = str(data0.get("b64_json") or "").strip() if isinstance(data0, dict) else ""
+                img_url = str((data0.get("url") if isinstance(data0, dict) else "") or res.get("url") or "").strip()
+                if b64_data:
+                    try:
+                        raw_bytes = _b64.b64decode(b64_data)
+                    except Exception as exc:
+                        errors.append(f"{name}: invalid b64 ({exc})")
+                        continue
+                    ext, mime = _sniff_img_fmt(raw_bytes)
+                    sent = self._send_media_to_ctx(ctx, "image", raw_bytes, filename=f"ai_draw.{ext}", mime=mime)
+                    out = {
+                        "ok": True,
+                        "provider": name,
+                        "model": model,
+                        "sent": sent,
+                        "bytes": len(raw_bytes),
+                        "note": "图片已直接发进当前聊天，请自然附一句简短说明，不要输出 base64 或重复发图。",
+                    }
                     if errors:
-                        res["_fallback_from"] = errors
-                    return res
+                        out["_fallback_from"] = errors
+                    return out
+                if img_url:
+                    sent = None
+                    raw_len = 0
+                    try:
+                        req_i = Request(img_url, headers={"User-Agent": "fmbot/1.0"})
+                        with urlopen(req_i, timeout=20.0) as ri:
+                            raw_bytes = ri.read()
+                        if raw_bytes:
+                            raw_len = len(raw_bytes)
+                            ext, mime = _sniff_img_fmt(raw_bytes)
+                            sent = self._send_media_to_ctx(ctx, "image", raw_bytes, filename=f"ai_draw.{ext}", mime=mime)
+                    except Exception:
+                        sent = None
+                    out = {"ok": True, "provider": name, "model": model, "url": img_url}
+                    if sent:
+                        out["sent"] = sent
+                        out["bytes"] = raw_len
+                        out["note"] = "图片已直接发进当前聊天，请自然附一句简短说明，不要重复贴长链接。"
+                    if errors:
+                        out["_fallback_from"] = errors
+                    return out
                 errors.append(f"{name}: {str(res)[:200]}")
             return {"ok": False, "error": "生图通道全部失败：" + "；".join(errors)}
 

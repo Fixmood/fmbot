@@ -127,6 +127,8 @@ class ChatBackground:
 
     def _proactive_rooms(self, scopes: list[str]):
         for scope in scopes:
+            if scope.endswith("#light"):
+                continue
             if scope.startswith("qq:group:"):
                 chat = scope.removeprefix("qq:group:")
                 yield f"qq_group_{chat}", chat, str(self.cfg.bot_qq or "fm")
@@ -188,7 +190,7 @@ class ChatBackground:
                     f"{mood} 只参考以下真实活动背景，没有记录时不编造。\n{activity}"
                 )},
                 {"role": "user", "content": payload},
-            ], tools=None, tier="fast", timeout_s=8.0)
+            ], tools=None, tier="fast", timeout_s=15.0)
             line = str(reply.get("content") or "").strip()
             if (not reply.get("ok") or reply.get("tool_calls") or not line or len(line) > 120
                     or len(line.splitlines()) != 1 or line.upper().rstrip("。.!！") == "PASS"

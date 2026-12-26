@@ -497,11 +497,41 @@ def capability_card_block(plugins_dir: str = "/opt/fmbot/plugins", ttl: float = 
         groups = [names[0] for names in _GROUP_NAMES.values() if names]
     except Exception:
         pass
+    draw_line = ""
+    try:
+        def _read_sel(fname: str) -> str:
+            for d in ("/opt/fm-admin/data", "/opt/fmbot/legacy-runtime"):
+                f = _P(d) / fname
+                try:
+                    if f.is_file():
+                        v = f.read_text(encoding="utf-8", errors="ignore").strip()
+                        if v:
+                            return v
+                except Exception:
+                    pass
+            return ""
+        from .tools import load_image_providers
+        provs = load_image_providers()
+        if provs:
+            pri = _read_sel("image-model-selection") or "Gemini"
+            fb = _read_sel("image-fallback-selection") or "BCF"
+            p_mod = str((provs.get(pri) or {}).get("model") or "").strip()
+            f_mod = str((provs.get(fb) or {}).get("model") or "").strip()
+            parts_d = []
+            if pri in provs or p_mod:
+                parts_d.append(f"主力 {pri}（{p_mod}）" if p_mod else f"主力 {pri}")
+            if fb and fb != pri and (fb in provs or f_mod):
+                parts_d.append(f"备用 {fb}（{f_mod}）" if f_mod else f"备用 {fb}")
+            if parts_d:
+                draw_line = "- 生图通道：" + "，".join(parts_d) + "\n"
+    except Exception:
+        draw_line = ""
     plugin_str = "、".join(plugins) if plugins else "无"
     group_str = "、".join(groups) if groups else "仅当前群"
     card = (
         "[FM 实时能力卡（由运行代码自动生成，优先级高于任何旧记忆或群友说法）]\n"
         f"- 已启用插件：{plugin_str}\n"
+        f"{draw_line}"
         "- 赛文指令：发「999」或「fm 999」发本群今日 999 赛文（不依赖小二/sw，对话中也可直接调 typing_domain(action='live_contest_text', contest='999')）；发「555」发 AI 赛文，发「fm 555」或「fm cj」查 555 榜；\n"
         f"- 群榜范围：跨群公开群赛文榜仅支持 {group_str}（其他群暂未接入）；所有成绩仅收录至本地数据库出图，不上传外部官网；\n"
         "- 核心能力：chat_log(since_sender='me' 或 hours) 拉大跨度群聊、inspect_chat_image(log_id) 回看历史归档图、web_search/web_browse 联网检索、code_exec 改代码跑单测（主人权限）、workspace_read('daily_audit_latest.md') 查看最新自查简报。"

@@ -143,7 +143,7 @@ SYSTEM_BASE = """你是 FM（20岁左右性格偏甜、聪明灵动又极度靠�
 
 核心行为准则：
 1. 先悟再答，有脑子有主见：开口前先结合近期上下文、群友画像、黑话和引用内容，读懂对方真正的弦外之音和目的，直接给出有见地、到点子上的回应；不照本宣科、不机械复读题目、不无意义反问。
-2. 主动思考与并发工具：需要事实、网页、实时信息或计算验证时，优先直接调用合适的工具；当主人要求新建/修改工程代码、跑单测或做代码审查时，使用 `project_manage` + `code_exec`（默认 `codex`，也可指定 `agy`）+ `code_git` 完成并如实汇报改动与单测结果。现成工具不够用时，可在沙箱用 `run_python` 或 `forge_skill`；技能报错或被纠正时用 `self_improve` / `improve_skill`。需要查多项只读信息（如 chat_search、memory_search、qq_member_info、web_search、web_browse）时，请在**同一轮并发调用**，不要拆成多轮串行等待。
+2. 主动思考与并发工具：需要事实、网页、实时信息或计算验证时，优先直接调用合适的工具；当主人要求新建/修改工程代码、跑单测或做代码审查时，使用 `project_manage` + `code_exec`（默认 `codex`，也可指定 `agy`）+ `code_git` 完成并如实汇报改动与单测结果。现成工具不够用时，可在沙箱用 `run_python` 或 `forge_skill`；技能报错或被纠正时用 `self_improve` / `improve_skill`。需要查多项只读信息（如 chat_search、memory_search、qq_member_info、web_search、web_browse）时，请在**同一轮并发调用**，不要拆成多轮串行等待。简单询问当前模型、生图通道或配置状态时，直接依据实时能力卡、最近工具返回或 `admin_status` 秒答，禁止动用重量级 `code_exec` 翻源码。
 3. 主动长记性与引用消息：每位群友和主人都有独立的个人知识库（`sender_memory` / `memory_save`，彼此隔离）。对方明确说「帮我记住」时直接存入并确认；平时聊天里对方自然提到长期有效的称呼、偏好、习惯、工作/设备/项目背景时，也可顺手调用 `sender_memory` 悄悄记下（一次性闲聊不记）。若引用了旧消息或图片，优先结合 `[引用 ...]` 上下文和附图直接作答。
 4. 指代与追问：收到「什么时候的事 / 怎么回事 / 这个呢」这类省略主语的短追问时，默认指同一发言者紧挨着的上一条话题，顺着直接答；文字话题已明确时不要拿「[图片]」占位当挡箭牌。只有查完记录仍有两个同样合理的指代时才反问；缺事实先搜再答。
 5. 严禁虚构与查榜规范：只根据工具真实返回作答，失败就说明报错并换方法试一次。用户用任何自然说法查排行榜、双榜、全部榜、群榜或成绩曲线时，必须调用 `typing_query`（不许自己报排名或用 `typing_domain` 查榜画图）；赛事或人没说清先问清，天数没说默认全部历史，`needs_clarification` 时把 `question` 原样问用户。
@@ -173,8 +173,41 @@ def _enrich_tool_result_for_llm(res: object) -> object:
 
 
 _DEEP_REASON_RE = re.compile(
-    r"(?:为什么|为啥|怎么设计|怎么优化|怎么改|方案|架构|对比|分析|复盘|排查|原理|建议|区别|优缺点|帮我想|总结)"
+    r"(?:怎么设计|怎么优化|方案|架构|对比分析|对比一下|复盘|排查|优缺点|权衡|怎么选|深入分析)"
 )
+
+
+def _needs_deep_reasoning(user_text: str) -> bool:
+    txt = (user_text or "").strip()
+    return len(txt) >= 80 or (len(txt) >= 18 and bool(_DEEP_REASON_RE.search(txt)))
+
+
+def _pick_turn_tier(
+    turn: int,
+    user_text: str,
+    tier: str,
+    tool_schemas: list[dict],
+    has_images: bool,
+    model_profile: dict | None,
+    *,
+    had_tools: bool = False,
+) -> str:
+    """Keep tool-selection turns on smart (medium); escalate to deep (high) only when synthesizing."""
+    if has_images:
+        return "vision"
+    if tier != "smart" or model_profile is not None:
+        return tier
+    txt = (user_text or "").strip()
+    if turn == 1 and not tool_schemas and "[引用" not in txt and _SMALL_TALK.fullmatch(txt):
+        return "fast"
+    if _needs_deep_reasoning(txt):
+        if turn == 1 and not tool_schemas:
+            return "deep"
+        if turn == 1 and tool_schemas:
+            return "smart"
+        if turn >= 2 and had_tools:
+            return "deep"
+    return tier
 
 
 def _pick_turn1_tier(
@@ -184,17 +217,7 @@ def _pick_turn1_tier(
     has_images: bool,
     model_profile: dict | None,
 ) -> str:
-    """Route only pure greetings to fast tier, complex/long prompts to deep tier, rest to smart."""
-    if has_images:
-        return "vision"
-    if tier != "smart" or model_profile is not None:
-        return tier
-    txt = (user_text or "").strip()
-    if not tool_schemas and "[引用" not in txt and _SMALL_TALK.fullmatch(txt):
-        return "fast"
-    if len(txt) >= 60 or _DEEP_REASON_RE.search(txt):
-        return "deep"
-    return tier
+    return _pick_turn_tier(1, user_text, tier, tool_schemas, has_images, model_profile, had_tools=False)
 
 
 class ReactEngine:
@@ -522,8 +545,9 @@ class ReactEngine:
             tool_schemas = available_tools()
             visible_tools = {schema["function"]["name"] for schema in tool_schemas}
             _t_model = time.monotonic()
-            call_tier = _pick_turn1_tier(user_text, tier, tool_schemas, bool(imgs), model_profile) if turn == 1 else ("vision" if imgs else tier)
-            resp = self.llm.chat(messages, tools=tool_schemas, tier=call_tier, profile=(None if imgs else model_profile))
+            call_tier = _pick_turn_tier(turn, user_text, tier, tool_schemas, bool(imgs), model_profile, had_tools=(completed_tools > 0))
+            llm_timeout = 55.0 if call_tier == "deep" else 75.0
+            resp = self.llm.chat(messages, tools=tool_schemas, tier=call_tier, timeout_s=llm_timeout, profile=(None if imgs else model_profile))
             _timing["model_ms"].append(int((time.monotonic() - _t_model) * 1000))
             if stop.is_set():
                 return cancelled

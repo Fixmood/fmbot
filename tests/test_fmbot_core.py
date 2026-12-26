@@ -2182,7 +2182,11 @@ def test_smart_dialogue_upgrade_routing_profiles_slang_and_life_context(tmp_path
     assert _pick_turn1_tier("在吗", "smart", [], False, None) == "fast"
     assert _pick_turn1_tier("什么意思", "smart", [{"function": {"name": "web_search"}}], False, None) == "smart"
     assert _pick_turn1_tier("[引用 FM] 你好", "smart", [], False, None) == "smart"
-    assert _pick_turn1_tier("帮我分析一下架构对比方案", "smart", [{"function": {"name": "web_search"}}], False, None) == "deep"
+    from fmbot.react import _pick_turn_tier
+    deep_q = "帮我详细对比分析一下这两个系统架构方案到底怎么选以及各自优缺点"
+    assert _pick_turn1_tier(deep_q, "smart", [{"function": {"name": "web_search"}}], False, None) == "smart"
+    assert _pick_turn_tier(1, deep_q, "smart", [], False, None) == "deep"
+    assert _pick_turn_tier(2, deep_q, "smart", [{"function": {"name": "web_search"}}], False, None, had_tools=True) == "deep"
     assert _pick_turn1_tier("看图", "smart", [], True, None) == "vision"
 
     # 3. sender_profiles.json native injection + on-demand life context
@@ -2228,3 +2232,73 @@ def test_smart_dialogue_upgrade_routing_profiles_slang_and_life_context(tmp_path
     eng = ReactEngine(cfg, CredentialVault(), store, default_router, tools)
     sp = eng._build_system_prompt(False, "group", "776227233", "1677972550", "今天赛文好难", False, conv_key="qq_group_776227233", sender_name="Fore")
     assert "先悟再答" in sp and "重度AI与逆向用户" in sp and "赛文" in sp
+
+
+def test_ai_draw_python310_loader_b64_send_proactive_light_and_qzone_throttle(tmp_path: Path, monkeypatch):
+    import base64
+    import importlib.util
+    import sys
+    from fmbot import tools as tools_mod
+    from fmbot.chat_background import ChatBackground
+    from fmbot.config import BotConfig, CredentialVault
+    from fmbot.skill_forge import SkillForge
+    from fmbot.store import StateStore
+    from fmbot.tools import ToolRegistry, _parse_toml_image_providers, load_image_providers
+
+    # 1. Pure-regex fallback works even without tomllib (Python 3.10)
+    toml_sample = (
+        '[llm.image_provider.Gemini]\n'
+        'base_url = "http://172.20.0.1:18788/v1"\n'
+        'api_key = "k-gem"\n'
+        'model = "gemini-3.1-flash-image"\n'
+        'timeout = 180\n'
+        '[llm.image_provider.BCF]\n'
+        'base_url = "https://botcf.com/v1"\n'
+        'api_key = "k-bcf"\n'
+        'model = "gpt-image-2"\n'
+    )
+    parsed = _parse_toml_image_providers(toml_sample)
+    assert parsed["Gemini"]["model"] == "gemini-3.1-flash-image"
+    assert parsed["BCF"]["base_url"] == "https://botcf.com/v1"
+    cfg_f = tmp_path / "cfg.toml"
+    cfg_f.write_text(toml_sample, encoding="utf-8")
+    merged = load_image_providers(str(cfg_f), str(tmp_path / "missing.json"))
+    assert "Gemini" in merged and "BCF" in merged
+
+    # 2. ai_draw sends b64_json bytes directly and does not leak huge base64 to LLM
+    png_bytes = b"\x89PNG\r\n\x1a\n" + b"0" * 32
+    sent_calls = []
+    monkeypatch.setattr(tools_mod, "load_image_providers", lambda *a, **k: merged)
+    monkeypatch.setattr(
+        tools_mod,
+        "_http_json",
+        lambda url, payload, headers=None, timeout_s=45.0: {
+            "data": [{"b64_json": base64.b64encode(png_bytes).decode()}]
+        },
+    )
+    store = StateStore(tmp_path / "fmbot.db")
+    reg = ToolRegistry(BotConfig(), CredentialVault(), store, SkillForge(tmp_path / "sk", tmp_path / "ws"))
+    monkeypatch.setattr(reg, "_send_media_to_ctx", lambda ctx, kind, data, filename="", mime="": sent_calls.append((kind, filename, mime, len(data))) or {"ok": True})
+    res = reg.execute("ai_draw", {"prompt": "cute cat"}, ctx={"is_owner": True})
+    assert res["ok"] is True and res["model"] == "gemini-3.1-flash-image" and res["bytes"] == len(png_bytes) and "b64_json" not in json.dumps(res)
+    from fmbot.admin_awareness import capability_card_block
+    from fmbot.react import SYSTEM_BASE
+    assert "禁止动用重量级 `code_exec`" in SYSTEM_BASE
+    monkeypatch.setattr(tools_mod, "load_image_providers", lambda *a, **k: merged)
+    card_txt = capability_card_block("/opt/fmbot/plugins", ttl=0.0)
+    assert "生图通道" in card_txt and "gemini-3.1-flash-image" in card_txt
+    assert sent_calls == [("image", "ai_draw.png", "image/png", len(png_bytes))]
+
+    # 3. _proactive_rooms skips #light scopes
+    worker = ChatBackground.__new__(ChatBackground)
+    worker.cfg = BotConfig(bot_qq="3471095459")
+    rooms = list(worker._proactive_rooms(["qq:group:12345#light", "qq:group:776227233"]))
+    assert rooms == [("qq_group_776227233", "776227233", "3471095459")]
+
+    # 4. QZone plugin throttles polling to 30m and max 3 details per poll
+    spec = importlib.util.spec_from_file_location("qz_mod_chk", "/opt/fmbot/plugins/qzone/main.py")
+    qz_mod = importlib.util.module_from_spec(spec)
+    sys.modules["qz_mod_chk"] = qz_mod
+    spec.loader.exec_module(qz_mod)
+    assert qz_mod.INTERACT_POLL_SEC == 1800
+    assert qz_mod.INTERACT_MAX_DETAIL_PER_POLL == 3
