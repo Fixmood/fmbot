@@ -115,6 +115,7 @@ type OverviewData = {
   health?: {
     ok?: boolean
     primary_provider?: string
+    active_model?: string
     agy_model?: string
     codex_model?: string
     deepseek_model?: string
@@ -124,6 +125,7 @@ type OverviewData = {
   }
   config?: {
     primary_provider?: string
+    active_model?: string
     agy_model?: string
     codex_model?: string
     onebot_enabled?: boolean
@@ -524,6 +526,7 @@ export function FmbotPage() {
 
   const MODEL_OPTS = [
     { v: 'default', label: '默认（当前设置）' },
+    { v: 'agy:gemini-4-neon-medium:medium', label: 'Gemini 4 Neon · medium' },
     { v: 'agy:gemini-4-hydrogen-medium:medium', label: 'Gemini 4 Hydrogen · medium' },
     { v: 'agy:gemini-4-hydrogen-low:low', label: 'Gemini 4 Hydrogen · low' },
     { v: 'codex:fm-codex:low', label: 'GPT（Codex）· low' },
@@ -757,9 +760,10 @@ export function FmbotPage() {
 
   const provider = h.primary_provider || c.primary_provider || 'agy'
   const activeModelName =
-    provider === 'codex'
+    h.active_model || c.active_model ||
+    (provider === 'codex'
       ? h.codex_model || c.codex_model || 'gpt-6.2-sol'
-      : h.agy_model || c.agy_model || 'gemini-4-hydrogen-medium'
+      : h.agy_model || c.agy_model || 'gemini-4-neon-medium')
   const intervalMin = Math.max(1, Math.round((c.autonomy_interval_sec || 900) / 60))
   const isPlay = tab === 'playground'
 
@@ -1008,6 +1012,15 @@ export function FmbotPage() {
 
           {/* 底部双列等高卡片：自造工具 & 进化经验 */}
           <div className='grid gap-4 lg:grid-cols-2'>
+            {!skills.length && !forgeOpen ? (
+              <button type='button' onClick={() => setForgeOpen(true)}
+                className='flex w-full items-center gap-2 self-start rounded-xl border bg-card px-4 py-3 text-left text-sm hover:bg-muted/40'>
+                <Wrench className='size-4 shrink-0 text-primary' />
+                <span className='font-semibold'>自造工具库（SkillForge · 0）</span>
+                <span className='min-w-0 flex-1 truncate text-xs text-muted-foreground'>暂无自造工具</span>
+                <span className='shrink-0 text-xs text-muted-foreground'>▸ 展开</span>
+              </button>
+            ) : (
             <Card className='flex flex-col'>
               <CardHeader className='flex flex-row items-center justify-between pb-3'>
                 <div>
@@ -1050,7 +1063,17 @@ export function FmbotPage() {
                 ))}
               </CardContent>
             </Card>
+            )}
 
+            {!refs.length && !refsOpen ? (
+              <button type='button' onClick={() => setRefsOpen(true)}
+                className='flex w-full items-center gap-2 self-start rounded-xl border bg-card px-4 py-3 text-left text-sm hover:bg-muted/40'>
+                <Lightbulb className='size-4 shrink-0 text-amber-500' />
+                <span className='font-semibold'>自我改进经验池（Self-Improve · 0）</span>
+                <span className='min-w-0 flex-1 truncate text-xs text-muted-foreground'>暂无经验沉淀，夜间诊断/质检会自动喂入</span>
+                <span className='shrink-0 text-xs text-muted-foreground'>▸ 展开</span>
+              </button>
+            ) : (
             <Card className='flex flex-col'>
               <CardHeader className='pb-3'>
                 <CardTitle className='flex items-center gap-2 text-base'>
@@ -1083,6 +1106,7 @@ export function FmbotPage() {
                 ))}
               </CardContent>
             </Card>
+            )}
           </div>
           {repeatProposals.length > 0 && (
             <Card className='mt-4 border-amber-500/30'>

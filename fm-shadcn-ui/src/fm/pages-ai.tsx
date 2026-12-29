@@ -11,7 +11,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Textarea } from '@/components/ui/textarea'
 import { cn } from '@/lib/utils'
 import { fmGet, fmPost, relTime } from '@/lib/fm-api'
-import { confirmAsk, Empty, ErrorState, PageHeader, PageSkeleton, QQAvatar } from './app'
+import { confirmAsk, Empty, ErrorState, go, PageHeader, PageSkeleton, QQAvatar } from './app'
 
 /* ── 5. 模型切换 ── */
 export function ModelsPage() {
@@ -122,16 +122,16 @@ export function ModelsPage() {
   const fbTier = String(quota?.fallback?.tier || quota?.fallback?.target || '')
   const codexCard = (quota?.account_cards || []).find((c: any) => c.id === 'codex_plus')
   const codex5hBar = (codexCard?.bars || []).find((b: any) => String(b.label || '').includes('5h'))
-  const codexExhausted = Boolean(codex5hBar && Number(codex5hBar.pct) <= 0)
+  const codexExhausted = Boolean(codex5hBar && codex5hBar.pct !== null && codex5hBar.pct !== undefined && Number(codex5hBar.pct) <= 0)
   const gemWeeklyPcts = (quota?.account_cards || [])
     .filter((c: any) => String(c.id || '').startsWith('agy_'))
-    .flatMap((c: any) => (c.bars || []).filter((b: any) => String(b.label || '').includes('周')).map((b: any) => Number(b.pct)))
+    .flatMap((c: any) => (c.bars || []).filter((b: any) => String(b.label || '').includes('周') && b.pct !== null && b.pct !== undefined).map((b: any) => Number(b.pct)))
     .filter((n: number) => Number.isFinite(n))
   const gemWeeklyMin = gemWeeklyPcts.length ? Math.min(...gemWeeklyPcts) : null
   const geminiModels: any[] = families.find((f) => f.id === 'gemini')?.models || []
   const codexModels: any[] = families.find((f) => f.id === 'codex')?.models || []
   const dsModels: any[] = families.find((f) => f.id === 'deepseek')?.models || []
-  const recoverGemini = geminiModels.find((m) => m.active) || geminiModels.find((m) => m.id === 'gemini-4-hydrogen') || geminiModels[0] || { provider: 'agy-acp', id: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen', current_effort: 'medium' }
+  const recoverGemini = geminiModels.find((m) => m.active) || geminiModels.find((m) => m.id === 'gemini-4-neon') || geminiModels[0] || { provider: 'agy-acp', id: 'gemini-4-neon', name: 'Gemini 4 Neon', current_effort: 'medium' }
   const recoverEffort = String(recoverGemini.current_effort || 'medium')
   const recoverCodex = codexModels.find((m) => m.active) || codexModels[0] || { provider: 'fm-codex', id: 'gpt-6.2-sol', name: 'GPT-6.2-Sol', current_effort: 'low', efforts: ['low'] }
   const recoverDs = dsModels.find((m) => m.active) || dsModels[0] || { provider: 'deepseek-flash', id: 'deepseek-flash', name: 'DeepSeek-V4.1-Flash', current_effort: 'low', efforts: ['low'] }
@@ -213,17 +213,6 @@ export function ModelsPage() {
     }
   }
 
-  const onRestartBot = async () => {
-    if (!(await confirmAsk('重启 FM Bot 服务？', '重启后新的 DeepSeek 配置将生效，群消息会短暂离线几秒。', true))) return
-    setBusy('restart')
-    try {
-      await fmPost('/api/v2/deploy/act', { target: 'fmbot', action: 'restart' })
-      setNeedRestart(false)
-      toast.success('已触发重启 FM Bot 服务')
-    } catch (e: any) { toast.error('重启失败：' + e.message) }
-    finally { setBusy('') }
-  }
-
   return (
     <div className='space-y-8'>
       <PageHeader
@@ -293,7 +282,7 @@ export function ModelsPage() {
           <CardHeader className='flex flex-wrap flex-row items-center justify-between gap-3 pb-3'>
             <div>
               <CardTitle className='text-sm font-semibold'>Gemini Pro 双账号池与四级防宕机接力</CardTitle>
-              <CardDescription className='text-xs'>接力顺序：主 Gemini Pro → 备用 Gemini Pro → Codex GPT → DeepSeek</CardDescription>
+              <CardDescription className='text-xs'>接力顺序：主 Gemini Pro → 备用 Gemini Pro → Codex GPT（无订阅，降级保留）→ DeepSeek</CardDescription>
             </div>
             <div className='flex flex-wrap items-center gap-2'>
               {(accs.accounts || []).map((a: any) => {
@@ -364,13 +353,15 @@ export function ModelsPage() {
                 : card.id === 'api_and_search'
                   ? curProvider.startsWith('deepseek')
                   : (curProvider === 'agy-acp' && Boolean(card.is_current))
+            const isDegraded = Boolean(card.degraded)
             return (
             <Card
               key={card.id}
-              onClick={() => onSelectPoolCard(card.id)}
-              title='点击切换到此通道'
+              onClick={isDegraded ? undefined : () => onSelectPoolCard(card.id)}
+              title={isDegraded ? '无订阅，降级展示，不可切换' : '点击切换到此通道'}
               className={cn(
-                'fm-card-elevated cursor-pointer transition hover:border-primary/60',
+                'fm-card-elevated transition',
+                isDegraded ? 'cursor-default opacity-70' : 'cursor-pointer hover:border-primary/60',
                 isCardCurrent && 'border-primary/70 bg-primary/[0.03] ring-1 ring-primary/25'
               )}
             >
@@ -382,6 +373,8 @@ export function ModelsPage() {
                 <div className='flex shrink-0 items-center gap-1'>
                   {isCardCurrent ? (
                     <Badge className='bg-emerald-500 text-white hover:bg-emerald-500 text-[10px] px-1.5 py-0'>当前</Badge>
+                  ) : isDegraded ? (
+                    <Badge variant='outline' className='text-[10px] px-1.5 py-0 text-amber-600 dark:text-amber-400'>无订阅</Badge>
                   ) : (
                     <Badge variant='outline' className='text-[10px] px-1.5 py-0 text-muted-foreground'>点击切换</Badge>
                   )}
@@ -393,18 +386,22 @@ export function ModelsPage() {
                   {(card.bars || []).map((b: any) => {
                     const isDanger = b.status === 'danger'
                     const isWarn = b.status === 'warn'
-                    const barColor = isDanger
-                      ? 'bg-rose-500'
-                      : isWarn
-                        ? 'bg-amber-500'
-                        : 'bg-emerald-500'
-                    const pctWidth = Math.max(0, Math.min(100, Number(b.pct ?? 0)))
+                    // pct 为空 = 未知：空条 + 灰色 + 明说未知，绝不画满格冒充充足
+                    const pctKnown = b.pct !== null && b.pct !== undefined && Number.isFinite(Number(b.pct))
+                    const barColor = !pctKnown
+                      ? 'bg-muted-foreground/40'
+                      : isDanger
+                        ? 'bg-rose-500'
+                        : isWarn
+                          ? 'bg-amber-500'
+                          : 'bg-emerald-500'
+                    const pctWidth = pctKnown ? Math.max(0, Math.min(100, Number(b.pct))) : 0
                     return (
                       <div key={b.label} className={`rounded-md p-1.5 ${isDanger ? 'bg-rose-500/10 ring-1 ring-rose-500/30' : ''}`}>
                         <div className='flex items-baseline justify-between gap-1'>
                           <span className='truncate text-[11px] font-medium text-muted-foreground'>{b.label}</span>
-                          <span className={`font-mono text-xs font-bold ${isDanger ? 'text-rose-500' : isWarn ? 'text-amber-600' : 'text-foreground'}`}>
-                            {b.pct_text}
+                          <span className={`font-mono text-xs font-bold ${!pctKnown ? 'text-muted-foreground' : isDanger ? 'text-rose-500' : isWarn ? 'text-amber-600' : 'text-foreground'}`}>
+                            {b.pct_text || '未知'}
                           </span>
                         </div>
                         <div className='mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-muted'>
@@ -428,8 +425,8 @@ export function ModelsPage() {
         <Card className='border-amber-500/50 bg-amber-500/10'>
           <CardContent className='flex flex-wrap items-center justify-between gap-3 py-3'>
             <span className='text-sm'>配置已写入 <code className='font-mono text-xs'>config.toml</code>，需重启 Bot 后生效。</span>
-            <Button size='sm' variant='destructive' disabled={!!busy} onClick={onRestartBot}>
-              <RotateCcw className='mr-1.5 size-3.5' />立即重启 Bot 生效
+            <Button size='sm' variant='destructive' onClick={() => go('ops')}>
+              <RotateCcw className='mr-1.5 size-3.5' />去运维页重启 Bot 生效
             </Button>
           </CardContent>
         </Card>
@@ -870,7 +867,7 @@ export function HumanlikePage() {
   const [q, setQ] = useState('')
   const [busyScope, setBusyScope] = useState('')
   const [loaded, setLoaded] = useState(false)
-  const [editor, setEditor] = useState<{ title: string; path: string; content: string; loading: boolean; saving: boolean } | null>(null)
+  const [editor, setEditor] = useState<{ title: string; path: string; content: string; loading: boolean; saving: boolean; loadError?: string; fallback: string } | null>(null)
   const [nightly, setNightly] = useState<any>(null)
   useEffect(() => { fmGet('/api/v2/models/apifuli/nightly', 20000).then(setNightly).catch(() => {}) }, [])
   const levelOf = (c: HlChatItem) => scopes.has(c.scope) ? 'full' : scopes.has(c.scope + '#light') ? 'light' : 'off'
@@ -941,17 +938,23 @@ export function HumanlikePage() {
   }
 
   const openEditor = async (title: string, path: string, fallback: string) => {
-    setEditor({ title, path, content: '', loading: true, saving: false })
+    setEditor({ title, path, content: '', loading: true, saving: false, fallback })
     try {
       const r: any = await fmGet('/api/v2/memory/file?path=' + encodeURIComponent(path))
-      setEditor({ title, path, content: r.content || '', loading: false, saving: false })
-    } catch {
-      setEditor({ title, path, content: fallback, loading: false, saving: false })
+      setEditor({ title, path, content: r.content || '', loading: false, saving: false, fallback })
+    } catch (e: any) {
+      // 只有文件确实不存在（404）才用模板新建；其它失败（网络/500/无权限）禁止保存，
+      // 否则会把模板写回覆盖掉原档案。失败时只显示错误 + 重试，编辑区禁用。
+      if (e?.status === 404) {
+        setEditor({ title, path, content: fallback, loading: false, saving: false, fallback })
+      } else {
+        setEditor({ title, path, content: '', loading: false, saving: false, fallback, loadError: e?.message || '读取失败' })
+      }
     }
   }
 
   const saveEditor = async () => {
-    if (!editor || editor.saving) return
+    if (!editor || editor.saving || editor.loading || editor.loadError) return
     setEditor({ ...editor, saving: true })
     try {
       await fmPost('/api/v2/memory/file', { path: editor.path, content: editor.content })
@@ -1073,15 +1076,21 @@ export function HumanlikePage() {
                   : ' · 暂无记忆整理结果'}
               </div>
             )}
-            {editor?.loading ? <Empty>读取文件中…</Empty> : (
+            {editor?.loading ? <Empty>读取文件中…</Empty> : editor?.loadError ? (
+              <div className='space-y-3 rounded-lg border border-destructive/40 bg-destructive/5 p-4 text-sm'>
+                <div className='font-medium text-destructive'>档案读取失败，已禁止保存（防止模板覆盖原文件）</div>
+                <div className='text-xs text-muted-foreground'>{editor.loadError}</div>
+                <Button size='sm' variant='outline' onClick={() => editor && openEditor(editor.title, editor.path, editor.fallback)}>重新读取</Button>
+              </div>
+            ) : (
               <Tabs defaultValue='edit' className='flex flex-1 flex-col overflow-hidden'>
                 <div className='flex items-center justify-between gap-2 pb-2'>
                   <TabsList>
                     <TabsTrigger value='edit'>源码编辑</TabsTrigger>
                     <TabsTrigger value='preview'>排版预览</TabsTrigger>
                   </TabsList>
-                  <Button size='sm' disabled={editor?.saving} onClick={saveEditor}>
-                    <Save className='mr-1.5 size-3.5' />{editor?.saving ? '保存中…' : '保存'}
+                  <Button size='sm' disabled={editor?.saving || !!editor?.loadError} onClick={saveEditor}>
+                    <Save className='mr-1.5 size-3.5' />{editor?.saving ? '保存中…' : editor?.loadError ? '读取失败，禁止保存' : '保存'}
                   </Button>
                 </div>
                 <TabsContent value='edit' className='flex-1'>
@@ -1137,18 +1146,32 @@ export function PluginsPage() {
   const [activeModel, setActiveModel] = useState('')
   const [loaded, setLoaded] = useState(false)
   const [busyKey, setBusyKey] = useState('')
+  const [bridgeOnline, setBridgeOnline] = useState<boolean | null>(null)
+  const [bridgeError, setBridgeError] = useState('')
+  const [fmPlugins, setFmPlugins] = useState<any>(null)
 
   const loadData = () => {
     fmGet('/api/v2/plugins').then((r) => {
-      const p = r?.plugins || {}
-      const init: Record<string, any> = {}
-      PLUGIN_ITEMS.forEach((it) => { init[it.key] = it.defaultFalse ? !!p[it.key] : p[it.key] !== false })
-      setCfg(init)
-      setStats(r?.stats || {})
+      const online = !!r?.ok
+      setBridgeOnline(online)
+      setBridgeError(online ? '' : String(r?.error || '桥不可达'))
+      setFmPlugins(r?.fm_plugins || null)
+      if (online) {
+        const p = r?.plugins || {}
+        const init: Record<string, any> = {}
+        PLUGIN_ITEMS.forEach((it) => { init[it.key] = it.defaultFalse ? !!p[it.key] : p[it.key] !== false })
+        setCfg(init)
+        setStats(r?.stats || {})
+        setActiveModel(r?.active_model || '')
+      } else {
+        // 桥离线：状态未知，不拿默认值装全开
+        setCfg({})
+        setStats({})
+        setActiveModel('')
+      }
       setTraces(Array.isArray(r?.traces) ? r.traces : [])
-      setActiveModel(r?.active_model || '')
       setLoaded(true)
-    }).catch((e: any) => { setLoaded(true); toast.error('策略加载失败：' + e.message) })
+    }).catch((e: any) => { setLoaded(true); setBridgeOnline(false); setBridgeError(e.message); toast.error('策略加载失败：' + e.message) })
   }
 
   useEffect(() => {
@@ -1206,15 +1229,75 @@ export function PluginsPage() {
     <div className='space-y-8'>
       <PageHeader
         title='插件开关'
-        desc={`热加载即时生效（≤1 秒）· 生效通道：Antigravity 订阅桥接（${activeModel || '在线'}）`}
+        desc={bridgeOnline
+          ? `桥策略开关热加载即时生效（≤1 秒）· 生效通道：Antigravity 订阅桥接（${activeModel || '模型未知'}）· 触发计数为桥进程内存计数，桥重启后清零`
+          : '桥策略开关：桥离线，开关状态未知（不显示假状态）；下方 FM 插件为真实启用状态'}
         actions={
           <>
-            <Badge variant='secondary' className='font-mono'>已开启 {enabledCount} / {PLUGIN_ITEMS.length}</Badge>
-            <Button variant='outline' size='sm' disabled={!!busyKey} onClick={() => preset('eco')}>极简省流</Button>
-            <Button size='sm' disabled={!!busyKey} onClick={() => preset('all')}>全功能增强</Button>
+            {bridgeOnline
+              ? <Badge variant='secondary' className='font-mono'>桥策略已开启 {enabledCount} / {PLUGIN_ITEMS.length}</Badge>
+              : <Badge variant='destructive' className='font-mono'>桥离线</Badge>}
+            <Button variant='outline' size='sm' disabled={!!busyKey || !bridgeOnline} onClick={() => preset('eco')}>极简省流</Button>
+            <Button size='sm' disabled={!!busyKey || !bridgeOnline} onClick={() => preset('all')}>全功能增强</Button>
           </>
         }
       />
+
+      <section className='space-y-3'>
+        <div className='flex flex-wrap items-center justify-between gap-2 border-b pb-2'>
+          <div className='flex items-center gap-2'>
+            <h2 className='text-base font-semibold'>FM 插件（真实启用状态）</h2>
+            <Badge variant='outline' className='font-mono text-[11px]'>
+              {fmPlugins?.ok ? `已启用 ${fmPlugins.enabled_count} / ${fmPlugins.total}` : '读不到'}
+            </Badge>
+          </div>
+          <span className='text-[11px] text-muted-foreground'>{fmPlugins?.source || 'plugin.yaml enabled + fmbot.db tool_disabled（与 FM 能力卡同源）'}</span>
+        </div>
+        {!fmPlugins?.ok ? (
+          <div className='rounded-lg border border-dashed border-destructive/40 p-4 text-center text-xs text-destructive'>
+            插件真状态读不到：{fmPlugins?.error || '接口未返回 fm_plugins'}{fmPlugins?.db_error ? `；DB：${fmPlugins.db_error}` : ''}
+          </div>
+        ) : (
+          <>
+            {!fmPlugins.db_ok && (
+              <div className='rounded-lg border border-dashed border-amber-500/50 p-3 text-xs text-amber-600 dark:text-amber-400'>
+                tool_disabled 读取失败（{fmPlugins.db_error}），启用状态未知，不按全开显示。
+              </div>
+            )}
+            <div className='grid gap-4 md:grid-cols-2'>
+              {(fmPlugins.items || []).map((it: any) => (
+                <Card key={it.id} className={cn('fm-card-elevated relative overflow-hidden', it.enabled ? 'border-primary/45 bg-primary/[0.02]' : 'opacity-85')}>
+                  {it.enabled && <span className='absolute inset-y-3 left-0 w-0.5 rounded-r bg-primary' />}
+                  <CardHeader className='flex flex-row items-start justify-between gap-3 pb-3'>
+                    <div className='min-w-0'>
+                      <CardTitle className='text-base'>
+                        {it.name}
+                        <span className='ml-2 font-mono text-[11px] font-normal text-muted-foreground'>{it.id}{it.version ? ` · v${it.version}` : ''}</span>
+                      </CardTitle>
+                      <CardDescription className='mt-1 line-clamp-2 text-xs leading-relaxed'>{it.description || '—'}</CardDescription>
+                    </div>
+                    <Badge variant={it.enabled ? 'secondary' : 'outline'} className='shrink-0 font-mono text-[11px]'>
+                      {it.enabled == null ? '状态未知' : it.enabled ? '已启用' : '已停用'}
+                    </Badge>
+                  </CardHeader>
+                  <CardContent className='pt-0'>
+                    <div className='border-t pt-3 font-mono text-[11px] text-muted-foreground'>
+                      plugin.yaml enabled={it.yaml_enabled == null ? '读不到' : it.yaml_enabled ? '开' : '关'}{it.yaml_explicit ? '' : '（未写，默认开）'}
+                      {' · '}tool_disabled={it.db_disabled == null ? '未知' : it.db_disabled ? '已禁用' : '未禁用'}
+                    </div>
+                  </CardContent>
+                </Card>
+              ))}
+            </div>
+          </>
+        )}
+      </section>
+
+      {!bridgeOnline && (
+        <div className='rounded-lg border border-dashed border-destructive/40 p-4 text-center text-xs text-destructive'>
+          桥策略开关离线：{bridgeError || '桥不可达'}。下方开关状态未知、不可操作，桥恢复后刷新本页。
+        </div>
+      )}
 
       {groups.map((grp) => (
         <section key={grp.id} className='space-y-3'>
@@ -1226,7 +1309,7 @@ export function PluginsPage() {
           </div>
           <div className={cn('grid gap-4', grp.id === 'guard' ? 'md:grid-cols-3' : 'md:grid-cols-2')}>
             {PLUGIN_ITEMS.filter((it) => it.group === grp.id).map((it) => {
-              const on = !!cfg[it.key]
+              const on = !!bridgeOnline && !!cfg[it.key]
               const Icon = it.icon
               return (
                 <Card key={it.key}
@@ -1244,12 +1327,14 @@ export function PluginsPage() {
                         <CardDescription className='mt-1 text-xs leading-relaxed'>{it.desc}</CardDescription>
                       </div>
                     </div>
-                    <Switch checked={on} disabled={busyKey === it.key}
+                    <Switch checked={on} disabled={!bridgeOnline || busyKey === it.key}
                       onCheckedChange={(v) => applyConfig({ ...cfg, [it.key]: v }, `${it.title}已${v ? '开启' : '关闭'}`, it.key)} />
                   </CardHeader>
                   <CardContent className='pt-0'>
                     <div className='flex flex-wrap items-center justify-between gap-2 border-t pt-3 text-xs text-muted-foreground'>
-                      <span>{statLabelMap[it.key] || '本次运行已触发'} <b className='font-mono text-foreground'>{stats[statKeyMap[it.key] || it.key] || 0}</b> 次</span>
+                      {bridgeOnline
+                        ? <span>{statLabelMap[it.key] || '本次运行已触发'} <b className='font-mono text-foreground'>{stats[statKeyMap[it.key] || it.key] || 0}</b> 次<span className='ml-1 text-[11px]'>（桥重启清零）</span></span>
+                        : <span>状态未知（桥离线）</span>}
                     </div>
                   </CardContent>
                 </Card>
@@ -1268,7 +1353,7 @@ export function PluginsPage() {
           <Button variant='outline' size='sm' onClick={loadData}>刷新记录</Button>
         </div>
         {traces.length === 0 ? (
-          <div className='rounded-lg border border-dashed p-4 text-center text-xs text-muted-foreground'>暂无调用记录</div>
+          <div className='rounded-lg border border-dashed p-4 text-center text-xs text-muted-foreground'>{bridgeOnline ? '暂无调用记录' : '桥离线，无调用记录可读'}</div>
         ) : (
           <div className='overflow-x-auto rounded-lg border'>
             <table className='w-full text-left text-xs'>

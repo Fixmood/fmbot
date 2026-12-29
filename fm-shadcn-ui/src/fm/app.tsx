@@ -3,7 +3,7 @@ import { Toaster, toast } from 'sonner'
 import {
   Activity, Bell, BookOpen, Brain, Compass, Cpu, FileText, Globe, History, Inbox, LayoutDashboard, LogOut,
   Menu, MessagesSquare, Moon, PanelLeftClose, PanelLeftOpen, Puzzle, QrCode, ScrollText, Search, Settings, ShieldCheck, Sparkles,
-  RefreshCw, Sun, Trophy, Tv, Undo2, UserRound, Users,
+  RefreshCw, SlidersHorizontal, Sun, Trophy, Tv, Undo2, UserRound, Users,
 } from 'lucide-react'
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar'
 import { Button } from '@/components/ui/button'
@@ -85,6 +85,7 @@ const NAV_ALIAS: Record<string, string> = {
   memory: 'brain',
   groups: 'groups_hub',
   members: 'groups_hub',
+  behavior: 'groups_hub',
   library: 'typing_hub',
   typing: 'typing_hub',
   bili: 'explore',
@@ -102,6 +103,7 @@ const SUB_TITLE: Record<string, string> = {
   memory: '人设与记忆',
   groups: '群与房间',
   members: '群友档案',
+  behavior: 'FM 行为',
   library: '文库与赛文',
   typing: '跟打与番茄',
   bili: 'B站冲浪',
@@ -119,6 +121,7 @@ const CMD_SUB_ITEMS: NavItem[] = [
   { key: 'memory', title: '人设与记忆', icon: Brain },
   { key: 'groups', title: '群与房间', icon: Users },
   { key: 'members', title: '群友档案', icon: UserRound },
+  { key: 'behavior', title: 'FM 行为', icon: SlidersHorizontal },
   { key: 'library', title: '文库与赛文', icon: BookOpen },
   { key: 'typing', title: '跟打与番茄', icon: Trophy },
   { key: 'bili', title: 'B站冲浪', icon: Tv },
@@ -496,6 +499,8 @@ export function FmApp() {
   const [alerts, setAlerts] = useState<any[]>([])
   const [socialPending, setSocialPending] = useState(0)
   const [activeModel, setActiveModel] = useState('')
+  // 侧栏真在线：unknown=还没探到（不装在线）；online=fmbot+桥都活；其余明说哪边挂了
+  const [botStatus, setBotStatus] = useState<'unknown' | 'online' | 'fmbot_offline' | 'bridge_offline' | 'admin_offline'>('unknown')
   const [cmdOpen, setCmdOpen] = useState(false)
   const [cmdQuery, setCmdQuery] = useState('')
   const [cmdLoading, setCmdLoading] = useState(false)
@@ -558,10 +563,11 @@ export function FmApp() {
         quotaAt.current = Date.now()
         fmGet('/api/v2/models/quota', 20000).then((q: any) => setNotify((n: any) => ({ ...n, quota: q }))).catch(() => {})
       }
-      if (h?.active_model) setActiveModel(String(h.active_model))
+      setActiveModel(h?.bridge_online ? String(h?.active_model || '') : '')
+      setBotStatus(h?.bot_online ? 'online' : !h?.fmbot_online ? 'fmbot_offline' : 'bridge_offline')
       // 版本更新由 UpdateChecker 处理（有未发送输入时不强制刷新）
       if (h?.asset_ver) assetVer.current = String(h.asset_ver)
-    } catch { setOnline(false) }
+    } catch { setOnline(false); setBotStatus('admin_offline'); setActiveModel('') }
   }, [])
   useEffect(() => {
     ping()
@@ -658,6 +664,8 @@ export function FmApp() {
   const notifyItems: { key: string; title: string; desc: string; tone: string; goKey: string }[] = [
     ...(socialPending > 0 ? [{ key: 'pending', title: `待审 ${socialPending} 条`, desc: '好友/入群/高危操作待批准', tone: 'amber', goKey: 'skills' }] : []),
     ...(!online ? [{ key: 'offline', title: '与后台连接断开', desc: '正在自动重连', tone: 'rose', goKey: 'sys_ops' }] : []),
+    ...(online && botStatus === 'fmbot_offline' ? [{ key: 'bot-offline', title: 'FM Bot 离线', desc: 'fmbot health 探不到，群消息不会回复', tone: 'rose', goKey: 'sys_ops' }] : []),
+    ...(online && botStatus === 'bridge_offline' ? [{ key: 'bridge-offline', title: '模型桥离线', desc: 'agy 桥 health 探不到，模型不可用', tone: 'rose', goKey: 'sys_ops' }] : []),
     ...alerts.map((a: any, i: number) => ({ key: 'alert' + i, title: String(a.message || '服务异常'), desc: String(a.service || '异常告警'), tone: 'rose', goKey: a.service === 'onebot' ? 'channels' : 'sys_ops' })),
     ...(errToday > 0 ? [{ key: 'err', title: `今日异常 ${errToday} 条`, desc: `7 日共 ${err7} 条，点开看明细`, tone: 'rose', goKey: 'overview' }] : []),
     ...(slowToday > 0 ? [{ key: 'slow', title: `慢接口 ${slowToday} 条`, desc: slowTop ? `最频 ${slowTop.path} ×${slowTop.count} · P95 ${Math.round((slowTop.p95_ms || 0) / 100) / 10}s，点开看排行` : '今日慢请求，点开看明细', tone: 'muted', goKey: 'overview' }] : []),
@@ -733,18 +741,24 @@ export function FmApp() {
           <div className={cn('flex items-center gap-2.5 rounded-full bg-[#1c1c1e] p-2', collapsed && 'justify-center p-1.5')}>
             <div className='relative shrink-0'>
               <QQAvatar id='3471095459' name='FM' className='size-9 ring-1 ring-border' />
-              <span className={cn('absolute -right-0.5 -bottom-0.5 size-2.5 rounded-full ring-2 ring-background', online ? 'bg-emerald-500' : 'bg-rose-500')} />
+              <span className={cn('absolute -right-0.5 -bottom-0.5 size-2.5 rounded-full ring-2 ring-background', botStatus === 'online' ? 'bg-emerald-500' : botStatus === 'unknown' ? 'bg-zinc-500' : 'bg-rose-500')} />
             </div>
             {!collapsed && (
               <>
                 <div className='min-w-0 flex-1 leading-tight'>
                   <div className='flex items-center gap-1.5 text-sm font-semibold'>
                     <span className='truncate'>FM Bot</span>
-                    <span className={cn('text-[11px] font-normal', online ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-500')}>
-                      {online ? '在线' : '离线'}
+                    <span className={cn('text-[11px] font-normal', botStatus === 'online' ? 'text-emerald-600 dark:text-emerald-400' : botStatus === 'unknown' ? 'text-muted-foreground' : 'text-rose-500')}>
+                      {botStatus === 'online' ? '在线' : botStatus === 'unknown' ? '检测中' : '离线'}
                     </span>
                   </div>
-                  <div className='truncate font-mono text-[11px] text-muted-foreground'>{activeModel || '\u00a0'}</div>
+                  <div className='truncate font-mono text-[11px] text-muted-foreground'>
+                    {botStatus === 'online' ? (activeModel || '模型未知')
+                      : botStatus === 'unknown' ? '正在探 fmbot + 桥…'
+                      : botStatus === 'fmbot_offline' ? 'fmbot 离线'
+                      : botStatus === 'bridge_offline' ? '桥离线，模型不可用'
+                      : '与后台断开'}
+                  </div>
                 </div>
                 <Button variant='ghost' size='icon' className='size-7 shrink-0 text-muted-foreground hover:text-destructive' onClick={logout} title='退出登录'>
                   <LogOut className='size-3.5' />
@@ -832,7 +846,9 @@ export function FmApp() {
             { key: 'sys_ops', title: '运维', icon: Settings },
           ].map((it) => {
             const Icon = it.icon
-            const active = it.key === navKey
+            // 底导航只有 7 项：日报/模型/拟人/文库/通道页按所属分组高亮对应项，不再全灭
+            const BOTTOM_GROUP: Record<string, string> = { report: 'history', models: 'skills', brain: 'skills', typing_hub: 'groups_hub', channels: 'sys_ops' }
+            const active = it.key === navKey || BOTTOM_GROUP[navKey] === it.key
             const n = badgeFor(it.key)
             return (
               <a key={it.key} href={'#/' + it.key} aria-current={active ? 'page' : undefined}
@@ -859,6 +875,18 @@ export function FmApp() {
         <SheetContent side='left' className='fm-drawer w-[86vw] max-w-sm gap-0 overflow-y-auto bg-black p-5 pt-[calc(1.25rem+env(safe-area-inset-top))]'>
           <SheetHeader className='p-0 pb-2 text-left'>
             <SheetTitle className='text-[28px] font-semibold'>FM</SheetTitle>
+            <div className='flex items-center gap-2 pt-1 text-[13px]'>
+              <span className={cn('size-2.5 rounded-full', botStatus === 'online' ? 'bg-emerald-500' : botStatus === 'unknown' ? 'bg-zinc-500' : 'bg-rose-500')} />
+              <span className={botStatus === 'online' ? 'text-emerald-500' : botStatus === 'unknown' ? 'text-muted-foreground' : 'text-rose-500'}>
+                {botStatus === 'online' ? '在线' : botStatus === 'unknown' ? '检测中' : '离线'}
+              </span>
+              <span className='truncate font-mono text-[12px] text-muted-foreground'>
+                {botStatus === 'online' ? (activeModel || '模型未知')
+                  : botStatus === 'fmbot_offline' ? 'fmbot 离线'
+                  : botStatus === 'bridge_offline' ? '桥离线，模型不可用'
+                  : botStatus === 'admin_offline' ? '与后台断开' : ''}
+              </span>
+            </div>
           </SheetHeader>
           {NAV.map((g) => (
             <div key={g.label} className='mt-6'>
@@ -868,7 +896,7 @@ export function FmApp() {
                   const Icon = it.icon
                   const active = it.key === navKey
                   return (
-                    <a key={it.key} href={'#/' + it.key} onClick={() => setDrawerOpen(false)}
+                    <a key={it.key} href={'#/' + it.key} aria-current={active ? 'page' : undefined} onClick={() => setDrawerOpen(false)}
                       className={cn('flex h-12 items-center gap-4 rounded-full px-4 text-[17px]', active ? 'bg-[#2c2c2e] font-semibold text-white' : 'text-foreground/90')}>
                       <Icon className='size-6 shrink-0' /><span className='truncate'>{it.title}</span>
                       <NavBadge n={badgeFor(it.key)} />

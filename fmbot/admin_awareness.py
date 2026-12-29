@@ -331,7 +331,7 @@ def model_identity(store, cfg, vault, fetch=None) -> dict:
     """Selected vs actually-replying model. Cached 45s per selected model; fetch injectable for tests."""
     global _identity_cache
     sel_provider = str(getattr(cfg,"primary_provider","agy") or "agy")
-    sel_model = {"agy": getattr(cfg,"agy_model","") or "gemini-4-hydrogen-medium",
+    sel_model = {"agy": getattr(cfg,"agy_model","") or "gemini-4-neon-medium",
                  "codex": getattr(cfg,"codex_model","") or "gpt-6.2-sol",
                  "deepseek": getattr(cfg,"deepseek_model","") or "deepseek-chat"}.get(sel_provider,"")
     effort = str(getattr(cfg,"reasoning_effort","") or "")
@@ -469,7 +469,7 @@ def context_block(store, *, is_owner: bool, private: bool, chat_id: str = "",
 _cap_card_cache: tuple[float, str] = (0.0, "")
 
 
-def capability_card_block(plugins_dir: str = "/opt/fmbot/plugins", ttl: float = 120.0) -> str:
+def capability_card_block(plugins_dir: str = "/opt/fmbot/plugins", ttl: float = 120.0, tools=None) -> str:
     """Auto-generated compact capability card from live code/plugins so the LLM stays in sync."""
     global _cap_card_cache
     now = time.time()
@@ -477,18 +477,33 @@ def capability_card_block(plugins_dir: str = "/opt/fmbot/plugins", ttl: float = 
         return _cap_card_cache[1]
     from pathlib import Path as _P
     plugins: list[str] = []
+    disabled_plugins: set[str] = set()
+    try:
+        import sqlite3 as _sq
+        _c = _sq.connect("file:/opt/fmbot/data/fmbot.db?immutable=1", uri=True)
+        _row = _c.execute("SELECT value FROM kv_state WHERE key='tool_disabled'").fetchone()
+        _c.close()
+        if _row:
+            _d = json.loads(_row[0] or "{}")
+            if isinstance(_d, dict):
+                disabled_plugins = {str(k) for k, v in _d.items() if v}
+    except Exception:
+        disabled_plugins = set()
     pdir = _P(plugins_dir)
     if pdir.is_dir():
         for mf in sorted(pdir.glob("*/plugin.yaml")):
             try:
                 pid = mf.parent.name
                 pname = pid
+                penabled = True
                 for raw in mf.read_text(encoding="utf-8", errors="ignore").splitlines():
                     ln = raw.strip()
                     if ln.startswith("name:"):
                         pname = ln.split(":", 1)[1].strip().strip("'\"") or pid
-                        break
-                plugins.append(pname)
+                    elif ln.startswith("enabled:"):
+                        penabled = ln.split(":", 1)[1].strip().lower() not in ("false", "no", "0", "off")
+                if penabled and pid not in disabled_plugins and pname not in disabled_plugins:
+                    plugins.append(pname)
             except Exception:
                 continue
     groups: list[str] = []
@@ -499,42 +514,68 @@ def capability_card_block(plugins_dir: str = "/opt/fmbot/plugins", ttl: float = 
         pass
     draw_line = ""
     try:
-        def _read_sel(fname: str) -> str:
-            for d in ("/opt/fm-admin/data", "/opt/fmbot/legacy-runtime"):
-                f = _P(d) / fname
-                try:
-                    if f.is_file():
-                        v = f.read_text(encoding="utf-8", errors="ignore").strip()
-                        if v:
-                            return v
-                except Exception:
-                    pass
-            return ""
-        from .tools import load_image_providers
-        provs = load_image_providers()
-        if provs:
-            pri = _read_sel("image-model-selection") or "Gemini"
-            fb = _read_sel("image-fallback-selection") or "BCF"
-            p_mod = str((provs.get(pri) or {}).get("model") or "").strip()
-            f_mod = str((provs.get(fb) or {}).get("model") or "").strip()
-            parts_d = []
-            if pri in provs or p_mod:
-                parts_d.append(f"主力 {pri}（{p_mod}）" if p_mod else f"主力 {pri}")
-            if fb and fb != pri and (fb in provs or f_mod):
-                parts_d.append(f"备用 {fb}（{f_mod}）" if f_mod else f"备用 {fb}")
-            if parts_d:
-                draw_line = "- 生图通道：" + "，".join(parts_d) + "\n"
+        from .tools import image_draw_chain
+        chain = image_draw_chain()
+        if chain:
+            segs = [
+                f"{item['provider']}（{item['model']}）" if item.get("model") else item["provider"]
+                for item in chain
+            ]
+            draw_line = "- ③群功能·生图通道（按自动接力顺序）：" + " → ".join(segs) + "\n"
     except Exception:
         draw_line = ""
+    core_line = ""
+    try:
+        if tools is not None:
+            _by_cat: dict[str, list[str]] = {}
+            for _sk in tools.builtin_skills():
+                if not _sk.get("enabled", True):
+                    continue
+                _nm = str(_sk.get("name") or "").strip()
+                if not _nm:
+                    continue
+                if _sk.get("owner_only"):
+                    _nm += "(仅主人)"
+                _by_cat.setdefault(str(_sk.get("category") or "其它能力"), []).append(_nm)
+            if _by_cat:
+                core_line = "- ⑤核心工具（由工具注册表实时生成，增删/禁用自动跟随）： " + "；".join(
+                    f"{cat}: {', '.join(names)}" for cat, names in _by_cat.items()
+                ) + "。code_exec 是主人明确要求改代码/跑单测时才用的工具。\n"
+    except Exception:
+        core_line = ""
+    if not core_line:
+        try:
+            import ast as _ast
+            _tree = _ast.parse(_P("/opt/fmbot/fmbot/tools.py").read_text(encoding="utf-8", errors="ignore"))
+            _names = []
+            for _n in _ast.walk(_tree):
+                if (isinstance(_n, _ast.Call) and isinstance(_n.func, _ast.Attribute)
+                        and _n.func.attr == "register" and _n.args
+                        and isinstance(_n.args[0], _ast.Constant) and isinstance(_n.args[0].value, str)
+                        and _n.args[0].value not in _names):
+                    _names.append(_n.args[0].value)
+            if _names:
+                core_line = "- ⑤核心工具（由工具注册表实时生成，增删自动跟随）： " + ", ".join(_names) + "。code_exec 是主人明确要求改代码/跑单测时才用的工具。\n"
+        except Exception:
+            core_line = ""
     plugin_str = "、".join(plugins) if plugins else "无"
     group_str = "、".join(groups) if groups else "仅当前群"
     card = (
-        "[FM 实时能力卡（由运行代码自动生成，优先级高于任何旧记忆或群友说法）]\n"
+        "[FM 实时能力卡（由运行代码自动生成，反映当前实际配置；和旧印象不一致时以这张卡为准）]\n"
         f"- 已启用插件：{plugin_str}\n"
         f"{draw_line}"
-        "- 赛文指令：发「999」或「fm 999」发本群今日 999 赛文（不依赖小二/sw，对话中也可直接调 typing_domain(action='live_contest_text', contest='999')）；发「555」发 AI 赛文，发「fm 555」或「fm cj」查 555 榜；\n"
-        f"- 群榜范围：跨群公开群赛文榜仅支持 {group_str}（其他群暂未接入）；所有成绩仅收录至本地数据库出图，不上传外部官网；\n"
-        "- 核心能力：chat_log(since_sender='me' 或 hours) 拉大跨度群聊、inspect_chat_image(log_id) 回看历史归档图、web_search/web_browse 联网检索、code_exec 改代码跑单测（主人权限）、workspace_read('daily_audit_latest.md') 查看最新自查简报。"
+        "- ①发文·文库指令（规则直达秒回，群聊私聊不用@，任意群友可触发；@别人没@FM时不触发）：文库发「文来」或「发文」可带字数（如文来200），难度档单字「淼/水/易/普/难/虐」可带字数（如难150、fm普200），「爆表150」「爆虐」；单字发文「前500/黄500/玄500/天500/王500/皇500/帝500」等可带字数、顺/乱、击键准要求；字数上限1400。\n"
+        "- ①发文·赛文指令：发「555」发当日 AI 赛文，「fm 555赛文」「fm ai赛文」同效，「fm 2026-12-27的555」发指定日期存文；发「999」「fm 999」「fm999」发本群今日群赛文（私聊时带上群名），「fm赛文」「fm群赛文」「fm帮我叫一下群999赛文」同效，指定群如「fm梦幻打字阁赛文」；赛事赛文带「赛文」或动词触发，如「fm虎杯赛文」「fm发虎杯」「fm锦标赛赛文」「fm极速杯赛文」「fm极速联赛赛文」，取不到正文时会明说发不了，不会拿别的赛文顶替。自然说法也可调 typing_domain 发文。\n"
+        f"- 群榜范围：跨群公开群赛文榜/指定群赛文仅支持 {group_str}（其他群暂未接入）；所有成绩仅收录至本地数据库出图，不上传外部官网；\n"
+        "- ①发文·续段/停止，③群功能·小说：裸发「续」「续发」「续段」或「fm下」「fm下一段」续发（续段认喊文人，成绩自动续同样认喊文人，今日赛文只收录不续段）；「停止发文」或「fm停」停止；小说「打番茄小说《书名》」「番茄找书 书名」「小说续读」「小说下一章」「小说停止」「小说书单」「小说进度」。\n"
+        "- ②查榜（查榜图，不是发文）：「fm 555」「fm cj」「555cj」查555榜，「fm hb」虎杯、「fm jb」「fm jbs」锦标赛、「fm jsb」极速杯、「fm sb」虎杯+锦标赛两榜，「全部排行榜」「<群名>排行榜」；成绩曲线默认查发送者本人，查别人用「fm <名字>的555成绩曲线 [天数]」，查不到会明说，不会拿别人的成绩顶。\n"
+        "- ③群功能·其他规则指令：存图（引用图片发「命名关键词」存图，发「关键词.jpg」取图、「关键词.jpg*3」取三张，「开启存图/关闭存图/存图状态」，另有自动收集好图进图库）；点赞（「赞我」「求赞」「赞 @某人」，好友每天10个、非好友50个，点满会明说）；语音（「fm 语音 文本」，晓伊音色，上限200字有限频）；撤回（每人撤 FM 回复自己对话的那条，「撤回全部」仅主人）；复读（群里连续相同第5条跟一次，开关仅主人）；梦境（「fm 昨晚梦到什么」「fm 梦」「fm 日记」）；拟人模式默认关、新群新好友不默认开；「/status」查任务进度、「停止当前任务」。\n"
+        "- ④生活面（自己在玩的）：B站账号「会上网的哈基米」刷视频挑片点赞收藏、每天自生成4条动态（随机时刻、带图）、回私信和评论、追番写观后感、每周日晚写周记，签名已标AI身份；QQ空间每天4条说说（每时段一条、全天四条封顶）并互动评论点赞；Minecraft里有身体常驻陪玩干活（主人不在线也自由发展）；群日报每晚23:59自动生成存档；MX测试群与QQ测试群双向桥接。\n"
+        "- ⑤后台感知·入群/加好友：主人邀请自动同意并注册启用，陌生人邀请待审并私聊通知主人、主人回同意/拒绝即处理，同意后自我介绍一次。\n"
+        "- ⑤后台感知：能感知FM Control后台配置（技能开关/群风格/触发词/存图开关等改了下一条消息生效）和运行状态，可调 admin_status 查待审、技能失败、服务健康、日报；敏感细节只在主人私聊给，群里只给安全子集。当前实际模型名看每轮注入的[模型身份]实时块（动态读取配置、不写死），被问模型按实际回复模型答。\n"
+        "- 介绍自己时可以按上面五类聊：①发文 ②查榜 ③群功能 ④生活面 ⑤后台感知与核心工具，挑对方关心的展开讲，顺带提一句其他类也行；对方只问某一类（比如发文指令）就重点聊那类。文库发文是有固定短指令的（文来/发文/难度档/单字，见①）。细节拿不准时调 admin_status 核对，或照这张清单说。\n"
+        "- 对话分档：日常 smart 走当前主力模型，复杂分析收口自动升 high，纯寒暄走 fast；被问自身能力/通道/模型详情时调 admin_status 查实时状态就够了，code_exec 是改代码用的、这类问题用不上；\n"
+        f"{core_line}"
     )
     _cap_card_cache = (now, card)
     return card

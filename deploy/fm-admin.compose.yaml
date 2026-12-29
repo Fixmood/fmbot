@@ -33,6 +33,7 @@ services:
       - ${FM_ADMIN_DATA_DIR:-/opt/fm-admin/data}:/data
       - ${FM_RUNTIME_DIR:-/opt/fmbot/legacy-runtime}:/runtime
       - /opt/fmbot/data:/fmbot-data:ro
+      - /opt/fmbot/plugins:/fmbot-plugins:ro
 networks:
   fm-runtime:
     external: true

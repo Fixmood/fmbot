@@ -258,11 +258,11 @@ export function GroupsPage() {
         <Card>
           <CardHeader className='pb-2'><CardTitle className='text-base'>每群开关总览（{qqList.filter((g) => !q.trim() || `${g.name || ''} ${g.group_id}`.toLowerCase().includes(q.toLowerCase())).length} 群）</CardTitle>
             <p className='text-xs text-muted-foreground'>四项均可直接切换并真实生效：存图与群内「关闭存图/开启存图」同一状态；发言白名单关掉后 FM 在该群不发言。</p></CardHeader>
-          <CardContent className='overflow-x-auto'>
-            <table className='w-full min-w-[640px] text-sm'>
+          <CardContent className='overflow-x-auto px-3 sm:px-6'>
+            <table className='w-full text-sm sm:min-w-[640px]'>
               <thead><tr className='border-b text-left text-xs text-muted-foreground'>
-                <th className='py-2 pr-3 font-medium'>群</th>
-                {['存图', '复读', '拟人', '发言白名单'].map((h) => <th key={h} className='px-3 py-2 text-center font-medium'>{h}</th>)}
+                <th className='py-2 pr-1 font-medium sm:pr-3'>群</th>
+                {['存图', '复读', '拟人', '发言白名单'].map((h) => <th key={h} className='px-0.5 py-2 text-center text-[11px] font-medium sm:px-3 sm:text-xs'>{h === '发言白名单' ? <><span className='sm:hidden'>白名单</span><span className='hidden sm:inline'>发言白名单</span></> : h}</th>)}
               </tr></thead>
               <tbody>
                 {qqList.filter((g) => !q.trim() || `${g.name || ''} ${g.group_id}`.toLowerCase().includes(q.toLowerCase())).map((g) => {
@@ -272,7 +272,7 @@ export function GroupsPage() {
                     const enabled = info.enabled ?? fallback ?? null
                     const writable = info.writable !== false && enabled !== null
                     return (
-                      <td key={feat} className='px-3 py-2.5 text-center'>
+                      <td key={feat} className='px-0.5 py-2.5 text-center sm:px-3'>
                         <span className='inline-flex flex-col items-center gap-0.5'>
                           <Switch checked={!!enabled} disabled={!writable || switchBusy === `${g.group_id}:${feat}`}
                             aria-label={`${g.name || g.group_id} ${feat} 开关`}
@@ -284,10 +284,10 @@ export function GroupsPage() {
                   }
                   return (
                     <tr key={g.group_id} className='border-b last:border-0 hover:bg-muted/30'>
-                      <td className='py-2.5 pr-3'><div className='flex items-center gap-2.5 min-w-0'>
-                        <QQAvatar id={g.group_id} name={g.name} group className='size-8 shrink-0' />
-                        <span className='min-w-0'><span className='block truncate font-medium'>{g.name || g.group_id}</span>
-                        <span className='block font-mono text-[11px] text-muted-foreground'>{g.group_id} · {fmtNum(g.messages || 0)} 条</span></span></div></td>
+                      <td className='py-2.5 pr-1 sm:pr-3'><div className='flex items-center gap-2.5 min-w-0'>
+                        <QQAvatar id={g.group_id} name={g.name} group className='hidden size-8 shrink-0 sm:inline-flex' />
+                        <span className='min-w-0'><span className='block max-w-[92px] truncate font-medium sm:max-w-none'>{g.name || g.group_id}</span>
+                        <span className='block font-mono text-[11px] text-muted-foreground'>{g.group_id}<span className='hidden sm:inline'> · {fmtNum(g.messages || 0)} 条</span></span></span></div></td>
                       {cell('image_stash', true)}
                       {cell('repeat', true)}
                       {cell('humanlike', !!g.humanlike)}

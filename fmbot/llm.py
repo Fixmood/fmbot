@@ -21,6 +21,24 @@ def is_quota_error(text: str) -> bool:
     return any(k in low for k in ("quota reached", "resource_exhausted", "rate limit", "too many requests", "insufficient_quota"))
 
 
+
+_PROVIDER_ERROR_RE = re.compile(
+    r"FAILED_PRECONDITION|User location is not supported|RESOURCE_EXHAUSTED"
+    r"|PERMISSION_DENIED|UNAUTHENTICATED|model is not supported"
+    r"|^\s*⚠.*\(code\s*\d+\)",
+    re.I,
+)
+
+
+def is_provider_error_content(text: str) -> bool:
+    """Upstream bridges sometimes return HTTP 200 with the raw provider
+    error as assistant content (e.g. Gemini region rejection). Treat short
+    error-looking content as a provider failure so the relay chain runs."""
+    t = (text or "").strip()
+    if not t or len(t) > 400:
+        return False
+    return bool(_PROVIDER_ERROR_RE.search(t))
+
 _QUOTA_WARNING_LINE_RE = re.compile(
     r"(?im)^[^\n]*(?:individual\s+quota\s+reached|please\s+upgrade\s+your\s+subscription"
     r"|upgrade\s+your\s+subscription\s+to\s+increase\s+your\s+limits"
@@ -77,7 +95,7 @@ def _normalize_json_tool_calls(content: str) -> tuple[str, list[dict]]:
 
 
 def _sanitize_messages_for_provider(messages: list[dict], pname: str) -> list[dict]:
-    if pname in ("agy", "codex"):
+    if pname in ("agy", "codex", "apifuli"):
         return messages
     out: list[dict] = []
     for m in messages:
@@ -168,11 +186,14 @@ class LLMRouter:
             if self.cfg.primary_provider == "apifuli":
                 chain = [entry] + chain
             else:
-                # 额度耗尽接力：apifuli 优先于 DeepSeek（免费且更强），排在 deepseek 之前
-                idx = next((i for i, r in enumerate(chain) if r[0] == "deepseek"), len(chain))
+                # 接力顺序：Gemini -> apifuli(免费) -> Codex -> DeepSeek
+                if chain and chain[0][0] == "agy":
+                    idx = 1
+                else:
+                    idx = next((i for i, r in enumerate(chain) if r[0] == "deepseek"), len(chain))
                 chain = chain[:idx] + [entry] + chain[idx:]
         if tier == "vision":
-            chain = [entry for entry in chain if entry[0] in ("agy", "codex")]
+            chain = [entry for entry in chain if entry[0] in ("agy", "apifuli", "codex")]
         return [(n, u, k, m) for (n, u, k, m) in chain if n == "agy" or k]
 
     def _chat_routes(self, tier, profile):
@@ -223,6 +244,8 @@ class LLMRouter:
                 "stream": False,
             }
             effort = (chosen.get("effort") if chosen.get("provider") == pname else None) or (self.cfg.reasoning_effort or "").strip()
+            if pname == "apifuli" and effort in ("none", "minimal"):
+                effort = "low"  # astra 不支持 none/minimal
             if pname in ("codex", "apifuli") and effort:
                 payload["reasoning_effort"] = effort
             if tools:
@@ -232,6 +255,8 @@ class LLMRouter:
             if pname == "agy":
                 # Keep scope, RAG and the exact tool list under the local Agent.
                 headers["X-FM-Raw"] = "1"
+            if pname == "apifuli":
+                headers["User-Agent"] = "OpenAI/Python 1.58.1"  # Cloudflare 拦 Python-urllib UA(403/1010)
             if api_key:
                 headers["Authorization"] = f"Bearer {api_key}"
             req = Request(url, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"), headers=headers, method="POST")
@@ -266,6 +291,9 @@ class LLMRouter:
                 content, _qw = strip_quota_warning(content)
                 if _qw and not parsed_tcs and len(content) < 500:
                     errors.append(f"{pname}: quota warning stripped; relaying")
+                    continue
+                if not parsed_tcs and is_provider_error_content(content):
+                    errors.append(f"{pname}: provider error content; relaying: {content[:160]}")
                     continue
                 meta = raw.get("fm_actual") if isinstance(raw.get("fm_actual"), dict) else {}
                 tier = str(meta.get("tier") or "")

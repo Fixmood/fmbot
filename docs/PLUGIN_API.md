@@ -52,6 +52,7 @@ class MyPlugin:
 | reply_id / message_id | 引用消息 id / 本条 id |
 | send_text(text) | async，回复文本（execute 阶段可用） |
 | send_image(bytes) | async，回复图片 |
+| send_record(bytes) | async，回复语音条（mp3 等音频 bytes，协议端转 QQ silk） |
 | collect_images() | async 可选：核心帮忙收集同消息/引用/最近图片，返回 `{items:[(ref,sha256)], source, source_message_id, failed, found}` |
 | send_like(user_id) | async 可选：给指定用户点名片赞并点满上限（好友 10 / 非好友 50，核心判定好友关系、批量点、剩余配额不足时逐个点），返回 `{liked, cap, is_friend, note}`；note 含上限类文案表示已点满 |
 | resolve_name(user_id) | async 可选：用户 id 解析成群名片/昵称（已转义），解析不到返回 `QQ <id>` |

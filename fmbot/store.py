@@ -87,6 +87,7 @@ class StateStore:
         self._lock = threading.Lock()
         self._group_runs_lock = threading.Lock()
         self._group_runs = {}
+        self._typing_runs = {}
         self._agent_runs = {}
         self.ingress = ChatIngress()
         self._thread = ContextVar("fmbot_thread", default=None)
@@ -115,6 +116,33 @@ class StateStore:
                     del self._group_runs[key]
                 else:
                     self._group_runs[key] = (lock, users - 1)
+
+    @asynccontextmanager
+    async def typing_run(self, conv_key: str):
+        """发文专用锁，与模型聊天 group_run 分开。
+
+        2026-12-29 实测：模型在群里查资料回复要 80-170 秒，整段
+        持有 group_run；普100/淼200 规则发文排在同一把锁后面，
+        会话晚 25-169 秒才创建，看起来就是发文极慢。发文只和
+        发文互斥，模型触发的 typing_domain 由 tools.execute 的
+        线程锁串行领域调用。
+        """
+        key = (asyncio.get_running_loop(), conv_key)
+        with self._group_runs_lock:
+            lock, users = self._typing_runs.get(key, (None, 0))
+            if lock is None:
+                lock = asyncio.Lock()
+            self._typing_runs[key] = (lock, users + 1)
+        try:
+            async with lock:
+                yield
+        finally:
+            with self._group_runs_lock:
+                _, users = self._typing_runs[key]
+                if users == 1:
+                    del self._typing_runs[key]
+                else:
+                    self._typing_runs[key] = (lock, users - 1)
 
     def _conn(self) -> sqlite3.Connection:
         c = sqlite3.connect(str(self.db_path), timeout=10.0)

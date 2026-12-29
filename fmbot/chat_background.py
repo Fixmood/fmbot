@@ -126,6 +126,8 @@ class ChatBackground:
             self.store.finish_reminder(row, result, self.clock())
 
     def _proactive_rooms(self, scopes: list[str]):
+        # 主动插话只限拟人全开群（2026-12-28 老大明确：未允许不开放，
+        # 不得扩到全部启用群）。拟人全关时无任何群主动说话。
         for scope in scopes:
             if scope.endswith("#light"):
                 continue

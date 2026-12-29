@@ -44,12 +44,23 @@ def _fmbot_service_token() -> str:
 
 
 _COUNTS_CACHE={}
+_COUNTS_CACHE_PATHS=("/v1/admin/groups/counts","/v1/admin/overview","/v1/config","/v1/admin/members")
+_COUNTS_CACHE_MAX=64
+
+def _counts_cache_put(path, value):
+    # 只缓存白名单路径（带 query 的变体也算），总量封顶、淘汰最旧，避免任意 GET 把缓存撑爆。
+    if path.split("?")[0] not in _COUNTS_CACHE_PATHS:
+        return
+    import time as _t
+    _COUNTS_CACHE[path]=(_t.time(),value)
+    while len(_COUNTS_CACHE)>_COUNTS_CACHE_MAX:
+        _COUNTS_CACHE.pop(min(_COUNTS_CACHE, key=lambda k: _COUNTS_CACHE[k][0]), None)
 
 def _fmbot_req(method: str, path: str, payload: dict | None = None, timeout: float = 15.0) -> dict:
     import time as _t
-    if method=="GET" and path.split("?")[0] in ("/v1/admin/groups/counts","/v1/admin/overview","/v1/config","/v1/admin/members"):
+    if method=="GET" and path.split("?")[0] in _COUNTS_CACHE_PATHS:
         _ent=_COUNTS_CACHE.get(path)
-        if _ent and _t.time()-_ent[0]<(15.0 if "counts" in path or "overview" in path else 60.0):
+        if _ent and _t.time()-_ent[0]<(30.0 if "counts" in path or "overview" in path else 60.0):
             return _ent[1]
     url = FMBOT_URL + path
     hdrs = {"Accept": "application/json"}
@@ -65,7 +76,7 @@ def _fmbot_req(method: str, path: str, payload: dict | None = None, timeout: flo
         with urlopen(req, timeout=timeout) as resp:
             _parsed=json.loads(resp.read().decode("utf-8", errors="replace"))
             if method=="GET" and isinstance(_parsed,dict):
-                _COUNTS_CACHE[path]=(_t.time(),_parsed)
+                _counts_cache_put(path,_parsed)
             return _parsed
     except HTTPError as exc:
         body = exc.read().decode("utf-8", errors="replace")
@@ -467,10 +478,17 @@ def _onebot_friend_map(force: bool = False) -> dict[str, dict]:
     return _ONEBOT_FRIENDS_CACHE["data"]
 
 
+_PRIVATE_STATS_FALLBACK_CACHE: dict = {"ts": 0.0, "data": None}
+
+
 def _private_chat_stats() -> dict[str, dict]:
     fb = _fmbot_req("GET", "/v1/admin/groups/counts")
     if isinstance(fb.get("private_stats"), dict):
         return {str(k): dict(v) for k, v in fb["private_stats"].items()}
+    # 回退全表 GROUP BY 缓存 30 秒，免得 groups 页每请求扫一遍 chat_log。
+    if _PRIVATE_STATS_FALLBACK_CACHE["data"] is not None and \
+            time.time() - float(_PRIVATE_STATS_FALLBACK_CACHE["ts"] or 0) < 30.0:
+        return {str(k): dict(v) for k, v in _PRIVATE_STATS_FALLBACK_CACHE["data"].items()}
     out: dict[str, dict] = {}
     try:
         import sqlite3
@@ -483,6 +501,7 @@ def _private_chat_stats() -> dict[str, dict]:
                     out[str(cid)] = {"platform": str(plat or ""), "messages": int(cnt or 0)}
         finally:
             conn.close()
+        _PRIVATE_STATS_FALLBACK_CACHE.update(ts=time.time(), data=dict(out))
     except Exception:
         pass
     return out
@@ -492,35 +511,101 @@ def _private_chat_ids() -> set[str]:
     return set(_private_chat_stats().keys())
 
 
-def read_state() -> dict:
+# state 文件读写：报错/审计先记内存、异步合并落盘。
+# 以前每条 record_error 都在全局 LOCK 内全量读+解析+序列化+写 400KB+ 的 state，
+# 慢接口/报错一多就把所有拿 LOCK 的请求串行堵住。现在：
+# - recent_errors / audit 以内存列表为准（首次从文件载入），record_* 只在锁内 append；
+# - 落盘由定时器合并（1.5s 内多条只写一次），全量读/写在后台线程做，不占全局 LOCK；
+# - read_state/write_state 都把内存里的 errors/audit 合并进去，读者立刻能看到新记录，
+#   其它写路径也不会把还没落盘的记录冲掉；
+# - 文件替换走专用锁 + 唯一临时文件，原子 replace，读者不拿锁也能读到完整文件。
+_STATE_FILE_LOCK = threading.Lock()
+_STATE_MEM: dict[str, list | None] = {"recent_errors": None, "audit": None}
+_STATE_FLUSH_TIMER: threading.Timer | None = None
+_STATE_FLUSH_DELAY = 1.5
+AUDIT_LIMIT = 200
+
+
+def _read_state_file() -> dict:
+    if not STATE_PATH.exists():
+        return {"groups": {}, "triggers": {}, "personas": {}, "models": {}, "audit": [], "config_versions": [], "recent_errors": [], "hidden_chats": [], "pinned_chats": [], "muted_chats": [], "unmuted_chats": []}
+    try:
+        value = json.loads(STATE_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        value = {}
+    if not isinstance(value, dict):
+        value = {}
+    return {
+        **{name: value.get(name, {}) for name in COLLECTIONS},
+        "audit": value.get("audit", [])[-AUDIT_LIMIT:],
+        "config_versions": value.get("config_versions", [])[-VERSION_LIMIT:],
+        "recent_errors": value.get("recent_errors", [])[-ERROR_LIMIT:],
+        "hidden_chats": [str(x) for x in (value.get("hidden_chats") or [])],
+        "pinned_chats": [str(x) for x in (value.get("pinned_chats") or [])],
+        "muted_chats": [str(x) for x in (value.get("muted_chats") or [])],
+        # 默认免打扰：未设置=免打扰，仅手动取消的记入 unmuted_chats 例外
+        "unmuted_chats": [str(x) for x in (value.get("unmuted_chats") or [])],
+    }
+
+
+def _state_mem_ensure() -> None:
+    """首次把文件里的 errors/audit 载入内存（调用方须持有 LOCK）。"""
+    if _STATE_MEM["recent_errors"] is not None:
+        return
+    state = _read_state_file()
+    _STATE_MEM["recent_errors"] = list(state.get("recent_errors") or [])
+    _STATE_MEM["audit"] = list(state.get("audit") or [])
+
+
+def _state_apply_mem(state: dict) -> dict:
     with LOCK:
-        if not STATE_PATH.exists():
-            return {"groups": {}, "triggers": {}, "personas": {}, "models": {}, "audit": [], "config_versions": [], "recent_errors": [], "hidden_chats": [], "pinned_chats": [], "muted_chats": [], "unmuted_chats": []}
-        try:
-            value = json.loads(STATE_PATH.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            value = {}
-        if not isinstance(value, dict):
-            value = {}
-        return {
-            **{name: value.get(name, {}) for name in COLLECTIONS},
-            "audit": value.get("audit", [])[-200:],
-            "config_versions": value.get("config_versions", [])[-VERSION_LIMIT:],
-            "recent_errors": value.get("recent_errors", [])[-ERROR_LIMIT:],
-            "hidden_chats": [str(x) for x in (value.get("hidden_chats") or [])],
-            "pinned_chats": [str(x) for x in (value.get("pinned_chats") or [])],
-            "muted_chats": [str(x) for x in (value.get("muted_chats") or [])],
-            # 默认免打扰：未设置=免打扰，仅手动取消的记入 unmuted_chats 例外
-            "unmuted_chats": [str(x) for x in (value.get("unmuted_chats") or [])],
-        }
+        if _STATE_MEM["recent_errors"] is not None:
+            state["recent_errors"] = list(_STATE_MEM["recent_errors"] or [])
+            state["audit"] = list(_STATE_MEM["audit"] or [])
+    return state
+
+
+def read_state() -> dict:
+    # 原子 replace 保证读到的要么是旧文件要么是新文件，不需要在全局锁内全量解析。
+    return _state_apply_mem(_read_state_file())
+
+
+def _write_state_text(text: str) -> None:
+    STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    temporary = STATE_PATH.with_suffix(STATE_PATH.suffix + f".tmp-{threading.get_ident()}")
+    temporary.write_text(text, encoding="utf-8")
+    temporary.replace(STATE_PATH)
 
 
 def write_state(state: dict) -> None:
+    _state_apply_mem(state)
+    text = json.dumps(state, ensure_ascii=False, indent=2)
+    with _STATE_FILE_LOCK:
+        _write_state_text(text)
+
+
+def _flush_state_mem() -> None:
+    """后台合并落盘：文件锁内重读最新文件再合并内存记录，避免冲掉并发的其它字段更新。"""
+    global _STATE_FLUSH_TIMER
     with LOCK:
-        STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        temporary = STATE_PATH.with_suffix(STATE_PATH.suffix + ".tmp")
-        temporary.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-        temporary.replace(STATE_PATH)
+        _STATE_FLUSH_TIMER = None
+    try:
+        with _STATE_FILE_LOCK:
+            state = _state_apply_mem(_read_state_file())
+            _write_state_text(json.dumps(state, ensure_ascii=False, indent=2))
+    except Exception:
+        pass  # 落盘失败不影响请求；内存里还在，下次 record_* 会再排一次
+
+
+def _schedule_state_flush() -> None:
+    """调用方须持有 LOCK；已有待落盘定时器就不重复排（合并写）。"""
+    global _STATE_FLUSH_TIMER
+    if _STATE_FLUSH_TIMER is not None:
+        return
+    timer = threading.Timer(_STATE_FLUSH_DELAY, _flush_state_mem)
+    timer.daemon = True
+    _STATE_FLUSH_TIMER = timer
+    timer.start()
 
 
 def sanitize_error(message: object) -> str:
@@ -534,24 +619,25 @@ def sanitize_error(message: object) -> str:
 
 
 def record_error(component: str, error: object, actor: str = "system", path: str | None = None) -> None:
+    item = {
+        "component": component,
+        "error": sanitize_error(error),
+        "actor": actor[:80] or "system",
+        "at": time.time(),
+    }
+    if path:
+        item["path"] = path
     with LOCK:
-        state = read_state()
-        item = {
-            "component": component,
-            "error": sanitize_error(error),
-            "actor": actor[:80] or "system",
-            "at": time.time(),
-        }
-        if path:
-            item["path"] = path
-        state["recent_errors"].append(item)
+        _state_mem_ensure()
+        errors = _STATE_MEM["recent_errors"] or []
+        errors.append(item)
         if component == "slow":
-            _slow = [x for x in state["recent_errors"] if x.get("component") == "slow"]
+            _slow = [x for x in errors if x.get("component") == "slow"]
             if len(_slow) > 200:
                 _drop = set(id(x) for x in _slow[:len(_slow)-200])
-                state["recent_errors"] = [x for x in state["recent_errors"] if id(x) not in _drop]
-        state["recent_errors"] = state["recent_errors"][-ERROR_LIMIT:]
-        write_state(state)
+                errors = [x for x in errors if id(x) not in _drop]
+        _STATE_MEM["recent_errors"] = errors[-ERROR_LIMIT:]
+        _schedule_state_flush()
 
 
 
@@ -1453,6 +1539,8 @@ def _merge_recalls(data: dict, chat: str, inject: bool = False) -> dict:
 
 
 def _recalls_filtered(chat, sender, query, date_from, date_to, limit, offset):
+    limit = max(1, min(200, int(limit or 30)))
+    offset = max(0, int(offset or 0))
     rows = []
     for rec in _recalls_all():
         row = _recall_row(rec)
@@ -1533,15 +1621,18 @@ def record_audit(action: str, collection: str, item_id: str, actor: str = "admin
         item_id = _v5.sanitize_audit_item(item_id)
     except Exception:
         item_id = sanitize_error(item_id)
-    state = read_state()
-    state["audit"].append({
-        "action": action,
-        "collection": collection,
-        "item_id": item_id,
-        "actor": actor[:80] or "admin",
-        "at": time.time(),
-    })
-    write_state(state)
+    with LOCK:
+        _state_mem_ensure()
+        audit = _STATE_MEM["audit"] or []
+        audit.append({
+            "action": action,
+            "collection": collection,
+            "item_id": item_id,
+            "actor": actor[:80] or "admin",
+            "at": time.time(),
+        })
+        _STATE_MEM["audit"] = audit[-AUDIT_LIMIT:]
+        _schedule_state_flush()
 
 
 def fetch_domain(path: str, query: str = "") -> dict:
@@ -2110,6 +2201,44 @@ def _int_arg(value: object, default: int = 0) -> int:
         return default
 
 
+_CRON_NAME_HINTS = (
+    ("fm-555-pregen", "555 赛文预生成"),
+    ("fm-nightly", "免费算力夜间任务"),
+    ("fm-alert", "服务看门狗告警"),
+    ("fm-mc-backup", "Minecraft 世界备份"),
+    ("contest_daily_sync", "赛文同步"),
+    ("digest", "群日报汇总"),
+    ("memory_distill", "记忆蒸馏"),
+    ("self_reflect", "夜间自省"),
+    ("self_mirror", "自省笔记镜像"),
+    ("ops_agent", "后台宿主机代理"),
+    ("acme.sh", "证书续期"),
+    ("tiger_daily", "虎杯日报"),
+    ("rank-library", "文库难度重算"),
+    ("typing_scores", "打字成绩同步"),
+    ("sync_contest_scores", "赛文成绩同步"),
+    ("memory_sleep", "记忆睡眠整理"),
+    ("fm-sentinel", "哨兵巡检"),
+    ("daily_self_audit", "每日自审"),
+    ("ai-contest", "AI 赛文"),
+    ("certbot", "证书续期"),
+)
+
+
+def _cron_timer_name(command: str) -> str:
+    for hint, label in _CRON_NAME_HINTS:
+        if hint in command:
+            return label
+    # 兜底：取命令里第一个像脚本/程序的词的 basename
+    for token in command.replace('"', " ").replace("'", " ").split():
+        if "=" in token and not token.startswith(("/", ".")):
+            continue
+        base = token.rstrip(";").rsplit("/", 1)[-1]
+        if base and base not in {"flock", "-n", "docker", "exec", "python3", "python", "bash", "sh", "root", "fm"}:
+            return base[:60]
+    return (command[:60] or "cron 任务")
+
+
 def filtered_audit(query: dict) -> list[dict]:
     state = read_state()
     actor = query_value(query, "actor").lower()
@@ -2478,8 +2607,7 @@ def validate_item(item: object) -> tuple[dict | None, str | None]:
 
 
 
-# ==================== 当前功能与状态（/now） ====================
-# 2026-11-14 所有者要求：后台跟上现在的功能。只读聚合，不写任何状态。
+# ==================== 只读聚合工具 ====================
 
 def _read_text(path: str, limit: int = 4096) -> str:
     try:
@@ -2577,6 +2705,28 @@ _QUOTA_CACHE: dict = {"ts": 0.0, "data": None}
 _IMG_CACHE: dict = {"ts": 0.0, "data": None}
 
 
+def _deepseek_bar(ds_info: dict, bar_status) -> dict:
+    """DeepSeek 余额条：按量计费没有总配额，条宽按明示刻度算真实比例。
+
+    以 10（元/美元）为满格：0.61 元就是 6.1% 的短条 + danger，
+    不再余额只要 >0 就画 100% 满格。余额未知时 pct 置空明说未知。
+    """
+    import re as _re_ds
+    bal_text = str(ds_info.get("balance") or "")
+    m = _re_ds.search(r"(\d+(?:\.\d+)?)", bal_text)
+    bal = float(m.group(1)) if m else None
+    if ds_info.get("status") == "exhausted" or bal == 0:
+        return {"label": "DeepSeek", "pct": 0, "pct_text": bal_text or "0",
+                "status": "danger", "countdown": ds_info.get("note") or "余额耗尽", "reset": ""}
+    if bal is None or ds_info.get("status") != "ok":
+        return {"label": "DeepSeek", "pct": None, "pct_text": bal_text or "未知",
+                "status": "unknown", "countdown": ds_info.get("note") or "未知", "reset": ""}
+    pct = round(min(100.0, bal / 10.0 * 100.0), 1)
+    return {"label": "DeepSeek", "pct": pct, "pct_text": bal_text,
+            "status": bar_status(pct),
+            "countdown": f"{ds_info.get('note') or '官方账户余额'} · 以 10 为满格", "reset": ""}
+
+
 def _collect_models_quota(force: bool = False) -> dict:
     """采集 Antigravity、Codex Plus 与 DeepSeek 实时额度状态（60 秒缓存，force 绕过）。"""
     if not force and _QUOTA_CACHE["data"] is not None and time.time() - _QUOTA_CACHE["ts"] < 60:
@@ -2654,7 +2804,8 @@ def _collect_models_quota_uncached(force: bool = False) -> dict:
 
     def _bar_status(pct_val):
         if pct_val is None:
-            return "abundant"
+            # pct 为空就是未知，不许当充足/满格展示。
+            return "unknown"
         if pct_val < _qa["danger_pct"]:
             return "danger"
         if pct_val < _qa["warn_pct"]:
@@ -2681,21 +2832,22 @@ def _collect_models_quota_uncached(force: bool = False) -> dict:
             gw_rst = str(q.get("gemini_weekly_reset_bj") or "")
             gw_cd = str(q.get("gemini_weekly_countdown") or "")
             agy_lines.append(
-                f"{short_id}{email_tag}：5h额度 {('已受限' if g5_dis else str(g5_pct) + '%')} · 周额度 {gw_pct}%"
+                f"{short_id}{email_tag}：5h额度 {('已受限' if g5_dis else (str(g5_pct) + '%' if g5_pct is not None else '未知'))}"
+                f" · 周额度 {(str(gw_pct) + '%') if gw_pct is not None else '未知'}"
             )
             bars = [
                 {
                     "label": "Gemini · 5h",
-                    "pct": 0 if g5_dis else (100 if g5_pct is None else g5_pct),
-                    "pct_text": "受限" if g5_dis else ("充足" if g5_pct is None else f"{g5_pct}%"),
+                    "pct": 0 if g5_dis else g5_pct,
+                    "pct_text": "受限" if g5_dis else ("未知" if g5_pct is None else f"{g5_pct}%"),
                     "status": "danger" if g5_dis else _bar_status(g5_pct),
                     "countdown": g5_cd or "周期内",
                     "reset": g5_rst,
                 },
                 {
                     "label": "Gemini · 周配额",
-                    "pct": 100 if gw_pct is None else gw_pct,
-                    "pct_text": "充足" if gw_pct is None else f"{gw_pct}%",
+                    "pct": gw_pct,
+                    "pct_text": "未知" if gw_pct is None else f"{gw_pct}%",
                     "status": _bar_status(gw_pct),
                     "countdown": gw_cd or "周期内",
                     "reset": gw_rst,
@@ -2704,29 +2856,29 @@ def _collect_models_quota_uncached(force: bool = False) -> dict:
         elif gem_p is not None:
             rst_txt = f" ({rst_bj} 重置)" if rst_bj else ""
             if gem_k == "周额度":
-                agy_lines.append(f"{short_id}{email_tag}：5h额度 充足 · 周额度 {gem_p}%{rst_txt}")
+                agy_lines.append(f"{short_id}{email_tag}：5h额度 未知 · 周额度 {gem_p}%{rst_txt}")
                 bars = [
-                    {"label": "Gemini · 5h", "pct": 100, "pct_text": "充足", "status": "abundant", "countdown": "未受限", "reset": ""},
+                    {"label": "Gemini · 5h", "pct": None, "pct_text": "未知", "status": "unknown", "countdown": "未上报", "reset": ""},
                     {"label": "Gemini · 周配额", "pct": gem_p, "pct_text": f"{gem_p}%", "status": _bar_status(gem_p), "countdown": cd_str or "周期内", "reset": rst_bj},
                 ]
             else:
-                agy_lines.append(f"{short_id}{email_tag}：5h额度 {gem_p}%{rst_txt} · 周额度 充足")
+                agy_lines.append(f"{short_id}{email_tag}：5h额度 {gem_p}%{rst_txt} · 周额度 未知")
                 bars = [
                     {"label": "Gemini · 5h", "pct": gem_p, "pct_text": f"{gem_p}%", "status": _bar_status(gem_p), "countdown": cd_str or "周期内", "reset": rst_bj},
-                    {"label": "Gemini · 周配额", "pct": 100, "pct_text": "充足", "status": "abundant", "countdown": "未受限", "reset": ""},
+                    {"label": "Gemini · 周配额", "pct": None, "pct_text": "未知", "status": "unknown", "countdown": "未上报", "reset": ""},
                 ]
         elif q.get("limited"):
             rst = f" · 预计 {q['reset_hint']} 后恢复" if q.get("reset_hint") else ""
             agy_lines.append(f"{short_id}{email_tag}：已限流{rst}")
             bars = [
                 {"label": "Gemini · 5h", "pct": 0, "pct_text": "0%", "status": "danger", "countdown": str(q.get("reset_hint") or "限流中"), "reset": ""},
-                {"label": "Gemini · 周配额", "pct": 100, "pct_text": "未知", "status": "abundant", "countdown": "-", "reset": ""},
+                {"label": "Gemini · 周配额", "pct": None, "pct_text": "未知", "status": "unknown", "countdown": "-", "reset": ""},
             ]
         else:
-            agy_lines.append(f"{short_id}{email_tag}：正常可用")
+            agy_lines.append(f"{short_id}{email_tag}：正常可用（额度未知）")
             bars = [
-                {"label": "Gemini · 5h", "pct": 100, "pct_text": "可用", "status": "abundant", "countdown": "正常", "reset": ""},
-                {"label": "Gemini · 周配额", "pct": 100, "pct_text": "可用", "status": "abundant", "countdown": "正常", "reset": ""},
+                {"label": "Gemini · 5h", "pct": None, "pct_text": "未知", "status": "unknown", "countdown": "正常可用", "reset": ""},
+                {"label": "Gemini · 周配额", "pct": None, "pct_text": "未知", "status": "unknown", "countdown": "正常可用", "reset": ""},
             ]
         account_cards.append({
             "id": f"agy_{a.get('id')}",
@@ -2739,11 +2891,14 @@ def _collect_models_quota_uncached(force: bool = False) -> dict:
     if agy_fb.get("active"):
         agy_lines.append(f"当前接力中：{agy_fb.get('tier') or agy_fb.get('target')}")
 
+    # Codex 当前无订阅（2026-12-29 用户明说）：桥接仍可能上报旧额度百分比，
+    # 不能当真实可用额度画满格。卡片降级展示：pct 置空明说无订阅，
+    # 桥接原始行只留在 channels 明细里供参考。
     codex_bars = []
     for cln in codex_lines:
         lbl = "Codex · 5h" if "5 小时" in cln else ("Codex · 7天" if "7 天" in cln else "Codex")
         m_pct = _re.search(r"(\d+(?:\.\d+)?)%", cln)
-        pct_v = float(m_pct.group(1)) if m_pct else 100.0
+        pct_v = float(m_pct.group(1)) if m_pct else None
         m_rst = _re.search(r"(\d{2}-\d{2}\s+\d{2}:\d{2})", cln)
         rst_s = m_rst.group(1) if m_rst else ""
         cd_s = ""
@@ -2763,19 +2918,23 @@ def _collect_models_quota_uncached(force: bool = False) -> dict:
                 cd_s = rst_s
         codex_bars.append({
             "label": lbl,
-            "pct": pct_v,
-            "pct_text": f"{int(pct_v) if pct_v.is_integer() else pct_v}%",
-            "status": _bar_status(pct_v),
-            "countdown": cd_s or "正常",
-            "reset": rst_s,
+            "pct": None,
+            "pct_text": "无订阅",
+            "status": "unknown",
+            "countdown": "无订阅 · 降级展示",
+            "reset": "",
+            "bridge_pct": pct_v,
         })
     if not codex_bars:
-        codex_bars = [{"label": "Codex 状态", "pct": 100 if codex_ok else 0, "pct_text": "在线" if codex_ok else "离线", "status": "ok" if codex_ok else "danger", "countdown": codex_detail, "reset": ""}]
+        codex_bars = [{"label": "Codex 状态", "pct": None, "pct_text": "无订阅", "status": "unknown",
+                       "countdown": ("桥接在线" if codex_ok else "桥接离线") + " · 无订阅 · 降级展示", "reset": ""}]
     account_cards.append({
         "id": "codex_plus",
-        "title": "Codex Plus (GPT)",
-        "subtitle": codex_detail,
-        "tier": "PLUS-TIER",
+        "title": "Codex (GPT) · 无订阅",
+        "subtitle": codex_detail + " · 无订阅，降级展示（接力保留，不计入可用额度）",
+        "tier": "无订阅",
+        "degraded": True,
+        "subscription": "none",
         "is_current": bool(agy_fb.get("active") and "codex" in str(agy_fb.get("target") or "").lower()),
         "bars": codex_bars,
     })
@@ -2786,7 +2945,9 @@ def _collect_models_quota_uncached(force: bool = False) -> dict:
     tv_lim = sum(x["limit"] for x in ok_tv)
     tv_pct = round(tv_rem * 100.0 / tv_lim, 1) if tv_lim else 0.0
     if not ok_tv and any(x.get("rate_limited") for x in tv_list):
-        tv_bar = {"label": "Tavily 双号", "pct": 100.0, "pct_text": "查询限流", "status": "warn", "countdown": f"{len(tv_list)} 个账号 · 5分后重查", "reset": "每月1日重置"}
+        tv_bar = {"label": "Tavily 双号", "pct": None, "pct_text": "未知（查询限流）", "status": "unknown", "countdown": f"{len(tv_list)} 个账号 · 5分后重查", "reset": "每月1日重置"}
+    elif not ok_tv or not tv_lim:
+        tv_bar = {"label": "Tavily 双号", "pct": None, "pct_text": "未知", "status": "unknown", "countdown": f"{len(tv_list)} 个账号 · 查询失败", "reset": "每月1日重置"}
     else:
         tv_cd = f"{len(tv_list)} 个账号 · 缓存" if any(x.get("stale") for x in ok_tv) else f"{len(tv_list)} 个账号"
         tv_bar = {"label": "Tavily 双号", "pct": tv_pct, "pct_text": f"{tv_rem}/{tv_lim}", "status": _bar_status(tv_pct), "countdown": tv_cd, "reset": "每月1日重置"}
@@ -2798,7 +2959,7 @@ def _collect_models_quota_uncached(force: bool = False) -> dict:
         "is_current": False,
         "bars": [
             tv_bar,
-            {"label": "DeepSeek", "pct": 100 if ds_info["status"] == "ok" else 0, "pct_text": ds_info["balance"] or "未知", "status": "ok" if ds_info["status"] == "ok" else "danger", "countdown": ds_info["note"], "reset": ""},
+            _deepseek_bar(ds_info, _bar_status),
         ],
     })
     return {
@@ -2814,7 +2975,7 @@ def _collect_models_quota_uncached(force: bool = False) -> dict:
         },
         "channels": [
             {"id": "antigravity", "name": "Antigravity 订阅", "ok": agy_ok, "badge": f"{acc_ready} 号在线" if agy_ok else "离线", "detail": f"桥接在线 · {agy_model}" if agy_ok else "桥接离线", "lines": agy_lines, "note": "实时查询 daily-cloudcode-pa 配额"},
-            {"id": "codex", "name": "Codex Plus (GPT)", "ok": codex_ok, "badge": codex_badge, "detail": codex_detail, "lines": codex_lines, "note": "按 5 小时与每周滑动窗口限额计费"},
+            {"id": "codex", "name": "Codex (GPT) · 无订阅", "ok": codex_ok, "badge": "无订阅", "detail": codex_detail + " · 无订阅，降级展示", "lines": codex_lines, "note": "无订阅：桥接上报的旧额度百分比不计入可用额度，仅供参考"},
             {"id": "deepseek", "name": "DeepSeek API", "ok": ds_info["status"] == "ok", "badge": ds_info["balance"] or "按量计费", "detail": ds_info["note"], "lines": [], "note": "实时查询 api.deepseek.com/user/balance"},
         ],
     }
@@ -3007,7 +3168,7 @@ def _format_quota_summary_text() -> str:
             for ln in ch.get("lines") or ["暂无账号数据"]:
                 lines.append(f"  · {ln}")
         elif cid == "codex":
-            lines.append(f"- Codex Plus (GPT)（{ch.get('detail') or ch.get('badge')}）：")
+            lines.append(f"- Codex (GPT) · 无订阅（{ch.get('detail') or ch.get('badge')}）：")
             for ln in ch.get("lines") or ["暂无额度数据"]:
                 lines.append(f"  · {ln}")
         elif cid == "deepseek":
@@ -3026,76 +3187,6 @@ def _format_quota_summary_text() -> str:
         lines.append(f"  · {im.get('provider')} [{role}] ({im.get('model')}): {im.get('quota_text') or '未查询'}")
     return "\n".join(lines)
 
-
-def now_snapshot() -> dict:
-    import os
-    import time
-
-    config_path = "/runtime/config.toml"
-    config = _parse_toml_scalars(_read_text(config_path, 200000))
-    try:
-        config_mtime = time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(config_path)))
-    except OSError:
-        config_mtime = ""
-
-    # 拟人会话清单：优先 scopes.txt；现在实际写在 proactive.txt 的第一列
-    scopes = [line.strip() for line in _read_text("/runtime/humanlike/scopes.txt").splitlines() if line.strip()]
-    proactive_raw = _read_text("/runtime/humanlike/proactive.txt", 8192)
-    proactive_scopes = []
-    for row in proactive_raw.splitlines():
-        key = row.split("\t")[0].strip() if "\t" in row else row.split()[0].strip() if row.strip() else ""
-        if key and key not in proactive_scopes:
-            proactive_scopes.append(key)
-    if proactive_scopes:
-        scopes = proactive_scopes + [s for s in scopes if s not in proactive_scopes]
-    try:
-        humanlike_files = sorted(os.listdir("/runtime/humanlike"))
-    except OSError:
-        humanlike_files = []
-
-    domain_health = fetch_domain("/health")
-    domain_stats = fetch_domain("/stats")
-    stats = {}
-    if isinstance(domain_stats, dict):
-        inner = domain_stats.get("data")
-        stats = inner if isinstance(inner, dict) else domain_stats
-        if isinstance(stats.get("tables"), dict):
-            stats = stats["tables"]
-
-    return {
-        "generated_at": time.time(),
-        "bot": {
-            "model": config.get("model", ""),
-            "reasoning_effort": config.get("reasoning_effort", ""),
-            "agent_max_turns": config.get("agent_max_turns", ""),
-            "recent_context_chars": config.get("recent_chat_context_max_chars", ""),
-            "recent_context_limit": config.get("recent_chat_context_limit", ""),
-            "system_prompt_chars": len(config.get("system_prompt", "")),
-            "config_mtime": config_mtime,
-        },
-        "humanlike": {
-            "scopes": scopes,
-            "scope_count": len(scopes),
-            "proactive": _read_text("/runtime/humanlike/proactive.txt", 512).strip(),
-            "files": humanlike_files,
-        },
-        "chat": _sqlite_counts(),
-        "domain": {
-            "health_ok": bool(isinstance(domain_health, dict) and (domain_health.get("ok") or domain_health.get("status") in ("ok", "healthy"))),
-            "stats": stats if isinstance(stats, dict) else {},
-        },
-        "features": {
-            "capabilities": NOW_CAPABILITIES,
-            "commands": NOW_COMMANDS,
-            "note": "能力清单更新于 2026-11-14；拟人模式是否生效以「已开启会话」为准。",
-        },
-    }
-
-
-# ══════════════════════════════════════════════════════════════════════
-# v3 扩展辅助（2026-11-15）：通用只读 domain 代理 / 会话 / Token / 自检 HTTP 探针
-# 放在 class Api 之前，供 handle_api_v2 分派和自检使用。
-# ══════════════════════════════════════════════════════════════════════
 
 def _mask_session_id(session_id: object) -> str:
     text = str(session_id or "")
@@ -3407,7 +3498,16 @@ SELFTEST_READONLY_DENY_PROBES: list[tuple[str, str, str]] = [
 ]
 
 
+class _BodyTooLarge(Exception):
+    pass
+
+
 class Api(BaseHTTPRequestHandler):
+    _response_started = False
+
+    def send_response(self, code, message=None):  # noqa: D102 - 标记响应已开始，顶层兜底据此决定能否再发 JSON
+        self._response_started = True
+        super().send_response(code, message)
     server_version = "FMControl/0.1"
     protocol_version = "HTTP/1.1"
     timeout = 30
@@ -3661,9 +3761,33 @@ class Api(BaseHTTPRequestHandler):
     def send_error_json(self, status: int, message: str) -> None:
         self.send_json(status, {"ok": False, "error": message})
 
-    def read_json(self) -> object:
+    # 请求体上限：默认 2MB；带图发送（actions/run 的 image_base64）单独放宽到 14MB。
+    READ_JSON_MAX_BYTES = 2 * 1024 * 1024
+    READ_JSON_IMAGE_MAX_BYTES = 14 * 1024 * 1024
+
+    def read_json(self, max_bytes: int | None = None) -> object:
         try:
             length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            return None
+        limit = max_bytes or self.READ_JSON_MAX_BYTES
+        if length < 0:
+            self.close_connection = True
+            return None
+        if length > limit:
+            # 超限拒绝：64MB 内把 body 排空再回 413（不进内存），
+            # 免得客户端还在发送就被断连接、连错误 JSON 都收不到；更大的直接关。
+            if length <= 64 * 1024 * 1024:
+                remaining = length
+                while remaining > 0:
+                    chunk = self.rfile.read(min(65536, remaining))
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+            else:
+                self.close_connection = True
+            raise _BodyTooLarge(f"请求体过大（上限 {limit // (1024 * 1024)}MB）")
+        try:
             return json.loads(self.rfile.read(length).decode("utf-8"))
         except (ValueError, json.JSONDecodeError, UnicodeDecodeError):
             return None
@@ -3699,7 +3823,7 @@ class Api(BaseHTTPRequestHandler):
         record_audit("rpc", "rpc", method, "admin")
         self.send_json(HTTPStatus.OK if result.get("ok") else HTTPStatus.BAD_GATEWAY, result)
 
-    def do_GET(self) -> None:
+    def _do_GET(self) -> None:
         request = urlparse(self.path)
         if request.path in ("/login", "/login.html"):
             # QA P2-2：/login.html 直接访问以前会落到 require_auth 返回 401 JSON；
@@ -3718,7 +3842,21 @@ class Api(BaseHTTPRequestHandler):
                 asset_ver = str(max((int(os.path.getmtime(os.path.join(_sdir, f))) for f in os.listdir(_sdir) if os.path.isfile(os.path.join(_sdir, f))), default=0))
             except Exception:
                 asset_ver = "0"
-            self.send_json(HTTPStatus.OK, {"ok": True, "service": "fm-control-center", "auth_required": True, "asset_ver": asset_ver})
+            try:
+                import api_v2 as _v2_health
+                _presence = _v2_health.bot_presence()
+            except Exception:
+                _presence = {}
+            _model = str(_presence.get("model") or "")
+            self.send_json(HTTPStatus.OK, {"ok": True, "service": "fm-control-center", "auth_required": True, "asset_ver": asset_ver,
+                                           "bot_online": bool(_presence.get("bot_online")),
+                                           "fmbot_online": bool(_presence.get("fmbot_online")),
+                                           "bridge_online": bool(_presence.get("bridge_online")),
+                                           "fmbot_error": str(_presence.get("fmbot_error") or ""),
+                                           "bridge_error": str(_presence.get("bridge_error") or ""),
+                                           "active_model": _model,
+                                           "primary_provider": "agy" if _presence.get("bridge_online") else "",
+                                           "reasoning_effort": _model.rsplit("-", 1)[-1] if _model.endswith(("-low", "-medium", "-high")) else ""})
         elif request.path == "/api/auth/me":
             session = self.current_session()
             if not session:
@@ -3733,32 +3871,40 @@ class Api(BaseHTTPRequestHandler):
             self.send_json(HTTPStatus.OK, {"ok": True, "summary_text": _format_quota_summary_text()})
         elif request.path == "/api/auth/tokens":
             self.handle_token_list()
-        elif request.path in {"/console", "/now"}:
+        elif request.path == "/console":
             if not self.require_auth(api=False):
                 return
-            self.send_static("index.html" if request.path == "/console" else "now.html")
+            self.send_static("index.html")
+        elif request.path in {"/now", "/classic"}:
+            # 旧入口已退役（now.html/经典版无引用）：书签跳回新版首页，不再发旧页面。
+            self.send_response(HTTPStatus.FOUND)
+            self.send_header("Location", "/")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         elif not self.require_auth():
             return
-        elif request.path == "/api/now":
-            self.send_json(HTTPStatus.OK, {"ok": True, "data": now_snapshot()})
         elif request.path.startswith("/api/v2/"):
             self.handle_api_v2(request)
         elif request.path == "/api/search":
             keyword = parse_qs(request.query).get("q", [""])[0]
             self.send_json(HTTPStatus.OK, {"ok": True, "data": global_search(keyword)})
         elif request.path == "/api/overview":
+            # 四个外呼并行；/stats 只取一次复用（以前串行且重复调两次）。
+            with ThreadPoolExecutor(max_workers=4) as _pool:
+                _f_health = _pool.submit(fetch_domain, "/health")
+                _f_stats = _pool.submit(fetch_domain, "/stats")
+                _f_archive = _pool.submit(fetch_domain, "/archive/status")
+                _f_rpc = _pool.submit(fetch_rpc, "config.snapshot")
+                _health, _stats = _f_health.result(), _f_stats.result()
+                _archive, _rpc_snap = _f_archive.result(), _f_rpc.result()
             self.send_json(HTTPStatus.OK, {
                 "ok": True,
                 "generated_at": time.time(),
-                "domain": fetch_domain("/health"),
-                "stats": fetch_domain("/stats"),
-                "archive": fetch_domain("/archive/status"),
-                # P2: 同上，改成从机器人快照与 domain 统计算，而不是中控本地集合。
-                # 这个分支里没有 stats / rpc_snapshot 变量，所以自己取一次。
-                "state": config_state_from_snapshot(
-                    fetch_rpc("config.snapshot"),
-                    fetch_domain("/stats"),
-                ),
+                "domain": _health,
+                "stats": _stats,
+                "archive": _archive,
+                "state": config_state_from_snapshot(_rpc_snap, _stats),
             })
         elif request.path == "/api/observability/overview":
             self.send_json(HTTPStatus.OK, observability_overview(parse_qs(request.query)))
@@ -3866,8 +4012,6 @@ class Api(BaseHTTPRequestHandler):
             self.collection_get(request.path.removeprefix("/api/collections/"), parse_qs(request.query))
         elif request.path == "/":
             # 统一从 index.html 返回最新前端入口，避免与旧 console.html hash 脱节白屏
-            self.send_static("index.html")
-        elif request.path == "/classic":
             self.send_static("index.html")
         elif request.path.startswith("/static/"):
             self.send_static(request.path.removeprefix("/static/"))
@@ -3979,14 +4123,26 @@ class Api(BaseHTTPRequestHandler):
                     arg("future").lower() in {"1", "true", "yes", "on"},
                 )
                 if isinstance(data, dict):
-                    data["system_timers"] = [
-                        {"name": "群日报 AI 话题总结", "cron": "每天 23:59", "note": "自动生成存档，打开日报页直接看"},
-                        {"name": "赛文同步", "cron": "每天 00:05", "note": "文库服务同步当日赛文"},
-                        {"name": "群日报数据汇总", "cron": "每天 00:30", "note": "汇总昨日数据"},
-                        {"name": "记忆蒸馏", "cron": "每天 03:30", "note": "夜间整理记忆"},
-                        {"name": "免费算力夜间任务", "cron": "每天 03:40", "note": "记忆/诊断/质检/代码审查等"},
-                        {"name": "QQ 空间自动说说", "cron": "早起/午饭/傍晚/睡前各 1 条", "note": "每天硬上限 4 条"},
-                    ]
+                    # 系统定时读宿主机真 crontab（ops 代理，缓存+后台刷新不阻塞本页），
+                    # 不再写死清单——写死的和实际 cron 对不上只会误导。
+                    try:
+                        _cron = v4.ops_cron_list("0", "")
+                    except Exception:
+                        _cron = {}
+                    _timers = []
+                    for _e in (_cron.get("entries") or []):
+                        if not isinstance(_e, dict) or _e.get("env"):
+                            continue
+                        _cmd = str(_e.get("command") or "").strip()
+                        _name = _cron_timer_name(_cmd)
+                        _timers.append({
+                            "name": _name,
+                            "cron": str(_e.get("schedule") or ""),
+                            "note": (str(_e.get("source") or "crontab") + " · " + _cmd)[:220],
+                        })
+                    data["system_timers"] = _timers
+                    data["system_timers_source"] = _cron.get("source") or "host-ops-agent:crontab"
+                    data["system_timers_warming"] = bool(_cron.get("warming"))
             elif route == "scheduled/cancel":
                 if self.command != "POST":
                     method_not_allowed("POST")
@@ -4037,9 +4193,28 @@ class Api(BaseHTTPRequestHandler):
                         f_hl = pool.submit(_fmbot_req, "GET", "/v1/humanlike", None, 4.0)
                         f_rf = pool.submit(_fmbot_req, "GET", "/v1/reflections", None, 4.0)
                         f_soc = pool.submit(_fmbot_req, "GET", "/v1/social?limit=50", None, 4.0)
+                        _health = f_h.result()
+                        _config = f_c.result()
+                        try:
+                            _canon = v2.canonical_model_state()
+                        except Exception:
+                            _canon = {}
+                        if isinstance(_canon, dict) and _canon.get("model"):
+                            for _d in (_health, _config):
+                                if isinstance(_d, dict):
+                                    _d["active_model"] = str(_canon["model"])
+                                    _d["primary_provider"] = str(_canon.get("provider") or _d.get("primary_provider") or "")
+                                    if _canon.get("effort"):
+                                        _d["reasoning_effort"] = str(_canon["effort"])
+                                    if _canon.get("provider") == "agy":
+                                        _d["agy_model"] = str(_canon["model"])
+                                    elif _canon.get("provider") == "codex":
+                                        _d["codex_model"] = str(_canon["model"])
+                                    elif _canon.get("provider") == "deepseek":
+                                        _d["deepseek_model"] = str(_canon["model"])
                         data = {
-                            "health": f_h.result(),
-                            "config": f_c.result(),
+                            "health": _health,
+                            "config": _config,
                             "skills": (f_s.result().get("skills") or []),
                             "builtin_skills": (f_s.result().get("builtin_skills") or []),
                             "goals": (f_g.result().get("goals") or []),
@@ -4057,7 +4232,10 @@ class Api(BaseHTTPRequestHandler):
                     _off = max(0, _int_arg(arg("offset", "0"), 0))
                     data = _fmbot_req("GET", f"/v1/traces?limit={_lim}&offset={_off}", None, 6.0)
                 elif sub == "social" and self.command == "GET":
-                    data = _fmbot_req("GET", "/v1/social?limit=" + (arg("limit", "100") or "100") + ("&status=" + arg("status") if arg("status") else ""), None, 6.0)
+                    _soc_q = {"limit": max(1, min(200, _int_arg(arg("limit", "100"), 100)))}
+                    if arg("status"):
+                        _soc_q["status"] = arg("status")
+                    data = _fmbot_req("GET", "/v1/social?" + urlencode(_soc_q), None, 6.0)
                 else:
                     if self.command != "POST":
                         method_not_allowed("POST")
@@ -4108,8 +4286,8 @@ class Api(BaseHTTPRequestHandler):
             elif route == "members":
                 data = v2.member_search(arg("q"))
             elif route == "messages":
-                _msg_limit = _int_arg(arg("limit", "100"), 100)
-                _msg_offset = _int_arg(arg("offset", "0"), 0)
+                _msg_limit = max(1, min(200, _int_arg(arg("limit", "100"), 100)))
+                _msg_offset = max(0, min(100000, _int_arg(arg("offset", "0"), 0)))
                 _msg_images = arg("has_images").lower() in {"1", "true", "yes", "on"}
                 if arg("recalls_only").lower() in {"1", "true", "yes", "on"}:
                     data = _enrich_message_rows(v5.decode_message_rows(_recalls_filtered(
@@ -4154,14 +4332,25 @@ class Api(BaseHTTPRequestHandler):
                 self.send_bytes(HTTPStatus.OK, raw_bytes, mime)
                 return
             elif route == "tools/audit":
-                data = v2.tools_audit(int(arg("days", "7") or 7), arg("tool"), arg("status"), int(arg("limit", "200") or 200))
+                data = v2.tools_audit(max(1, min(90, _int_arg(arg("days", "7"), 7))), arg("tool"), arg("status"),
+                                      max(1, min(500, _int_arg(arg("limit", "200"), 200))))
             elif route == "tools/stats":
                 data = v2.tools_stats(_int_arg(arg("days", "7"), 7))
             elif route == "groups":
-                raw = v2.groups_overview(fetch_domain)
-                ob_map = _onebot_group_map()
-                ob_friends = _onebot_friend_map()
-                priv_stats = _private_chat_stats()
+                # 外呼并行：groups_overview / OneBot 群 / OneBot 好友 /
+                # 私聊统计 / registry 互不依赖，以前全串行。
+                with ThreadPoolExecutor(max_workers=5) as _pool:
+                    _f_raw = _pool.submit(v2.groups_overview, fetch_domain)
+                    _f_obg = _pool.submit(_onebot_group_map)
+                    _f_obf = _pool.submit(_onebot_friend_map)
+                    _f_priv = _pool.submit(_private_chat_stats)
+                    _f_reg = _pool.submit(_fmbot_req, "GET", "/v1/registry", None, 4.0)
+                    raw = _f_raw.result()
+                    ob_map = _f_obg.result()
+                    ob_friends = _f_obf.result()
+                    priv_stats = _f_priv.result()
+                    _reg = _f_reg.result() or {}
+                _switch_ctx = raw.pop("_switch_ctx", {}) if isinstance(raw, dict) else {}
                 aliases = v2._load_group_aliases() if hasattr(v2, "_load_group_aliases") else {}
                 hidden = {str(x) for x in (read_state().get("hidden_chats") or [])}
                 hl_scopes = set(v2.humanlike_scopes())
@@ -4225,12 +4414,8 @@ class Api(BaseHTTPRequestHandler):
                         "max_member_count": 0,
                         "can_leave": uid in ob_friends,
                     })
-                try:
-                    _reg = _fmbot_req("GET", "/v1/registry", None, 4.0)
-                    _reg_groups = _reg.get("groups") or {}
-                    _reg_friends = _reg.get("friends") or {}
-                except Exception:
-                    _reg_groups, _reg_friends = {}, {}
+                _reg_groups = _reg.get("groups") or {} if isinstance(_reg, dict) else {}
+                _reg_friends = _reg.get("friends") or {} if isinstance(_reg, dict) else {}
                 for _it in enriched:
                     _gid = str(_it.get("group_id") or "")
                     _is_priv = _it.get("platform") == "private"
@@ -4251,13 +4436,20 @@ class Api(BaseHTTPRequestHandler):
                     _it["group_name"] = _it["name"]
                 # OneBot 独有群（不在 domain 列表）补齐开关总览字段，与 groups_overview 同口径
                 if any(x.get("platform") == "qq" and not x.get("switches") for x in enriched):
-                    try:
-                        _cfg2 = _fmbot_req("GET", "/v1/config", None, 4.0)
-                        _act2 = {str(x) for x in (_cfg2.get("active_groups") or [])}
-                        _beh2 = _fmbot_req("GET", "/v1/behavior/overview", None, 6.0)
-                        _stash2 = _beh2.get("saved_image") if isinstance(_beh2.get("saved_image"), dict) else {}
-                    except Exception:
-                        _act2, _stash2 = set(), {}
+                    if isinstance(_switch_ctx, dict) and _switch_ctx:
+                        # 复用 groups_overview 已取的 config/behavior，不再外呼。
+                        _act2 = {str(x) for x in (_switch_ctx.get("active_groups") or [])}
+                        _stash2 = _switch_ctx.get("saved_image") if isinstance(_switch_ctx.get("saved_image"), dict) else {}
+                    else:
+                        try:
+                            with ThreadPoolExecutor(max_workers=2) as _pool2:
+                                _f_c2 = _pool2.submit(_fmbot_req, "GET", "/v1/config", None, 4.0)
+                                _f_b2 = _pool2.submit(_fmbot_req, "GET", "/v1/behavior/overview", None, 6.0)
+                                _cfg2, _beh2 = _f_c2.result(), _f_b2.result()
+                            _act2 = {str(x) for x in (_cfg2.get("active_groups") or [])}
+                            _stash2 = _beh2.get("saved_image") if isinstance(_beh2.get("saved_image"), dict) else {}
+                        except Exception:
+                            _act2, _stash2 = set(), {}
                     for _x in enriched:
                         if _x.get("platform") == "qq" and not _x.get("switches"):
                             _g2 = str(_x.get("group_id") or "")
@@ -4592,7 +4784,7 @@ class Api(BaseHTTPRequestHandler):
                 record_audit("delete" if act != "restore_all" else "restore", "chats", cid or "all", actor)
                 data = {"ok": True, "hidden_count": len(hidden)}
             elif route == "actions/run" and self.command == "POST":
-                payload = self.read_json() or {}
+                payload = self.read_json(self.READ_JSON_IMAGE_MAX_BYTES) or {}
                 action_name = str(payload.get("name") or "")
                 if action_name == "send_message":
                     chat_id_raw = str(payload.get("chat_id") or "").strip()
@@ -5352,7 +5544,17 @@ class Api(BaseHTTPRequestHandler):
                     headers={"Content-Type": "application/json"},
                     method="POST",
                 )
-                data = json.loads(urlopen(req, timeout=8.0).read().decode("utf-8"))
+                try:
+                    data = json.loads(urlopen(req, timeout=8.0).read().decode("utf-8"))
+                except HTTPError as exc:
+                    err_body = exc.read().decode("utf-8", errors="ignore")
+                    try:
+                        err_j = json.loads(err_body)
+                        raise v2.ApiError(str(err_j.get("error") or err_body), exc.code)
+                    except v2.ApiError:
+                        raise
+                    except Exception:
+                        raise v2.ApiError(err_body or str(exc), exc.code)
                 record_audit("select", f"proxy:{group_name}", node_name, actor)
             elif route == "proxy/test":
                 if self.command != "POST":
@@ -5597,7 +5799,10 @@ class Api(BaseHTTPRequestHandler):
                     pass
                 record_audit("reconcile", "sync", "simulate" if (payload or {}).get("simulate") else "real", actor)
             elif route == "social/events":
-                data = _fmbot_req("GET", "/v1/social?limit=" + (arg("limit", "100") or "100") + ("&status=" + arg("status") if arg("status") else ""), None, 6.0)
+                _soc_q = {"limit": max(1, min(200, _int_arg(arg("limit", "100"), 100)))}
+                if arg("status"):
+                    _soc_q["status"] = arg("status")
+                data = _fmbot_req("GET", "/v1/social?" + urlencode(_soc_q), None, 6.0)
             elif route in ("social/decide", "social/simulate"):
                 if self.command != "POST":
                     method_not_allowed("POST"); return
@@ -5666,13 +5871,19 @@ class Api(BaseHTTPRequestHandler):
             else:
                 self.send_error_json(HTTPStatus.NOT_FOUND, "未知的 v2 接口")
                 return
+        except _BodyTooLarge:
+            raise
         except v2.ApiError as exc:
             record_error("v2", exc.message, actor, request.path)
-            self.send_error_json(exc.status, exc.message)
+            # 5xx 的 message 可能带上游原文/路径/连接串，对外只给人话，细节进错误记录。
+            if int(exc.status or 500) >= 500:
+                self.send_error_json(exc.status, "服务暂时不可用，请稍后重试。")
+            else:
+                self.send_error_json(exc.status, exc.message)
             return
         except Exception as exc:  # noqa: BLE001
-            record_error("v2", f"v2 接口失败：{exc}", actor, request.path)
-            self.send_error_json(HTTPStatus.INTERNAL_SERVER_ERROR, f"v2 接口失败：{exc}")
+            record_error("v2", f"v2 接口失败：{type(exc).__name__}: {exc}", actor, request.path)
+            self.send_error_json(HTTPStatus.INTERNAL_SERVER_ERROR, "服务内部错误，请稍后重试。")
             return
         self.send_json(HTTPStatus.OK, {"ok": True, "data": data})
 
@@ -6138,7 +6349,7 @@ class Api(BaseHTTPRequestHandler):
                     "安全断言 security:readonly-* 用临时只读会话验证 403/脱敏，不产生副作用。",
         }})
 
-    def do_POST(self) -> None:
+    def _do_POST(self) -> None:
         request = urlparse(self.path)
         if request.path.startswith("/api/v2/"):
             if not self.require_auth():
@@ -6249,7 +6460,7 @@ class Api(BaseHTTPRequestHandler):
         else:
             self.send_error_json(HTTPStatus.NOT_FOUND, "接口不存在。")
 
-    def do_PUT(self) -> None:
+    def _do_PUT(self) -> None:
         request = urlparse(self.path)
         if not self.require_admin():
             return
@@ -6348,7 +6559,7 @@ class Api(BaseHTTPRequestHandler):
         record_audit("update" if replace else "create", collection, target_id, actor)
         self.send_json(HTTPStatus.OK, {"ok": True, "item": item})
 
-    def do_DELETE(self) -> None:
+    def _do_DELETE(self) -> None:
         request = urlparse(self.path)
         if request.path.startswith("/api/auth/tokens/"):
             if not self.require_admin():
@@ -6473,7 +6684,7 @@ class Api(BaseHTTPRequestHandler):
         if not head_only:
             self.wfile.write(body)
 
-    def do_HEAD(self) -> None:
+    def _do_HEAD(self) -> None:
         request = urlparse(self.path)
         if request.path == "/":
             if not self.authorized():
@@ -6495,6 +6706,49 @@ class Api(BaseHTTPRequestHandler):
             self.send_static(request.path.removeprefix("/static/"), head_only=True)
         else:
             self.send_error(HTTPStatus.NOT_FOUND)
+
+    # 顶层兜底：非 v2 路由以前异常直接断连接（浏览器只看到网络错误），
+    # 现在统一回 JSON 500（脱敏），细节进错误记录；已开始发响应就不重复发。
+    def _dispatch(self, handler) -> None:
+        try:
+            handler()
+        except _BodyTooLarge as exc:
+            if getattr(self, "_response_started", False):
+                self.close_connection = True
+                return
+            try:
+                self.send_error_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, str(exc))
+            except Exception:
+                self.close_connection = True
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as exc:  # noqa: BLE001
+            try:
+                record_error("http", f"{self.command} {self.path}: {type(exc).__name__}: {exc}")
+            except Exception:
+                pass
+            if getattr(self, "_response_started", False):
+                self.close_connection = True
+                return
+            try:
+                self.send_error_json(HTTPStatus.INTERNAL_SERVER_ERROR, "服务内部错误，请稍后重试。")
+            except Exception:
+                self.close_connection = True
+
+    def do_GET(self) -> None:
+        self._dispatch(self._do_GET)
+
+    def do_POST(self) -> None:
+        self._dispatch(self._do_POST)
+
+    def do_PUT(self) -> None:
+        self._dispatch(self._do_PUT)
+
+    def do_DELETE(self) -> None:
+        self._dispatch(self._do_DELETE)
+
+    def do_HEAD(self) -> None:
+        self._dispatch(self._do_HEAD)
 
 
 def _nightly_feed_loop() -> None:

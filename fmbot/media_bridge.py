@@ -64,6 +64,46 @@ def generate_fish_tts(cfg: BotConfig, vault: CredentialVault, text: str) -> byte
         return resp.read()
 
 
+EDGE_TTS_VOICE = "zh-CN-XiaoyiNeural"  # 活泼年轻女声，贴 FM 人设
+
+
+def generate_edge_tts(text: str, voice: str = EDGE_TTS_VOICE) -> bytes:
+    """Synthesize speech mp3 bytes via Microsoft Edge TTS (free, no key)."""
+    clean = (text or "").strip()[:1000]
+    if not clean:
+        raise ValueError("audio text cannot be empty")
+
+    async def _collect() -> bytes:
+        import edge_tts
+
+        chunks = []
+        async for chunk in edge_tts.Communicate(clean, voice).stream():
+            if chunk.get("type") == "audio" and chunk.get("data"):
+                chunks.append(chunk["data"])
+        return b"".join(chunks)
+
+    import asyncio
+    import threading
+
+    box: dict = {}
+
+    def _run():
+        try:
+            box["raw"] = asyncio.run(_collect())
+        except BaseException as exc:  # noqa: BLE001
+            box["error"] = exc
+
+    t = threading.Thread(target=_run, daemon=True)
+    t.start()
+    t.join(timeout=60)
+    if "error" in box:
+        raise RuntimeError(f"edge-tts failed: {box['error']}")
+    raw = box.get("raw") or b""
+    if not raw:
+        raise RuntimeError("edge-tts returned no audio")
+    return raw
+
+
 def pick_meme_bytes(cfg: BotConfig, query: str = "") -> dict:
     """Pick a sticker/meme matching mood or description from memes.json & resolve its file bytes."""
     mf = Path(cfg.memes_file)

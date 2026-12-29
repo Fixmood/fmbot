@@ -19,7 +19,7 @@ from urllib.request import Request, urlopen
 from .code_agent import CodeProjectManager
 from .config import BotConfig, CredentialVault, WORKSPACE_DIR
 import base64
-from .media_bridge import fetch_bytes, generate_fish_tts, pick_meme_bytes, read_archived_image, render_typst_png, to_cq_image, to_cq_record
+from .media_bridge import fetch_bytes, generate_edge_tts, generate_fish_tts, pick_meme_bytes, read_archived_image, render_typst_png, to_cq_image, to_cq_record
 from .persona import HumanlikeManager
 from .model_management import account_balance, manage_models, selected_model
 from .admin_awareness import snapshot as _admin_snapshot
@@ -32,6 +32,33 @@ from .typing_quick import (CONTEST_BLOCKED_NOTICE, _CONTESTS, _GROUP_NAMES,
                            deliver_typing_result, novel_message_key,
                            validate_typing_query_intent)
 from .scoped_memory import legacy_bridge_qq_id, memory_context, read_memory, scope_paths, search_memory, write_memory
+
+
+_TYPING_DOMAIN_LOCKS: dict = {}
+_TYPING_DOMAIN_LOCKS_GUARD = threading.Lock()
+
+
+def _user_wants_english(text: str) -> bool:
+    """放行英文文只认用户原话：提到英文/英语/English 或报英文标题。"""
+    t = str(text or "").casefold()
+    if "英文" in t or "英语" in t or "english" in t:
+        return True
+    return bool(re.search(r"[a-z]{4,}", t))
+
+
+def _english_dominant(body: str) -> bool:
+    en = sum(1 for ch in body if ch.isascii() and ch.isalpha())
+    zh = sum(1 for ch in body if "\u4e00" <= ch <= "\u9fff")
+    return en > 20 and en > zh
+
+
+def _typing_domain_lock(key: str) -> threading.Lock:
+    with _TYPING_DOMAIN_LOCKS_GUARD:
+        lock = _TYPING_DOMAIN_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _TYPING_DOMAIN_LOCKS[key] = lock
+        return lock
 
 
 def _http_json(url: str, payload: dict | None = None, timeout_s: float = 15.0, headers: dict | None = None) -> dict:
@@ -52,8 +79,8 @@ def _http_json(url: str, payload: dict | None = None, timeout_s: float = 15.0, h
 # B站/网页搜索结果喂主力模型前先压成摘要，省主力上下文；
 # 失败/超时/开关关闭一律回退原文，绝不阻塞或弄丢搜索结果。
 _SEARCH_COMPRESS_TOOLS = {"web_search", "bili_search", "bili_hot"}
-_SEARCH_COMPRESS_MIN_CHARS = 1200
-_SEARCH_COMPRESS_TIMEOUT_S = 15.0
+_SEARCH_COMPRESS_MIN_CHARS = 3500
+_SEARCH_COMPRESS_TIMEOUT_S = 6.0
 _SEARCH_COMPRESS_COOLDOWN_UNTIL = 0.0
 
 
@@ -114,7 +141,7 @@ def _compress_search_result(name: str, arguments: dict, res: dict) -> dict:
              "messages": [{"role": "user", "content": prompt}],
              "reasoning_effort": "low", "stream": False, "max_tokens": 700},
             timeout_s=_SEARCH_COMPRESS_TIMEOUT_S,
-            headers={"Authorization": f"Bearer {key}"},
+            headers={"Authorization": f"Bearer {key}", "User-Agent": "OpenAI/Python 1.58.1"},
         )
         summary = str(out["choices"][0]["message"]["content"] or "").strip()
         if not summary or len(summary) >= len(raw):
@@ -205,6 +232,56 @@ def load_image_providers(
     return providers
 
 
+_CODE_EXEC_INTENT_RE = re.compile(
+    r"(?:编程|写.?代码|改.?代码|修.?代码|看.?源码|查.?源码|读.?代码|源码|修\s*bug|bug|修第\s*\d|"
+    r"重构|单测|pytest|code\s*review|审查代码|工程|仓库|git\b|commit|push|克隆|clone|"
+    r"新建.*项目|写个脚本|code_exec|codex\s*cli|用\s*(?:codex|agy)\s*(?:写|改|修|查|跑|做|看))",
+    re.IGNORECASE,
+)
+
+
+def allows_code_exec_for_text(user_text: str) -> bool:
+    """Allow code_exec only for empty/direct API calls or explicit coding requests."""
+    txt = (user_text or "").strip()
+    if not txt:
+        return True
+    return bool(_CODE_EXEC_INTENT_RE.search(txt))
+
+
+def _read_image_sel(fname: str) -> str:
+    for d in ("/opt/fm-admin/data", "/opt/fmbot/legacy-runtime"):
+        f = Path(d) / fname
+        try:
+            if f.is_file():
+                v = f.read_text(encoding="utf-8", errors="ignore").strip()
+                if v:
+                    return v
+        except Exception:
+            pass
+    return ""
+
+
+def image_draw_chain() -> list[dict]:
+    """Return the ordered image generation fallback chain with provider & model names."""
+    provs = load_image_providers()
+    order: list[str] = []
+    for name in (
+        _read_image_sel("image-model-selection"),
+        _read_image_sel("image-fallback-selection"),
+        "Gemini", "BCF", "WeiLai", "Codex", *provs.keys(),
+    ):
+        if name and name not in order:
+            order.append(name)
+    out: list[dict] = []
+    for name in order:
+        if name not in provs and name != "Codex":
+            continue
+        prof = provs.get(name) or {}
+        model = str(prof.get("model") or ("fm-codex-image" if name == "Codex" else "")).strip()
+        out.append({"rank": len(out) + 1, "provider": name, "model": model})
+    return out
+
+
 class ToolRegistry:
     def __init__(
         self,
@@ -238,17 +315,31 @@ class ToolRegistry:
             hit = self._capability_cache.get(key)
             if hit and now - hit[0] < 60:
                 return hit[1]
+            if hit:
+                # Stale-while-revalidate: never make 续段/发文 wait on
+                # the capability GET; refresh in the background. Toggles
+                # made through group_control update the cache directly.
+                self._capability_cache[key] = (now, hit[1])
+                threading.Thread(
+                    target=self._capability_refresh, args=(key,),
+                    daemon=True, name="capability-refresh").start()
+                return hit[1]
+        return self._capability_refresh(key)
+
+    def _capability_refresh(self, key) -> bool:
         params = urlencode({"group_id": key[0], "capability": key[1]})
         try:
             enabled = bool(_http_json(
                 self.cfg.domain_url.rstrip("/") + "/group-capability?" + params,
                 timeout_s=12.0).get("enabled", True))
         except Exception:
+            with self._capability_lock:
+                hit = self._capability_cache.get(key)
             if hit:  # stale-if-error beats failing the whole chain
                 return hit[1]
             raise
         with self._capability_lock:
-            self._capability_cache[key] = (now, enabled)
+            self._capability_cache[key] = (time.monotonic(), enabled)
         return enabled
 
     def _capability_cache_store(self, group_id: str, capability: str, enabled: bool) -> None:
@@ -415,7 +506,19 @@ class ToolRegistry:
             if spec.get("_owner_only") and not is_owner:
                 return _done({"ok": False, "error": f"Permission denied: `{name}` requires owner authorization."}, record=False)
             try:
-                res = self._handlers[name](arguments or {}, ctx)
+                if name == "typing_domain" and str((arguments or {}).get("action") or "") in {
+                    "library_start", "library_continue", "library_continue_same",
+                    "library_continue_previous", "library_stop", "library_recall_recent",
+                    "library_single_start", "library_score", "contest_send",
+                    "ai_contest_publish", "live_contest_text",
+                }:
+                    # 与规则发文串行领域调用，避免模型发文和规则发文
+                    # 同时改同一会话；规则发文本身走 typing_run 锁，
+                    # 不再排在模型聊天 group_run 后面（2026-12-29）。
+                    with _typing_domain_lock(str(ctx.get("conv_key") or ctx.get("chat_id") or "")):
+                        res = self._handlers[name](arguments or {}, ctx)
+                else:
+                    res = self._handlers[name](arguments or {}, ctx)
                 res = res if isinstance(res, dict) else {"ok": True, "result": res}
                 return _done(_compress_search_result(name, arguments or {}, res))
             except Exception as _e:
@@ -595,6 +698,33 @@ class ToolRegistry:
                         res["quota_hint"] = "额度数字调 account_balance 工具查"
                 except Exception:
                     pass
+                try:
+                    res["image_draw_chain"] = image_draw_chain()
+                except Exception:
+                    pass
+                try:
+                    _smart_m = (selected_model(self.store, "smart") or {}).get("model") or getattr(self.cfg, "agy_model", "") or "gemini-4-neon-medium"
+                    _deep_m = _smart_m[:-len("-medium")] + "-high" if str(_smart_m).endswith("-medium") else (
+                        _smart_m[:-len("-low")] + "-high" if str(_smart_m).endswith("-low") else _smart_m
+                    )
+                    _fast_m = (selected_model(self.store, "fast") or {}).get("model") or getattr(self.cfg, "agy_fast_model", "") or "gemini-4-hydrogen-low"
+                    res["chat_tiers"] = {"smart": str(_smart_m), "deep": str(_deep_m), "fast": str(_fast_m)}
+                except Exception:
+                    pass
+                try:
+                    _disabled = set((self.store.tool_disabled() or {}).keys())
+                    _caps: dict[str, list[str]] = {}
+                    for _tname in self._specs:
+                        if _tname in _disabled:
+                            continue
+                        _cat = self._TOOL_CATEGORIES.get(_tname, "其它能力")
+                        _caps.setdefault(_cat, []).append(_tname)
+                    _custom = [s.get("name") for s in self.forge.list_skills() if s.get("name") and s.get("name") not in _disabled]
+                    if _custom:
+                        _caps["自定义技能"] = _custom
+                    res["enabled_capabilities"] = _caps
+                except Exception:
+                    pass
             return res
 
         self.register("admin_status",
@@ -653,12 +783,16 @@ class ToolRegistry:
             if not self.vault.tavily_keys:
                 return {"ok": False, "error": "No Tavily API keys configured in vault"}
             last_err = ""
+            _deadline = time.monotonic() + 10.0
             for k in self.vault.tavily_keys:
+                _remain = _deadline - time.monotonic()
+                if _remain <= 0.5:
+                    break
                 try:
                     res = _http_json(
                         "https://api.tavily.com/search",
                         {"api_key": k, "query": q, "max_results": min(8, int(a.get("max_results") or 5))},
-                        timeout_s=8.0,
+                        timeout_s=min(8.0, _remain),
                     )
                     items = [{"title": r.get("title"), "url": r.get("url"), "content": str(r.get("content") or "")[:360]} for r in (res.get("results") or [])]
                     return {"ok": True, "query": q, "results": items}
@@ -1524,6 +1658,10 @@ class ToolRegistry:
                 if not items:
                     return {"ok": False, "error": "文库未找到符合题材或文体的文章"}
                 detail = get("/library/text", {"id": items[0]["text_id"], "chars": 20000})
+                if isinstance(detail, dict) and not _user_wants_english(ctx.get("user_text")) \
+                        and _english_dominant(str(detail.get("content") or detail.get("body") or "")):
+                    print(f"[fmbot-typing] english library pick blocked chat={cid}", flush=True)
+                    return {"ok": False, "error": "用户没提到英文，已拦截英文文，请重新选中文文"}
                 return detail
 
             # 指定了赛事的发文/取文绝不能落到随机历史赛文：
@@ -1574,7 +1712,13 @@ class ToolRegistry:
                 "scores": ("/scores", {"q": q or uid, "limit": int(a.get("limit") or 15)}),
             }
             if act in get_map:
-                return get(*get_map[act])
+                result = get(*get_map[act])
+                if act in ("contest_pick", "contest_text") and isinstance(result, dict) \
+                        and not _user_wants_english(ctx.get("user_text")) \
+                        and _english_dominant(str(result.get("content") or "")):
+                    print(f"[fmbot-typing] english contest pick blocked chat={cid}", flush=True)
+                    return {"ok": False, "error": "用户没提到英文，已拦截英文赛文，请选中文赛文"}
+                return result
             if act in ("competition_scores", "competition_summary", "score_analysis"):
                 if not typing_enabled("scores"):
                     return {"ok": False, "disabled": True, "error": "本群未开启成绩查询。"}
@@ -1615,7 +1759,8 @@ class ToolRegistry:
                         if a.get(field):
                             body[field] = str(a[field])
                 else:
-                    body = {**identity, "query": q}
+                    body = {**identity, "query": q,
+                            "allow_english": _user_wants_english(ctx.get("user_text"))}
                     for field in ("difficulty", "genre"):
                         if a.get(field):
                             body[field] = str(a[field])
@@ -1740,6 +1885,9 @@ class ToolRegistry:
                         if reason:
                             print(f"[fmbot-typing] contest text blocked category={reason} contest={segment} chat={ctx.get('chat_id')}", flush=True)
                             message = CONTEST_BLOCKED_NOTICE
+                        elif _english_dominant(body) and not _user_wants_english(ctx.get("user_text")):
+                            print(f"[fmbot-typing] english live contest blocked contest={segment} chat={ctx.get('chat_id')}", flush=True)
+                            return {"ok": False, "error": "今日赛文是英文的，用户没提到英文，已拦截不发"}
                         return self._deliver_typing_tool(act, {"status": "posted", "message": message}, ctx, lambda _: {})
                     path = "/reports/live-competition.png"
                     chart_params = {"source": live.get("group_id") or live_source or live.get("kind"), "date": live["date"], "combined": 1}
@@ -1972,7 +2120,7 @@ class ToolRegistry:
                 try:
                     per_timeout = 120.0 if name == "Codex" else 45.0
                     res = _http_json(url, {"model": model, "prompt": prompt, "n": 1, "size": "1024x1024"},
-                                     headers={"Authorization": f"Bearer {key}"} if key else None, timeout_s=per_timeout)
+                                     headers={"Authorization": f"Bearer {key}", "User-Agent": "OpenAI/Python 1.58.1"} if key else None, timeout_s=per_timeout)
                 except Exception as exc:
                     errors.append(f"{name}: {exc}")
                     continue
@@ -2034,13 +2182,17 @@ class ToolRegistry:
 
         # 9. Audio (Fish TTS), Typst Render, Memes, File Send, Group Members & Relay
         def _audio_gen(a: dict, ctx: dict) -> dict:
-            raw_mp3 = generate_fish_tts(self.cfg, self.vault, str(a.get("text") or a.get("prompt") or ""))
+            text = str(a.get("text") or a.get("prompt") or "")
+            try:
+                raw_mp3 = generate_edge_tts(text)
+            except Exception:
+                raw_mp3 = generate_fish_tts(self.cfg, self.vault, text)
             sent = self._send_media_to_ctx(ctx, "audio", raw_mp3, filename="voice.mp3", mime="audio/mpeg")
             return {"ok": True, "bytes": len(raw_mp3), "sent": sent}
 
         self.register(
             "audio_generate",
-            "使用 Fish Audio 合成语音并直接作为原生语音条发送给当前聊天。",
+            "使用 Edge TTS 合成语音并直接作为原生语音条发送给当前聊天；用户要求语音时用它发，不要只回文字。",
             {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]},
             _audio_gen,
         )
@@ -2173,9 +2325,25 @@ class ToolRegistry:
             owner_only=True,
         )
 
+        def _code_exec(a: dict, ctx: dict) -> dict:
+            if not allows_code_exec_for_text(str(ctx.get("user_text") or "")):
+                return {
+                    "ok": False,
+                    "blocked_by_policy": True,
+                    "error": "当前提问属于能力/配置/状态咨询，禁止启动重量级 code_exec 翻源码。请直接依据实时能力卡与 admin_status 简明作答，未记录的细节如实说明即可。",
+                }
+            return self.coder.run_task(
+                str(a.get("prompt") or ""),
+                project=str(a.get("project") or ""),
+                engine=str(a.get("engine") or "codex"),
+                mode=str(a.get("mode") or "edit"),
+                new_session=bool(a.get("new_session", False)),
+                timeout_s=min(300, max(20, int(a.get("timeout_s") or 240))),
+            )
+
         self.register(
             "code_exec",
-            "在云端项目目录调用真实 codex CLI 或 agy(Gemini CLI) 读写代码、修改工程、跑单测或做 code review（自动续聊当前项目上下文并返回 git status/diff 摘要，仅主人可用）。",
+            "仅限主人明确下达编写/修改代码、修 Bug、跑单测、代码审查或管理工程任务时调用；严禁用于回答 FM 自身能力、模型、生图通道或配置咨询。在云端项目目录调用 codex CLI 或 agy(Gemini CLI) 执行任务（仅主人可用）。",
             {
                 "type": "object",
                 "properties": {
@@ -2188,14 +2356,7 @@ class ToolRegistry:
                 },
                 "required": ["prompt"],
             },
-            lambda a, _c: self.coder.run_task(
-                str(a.get("prompt") or ""),
-                project=str(a.get("project") or ""),
-                engine=str(a.get("engine") or "codex"),
-                mode=str(a.get("mode") or "edit"),
-                new_session=bool(a.get("new_session", False)),
-                timeout_s=min(300, max(20, int(a.get("timeout_s") or 240))),
-            ),
+            _code_exec,
             owner_only=True,
         )
 

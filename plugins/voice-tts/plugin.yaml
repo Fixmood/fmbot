@@ -1,0 +1,12 @@
+id: voice-tts
+name: 语音合成
+version: 1.0.0
+api_version: 1
+author: FM
+description: 「fm 语音 <文本>」用 Edge TTS 免费合成语音条发送，群聊私聊可用，纯规则不走模型。
+config:
+  bot_name: fm
+  voice: zh-CN-XiaoyiNeural
+  max_len: 200
+  sender_cooldown_seconds: 20
+  room_cooldown_seconds: 10

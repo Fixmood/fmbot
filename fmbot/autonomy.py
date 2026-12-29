@@ -43,7 +43,7 @@ class AutonomyEngine:
             conv_key="autonomy_loop",
             is_owner=True,
             source="autonomy",
-            tier="fast",
+            tier="smart",
         )
         for g in due_goals:
             self.store.update_goal(g["id"], last_result=str(res.get("answer") or "")[:500], touched=True)

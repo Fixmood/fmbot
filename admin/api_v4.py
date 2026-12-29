@@ -323,7 +323,7 @@ def analytics_messages(days: object = 14) -> dict:
             "SUM(CASE WHEN is_bot=1 THEN 1 ELSE 0 END) AS bot, "
             "SUM(CASE WHEN is_bot=0 THEN 1 ELSE 0 END) AS human, "
             "COUNT(DISTINCT CASE WHEN is_bot=0 THEN sender_id END) AS active_senders "
-            "FROM chat_log WHERE substr(recorded_at,1,19) >= ? GROUP BY day"
+            "FROM chat_log INDEXED BY ix_chat_log_recorded_at WHERE recorded_at >= ? GROUP BY day"
         ) % LOCAL_OFFSET_HOURS
         buckets = {str(row.get("day") or ""): row for row in v2._query(daily_sql, (since,))}
         new_sql = (
@@ -351,7 +351,7 @@ def analytics_messages(days: object = 14) -> dict:
             "SELECT CAST(strftime('%%w', datetime(substr(recorded_at,1,19), '+%d hours')) AS INTEGER) AS dow, "
             "CAST(strftime('%%H', datetime(substr(recorded_at,1,19), '+%d hours')) AS INTEGER) AS hour, "
             "COUNT(*) AS n, SUM(CASE WHEN is_bot=0 THEN 1 ELSE 0 END) AS human "
-            "FROM chat_log WHERE substr(recorded_at,1,19) >= ? GROUP BY dow, hour"
+            "FROM chat_log INDEXED BY ix_chat_log_recorded_at WHERE recorded_at >= ? GROUP BY dow, hour"
         ) % (LOCAL_OFFSET_HOURS, LOCAL_OFFSET_HOURS)
         grid = [[0 for _ in range(24)] for _ in range(7)]
         human_grid = [[0 for _ in range(24)] for _ in range(7)]
@@ -377,7 +377,7 @@ def analytics_messages(days: object = 14) -> dict:
         totals_row = v2._query(
             "SELECT COUNT(*) AS total, SUM(CASE WHEN is_bot=1 THEN 1 ELSE 0 END) AS bot, "
             "COUNT(DISTINCT CASE WHEN is_bot=0 THEN sender_id END) AS active_senders "
-            "FROM chat_log WHERE substr(recorded_at,1,19) >= ?", (since,))
+            "FROM chat_log INDEXED BY ix_chat_log_recorded_at WHERE recorded_at >= ?", (since,))
         totals_row = totals_row[0] if totals_row else {}
         human = [row for row in daily if row["human"] > 0]
         busiest = max(daily, key=lambda row: row["total"], default={})
@@ -411,7 +411,7 @@ def analytics_messages(days: object = 14) -> dict:
             },
             "totals": totals,
             "source": "sqlite:chat_log",
-            "index_note": "chat_log 有 sender_id/chat_id 索引；recorded_at 无索引，用 substr 区间过滤 + 30s 缓存",
+            "index_note": "chat_log 有 sender_id/chat_id/recorded_at 索引；recorded_at 区间过滤 + 30s 缓存",
         }
 
     wrapped = cache_wrap("analytics/messages", (days_n,), ttl, build)
@@ -438,15 +438,15 @@ def analytics_groups(days: object = 30, limit: object = 50, domain: Any = None) 
             "SUM(CASE WHEN is_bot=0 THEN 1 ELSE 0 END) AS human, "
             "COUNT(DISTINCT CASE WHEN is_bot=0 THEN sender_id END) AS active_senders, "
             "MIN(recorded_at) AS first_at, MAX(recorded_at) AS last_at "
-            "FROM chat_log WHERE chat_id IS NOT NULL AND substr(recorded_at,1,19) >= ? "
+            "FROM chat_log INDEXED BY ix_chat_log_recorded_at WHERE chat_id IS NOT NULL AND recorded_at >= ? "
             "GROUP BY chat_id ORDER BY messages DESC"
         )
         rows = v2._query(sql, (since,))
         hour_sql = (
             "SELECT CAST(chat_id AS TEXT) AS chat_id, "
             "CAST(strftime('%%H', datetime(substr(recorded_at,1,19), '+%d hours')) AS INTEGER) AS hour, "
-            "COUNT(*) AS n FROM chat_log "
-            "WHERE chat_id IS NOT NULL AND substr(recorded_at,1,19) >= ? GROUP BY chat_id, hour"
+            "COUNT(*) AS n FROM chat_log INDEXED BY ix_chat_log_recorded_at "
+            "WHERE chat_id IS NOT NULL AND recorded_at >= ? GROUP BY chat_id, hour"
         ) % LOCAL_OFFSET_HOURS
         hours: dict[str, dict[int, int]] = {}
         for row in v2._query(hour_sql, (since,)):
@@ -513,8 +513,8 @@ def analytics_senders(days: object = 7, limit: object = 20, domain: Any = None) 
             "COUNT(DISTINCT chat_id) AS groups, "
             "COUNT(DISTINCT substr(datetime(substr(recorded_at,1,19), '+%d hours'),1,10)) AS active_days, "
             "MIN(recorded_at) AS first_at, MAX(recorded_at) AS last_at "
-            "FROM chat_log WHERE is_bot=0 AND sender_id IS NOT NULL AND sender_id != '' "
-            "AND substr(recorded_at,1,19) >= ? GROUP BY sender_id ORDER BY messages DESC LIMIT ?"
+            "FROM chat_log INDEXED BY ix_chat_log_recorded_at WHERE is_bot=0 AND sender_id IS NOT NULL AND sender_id != '' "
+            "AND recorded_at >= ? GROUP BY sender_id ORDER BY messages DESC LIMIT ?"
         ) % LOCAL_OFFSET_HOURS
         rows = v2._query(sql, (since, max(limit_n * 2, limit_n)))
         sender_ids = [str(row.get("sender_id")) for row in rows[:limit_n]]
@@ -524,7 +524,7 @@ def analytics_senders(days: object = 7, limit: object = 20, domain: Any = None) 
             marks = ",".join("?" for _ in sender_ids)
             group_sql = (
                 "SELECT sender_id, CAST(chat_id AS TEXT) AS chat_id, MAX(kind_key) AS kind, COUNT(*) AS n "
-                "FROM chat_log WHERE is_bot=0 AND sender_id IN (%s) AND substr(recorded_at,1,19) >= ? "
+                "FROM chat_log INDEXED BY ix_chat_log_recorded_at WHERE is_bot=0 AND sender_id IN (%s) AND recorded_at >= ? "
                 "GROUP BY sender_id, chat_id ORDER BY n DESC" % marks
             )
             for row in v2._query(group_sql, tuple(sender_ids) + (since,)):
@@ -551,8 +551,8 @@ def analytics_senders(days: object = 7, limit: object = 20, domain: Any = None) 
                 ],
             })
         total_row = v2._query(
-            "SELECT COUNT(DISTINCT sender_id) AS senders, COUNT(*) AS messages FROM chat_log "
-            "WHERE is_bot=0 AND substr(recorded_at,1,19) >= ?", (since,))
+            "SELECT COUNT(DISTINCT sender_id) AS senders, COUNT(*) AS messages FROM chat_log INDEXED BY ix_chat_log_recorded_at "
+            "WHERE is_bot=0 AND recorded_at >= ?", (since,))
         total_row = total_row[0] if total_row else {}
         return {
             "days": days_n,

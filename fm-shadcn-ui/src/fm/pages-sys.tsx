@@ -8,7 +8,7 @@ import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
 import { cn } from '@/lib/utils'
 import { copyText, fmDelete, fmGet, fmPost, fmtTime, relTime } from '@/lib/fm-api'
-import { confirmAsk, Empty, ErrorState, PageHeader, PageSkeleton, QQAvatar, RefreshStamp } from './app'
+import { confirmAsk, Empty, ErrorState, go, PageHeader, PageSkeleton, QQAvatar, RefreshStamp } from './app'
 
 /* ── 13. QQ 连接 ── */
 export function QQPage() {
@@ -50,12 +50,6 @@ export function QQPage() {
       loadStatus(true)
       toast.success('画面与状态已刷新')
     } catch (e: any) { toast.error('刷新失败：' + e.message) }
-  }
-
-  const restartBot = async () => {
-    if (!(await confirmAsk('确认重启 Bot 连接？', '重启期间群消息会短暂离线几秒。', true))) return
-    try { await fmPost('/api/v2/qq/restart', { target: 'bot' }); toast.success('已触发重启 Bot'); setTimeout(() => loadStatus(true), 2500) }
-    catch (e: any) { toast.error('重启失败：' + e.message) }
   }
 
   const restartSnowluma = async () => {
@@ -153,7 +147,7 @@ export function QQPage() {
             </Button>
             <Button variant='outline' size='sm' onClick={refreshScreen}><RefreshCw className='mr-1.5 size-3.5' />刷新画面</Button>
             <Button variant='outline' size='sm' onClick={restartSnowluma}><RotateCcw className='mr-1.5 size-3.5' />重启 QQ</Button>
-            <Button variant='destructive' size='sm' onClick={restartBot}><RotateCcw className='mr-1.5 size-3.5' />重启 Bot</Button>
+            <Button variant='outline' size='sm' onClick={() => go('ops')} title='重启 Bot 的主入口在日志与运维页'><RotateCcw className='mr-1.5 size-3.5' />重启 Bot（运维页）</Button>
           </div>
         } />
       <div className='grid gap-4 sm:grid-cols-2 lg:grid-cols-4'>
@@ -603,10 +597,10 @@ export function ConfigPage() {
           <div className='space-y-1.5 text-sm'>
             <span className='font-medium'>夜间任务总开关</span>
             <span className='flex items-center gap-2'>
-              <Button size='sm' variant={nightlyOn ? 'default' : 'outline'} disabled={hotBusy}
-                onClick={() => saveHot({ nightly_enabled: !nightlyOn })}>{nightlyOn ? '已开启 · 点关' : '已关闭 · 点开'}</Button>
+              <span className={nightlyOn ? 'text-emerald-600 dark:text-emerald-400' : 'text-muted-foreground'}>{nightlyOn ? '已开启' : '已关闭'}</span>
+              <Button size='sm' variant='outline' onClick={() => go('models')}>去模型页管理分项开关</Button>
             </span>
-            <span className='block text-xs text-muted-foreground'>03:40 记忆整理/诊断/质检等（打字生成恒关）</span>
+            <span className='block text-xs text-muted-foreground'>03:40 记忆整理/诊断/质检等；总开关由模型页夜间任务分项开关派生，此处只显示状态</span>
           </div>
         </CardContent>
       </Card>
@@ -617,14 +611,14 @@ export function ConfigPage() {
               回复前缀控制（旧文件方式）
               <Badge variant={prefix.enabled && prefix.prefix !== '<none>' ? 'default' : 'secondary'}>{prefix.enabled && prefix.prefix !== '<none>' ? `已开启：${prefix.prefix}` : '已关闭（无前缀）'}</Badge>
             </div>
-            <div className='mt-1 text-xs text-muted-foreground'>修改后需点击右侧「重启 Bot 生效」才会应用到实际回复</div>
+            <div className='mt-1 text-xs text-muted-foreground'>修改后需重启 Bot 才会应用到实际回复（重启主入口在日志与运维页）</div>
           </div>
           <div className='flex flex-wrap items-center gap-2'>
             <Input value={customPrefix} onChange={(e) => setCustomPrefix(e.target.value)} placeholder='自定义前缀…' className='h-8 w-full min-w-0 text-xs sm:w-40' />
             <Button variant='outline' size='sm' onClick={setPrefixText}>设为前缀</Button>
             <Button variant='outline' size='sm' onClick={async () => { await fmPost('/api/v2/prefix', { action: 'off' }); setPrefix(await fmGet('/api/v2/prefix').catch(() => prefix)); toast.success('已关闭前缀（重启生效）') }}>关闭前缀</Button>
             <Button variant='outline' size='sm' onClick={async () => { await fmPost('/api/v2/prefix', { action: 'reset' }); setPrefix(await fmGet('/api/v2/prefix').catch(() => prefix)); toast.success('已恢复默认（重启生效）') }}>恢复默认</Button>
-            <Button size='sm' onClick={async () => { if (await confirmAsk('立即重启 FM Bot 服务？', '使前缀与配置生效。', true)) { await fmPost('/api/v2/prefix/apply', {}); toast.success('已触发重启') } }}>重启 Bot 生效</Button>
+            <Button size='sm' onClick={() => go('ops')}>去运维页重启生效</Button>
           </div>
         </CardContent>
       </Card>
@@ -1020,7 +1014,7 @@ export function SecurityPage() {
         <Card>
           <CardHeader>
             <CardTitle className='text-base'>计划任务 ({jobs.length})</CardTitle>
-            <CardDescription>机器人运行时动态注册的定时提醒与任务</CardDescription>
+            <CardDescription>系统定时器 + 群定时消息待发数（管理入口在 FM 行为页）</CardDescription>
           </CardHeader>
           <CardContent className='max-h-96 divide-y overflow-y-auto'>
             {timers.map((j: any, i: number) => (
@@ -1032,18 +1026,12 @@ export function SecurityPage() {
                 <Badge variant='secondary' className='shrink-0'>{j.cron}</Badge>
               </div>
             ))}
-            {jobs.length > 0 && <div className='py-2 text-xs font-medium text-muted-foreground'>动态提醒任务</div>}
-            {jobs.map((j) => (
-              <div key={j.id} className='flex items-center justify-between gap-3 py-2.5'>
-                <div className='min-w-0'>
-                  <div className='truncate text-sm font-medium'>{j.name || j.text || j.id}</div>
-                  <div className='mt-0.5 font-mono text-xs text-muted-foreground'>
-                    {[j.next_run || j.cron || j.run_at, j.chat_id ? `目标 ${j.chat_id}` : ''].filter(Boolean).join(' · ') || '—'}
-                  </div>
-                </div>
-                <Button variant='destructive' size='sm' onClick={async () => { if (await confirmAsk('取消该定时任务？', String(j.id), true)) { await fmPost('/api/v2/scheduled/cancel', { id: j.id }); toast.success('已取消'); load() } }}>取消</Button>
+            <div className='flex flex-wrap items-center justify-between gap-3 py-2.5'>
+              <div className='min-w-0 text-sm'>群定时消息 <span className='font-mono font-semibold'>{jobs.length}</span> 条待发
+                <span className='block text-xs text-muted-foreground'>新建与取消统一在 FM 行为页管理，此处不再重复操作</span>
               </div>
-            ))}
+              <Button variant='outline' size='sm' onClick={() => go('behavior')}>去 FM 行为页管理 →</Button>
+            </div>
             {!jobs.length && !timers.length && <Empty>{partErr.jobs ? `加载失败：${partErr.jobs}` : '暂无计划任务'}</Empty>}
           </CardContent>
         </Card>
@@ -1065,7 +1053,7 @@ export function ProxyPage() {
   const [testingTarget, setTestingTarget] = useState('')
   const [switchingKey, setSwitchingKey] = useState('')
   const [query, setQuery] = useState('')
-  const [hideHk, setHideHk] = useState(false)
+  const [hideHk, setHideHk] = useState(true)
   const [onlyAlive, setOnlyAlive] = useState(false)
   const [sortBy, setSortBy] = useState<'default' | 'gemini' | 'codex'>('default')
   const [probeRes, setProbeRes] = useState<{ gemini?: any; codex?: any }>({})
@@ -1163,6 +1151,7 @@ export function ProxyPage() {
   }
 
   const allNodes: any[] = st?.nodes || []
+  const geminiNodes: any[] = st?.gemini_nodes || allNodes.filter((n: any) => n.is_japan)
   const geminiNow = String(st?.gemini_now || st?.manual_now || '')
   const codexNow = String(st?.codex_now || '')
 
@@ -1171,7 +1160,7 @@ export function ProxyPage() {
     const list = allNodes.filter((n) => {
       const name = String(n.name || '')
       if (q && !name.toLowerCase().includes(q) && !String(n.type || '').toLowerCase().includes(q)) return false
-      if (hideHk && n.codex_warn) return false
+      if (hideHk && (n.codex_warn || n.is_hk || /香港|香江|澳门|🇭🇰|🇲🇴/.test(name))) return false
       if (onlyAlive) {
         const d = delays[name]
         const okG = typeof d?.gemini === 'number' && d.gemini > 0
@@ -1218,11 +1207,11 @@ export function ProxyPage() {
 
       <div className='grid gap-4 sm:grid-cols-2'>
         <Card className='border-primary/40'>
-          <CardHeader className='flex flex-row items-center justify-between space-y-0 pb-2'>
+          <CardHeader className='flex flex-row flex-wrap items-center justify-between gap-2 space-y-0 pb-2'>
             <CardTitle className='text-sm font-medium text-muted-foreground'>Gemini / 主力出口（7890）</CardTitle>
             <div className='flex items-center gap-1.5'>
-              {geminiNow !== '🚀 自动选择' && (
-                <Button variant='ghost' size='sm' className='h-7 px-2 text-xs' disabled={!!switchingKey} onClick={() => selectNode('🚀 自动选择', 'gemini')}>切回自动</Button>
+              {geminiNow !== '🇯🇵 Gemini 自动优选' && geminiNow !== '🚀 自动选择' && (
+                <Button variant='ghost' size='sm' className='h-7 px-2 text-xs' disabled={!!switchingKey} onClick={() => selectNode('🇯🇵 Gemini 自动优选', 'gemini')}>切回自动</Button>
               )}
               <Button variant='outline' size='sm' className='h-7 px-2.5 text-xs' disabled={!!testingTarget} onClick={() => verifyTarget('gemini')}>
                 <ShieldCheck className='mr-1 size-3' />{testingTarget === 'gemini' ? '测试中…' : '测试 Gemini'}
@@ -1237,7 +1226,7 @@ export function ProxyPage() {
                 <Badge variant='secondary' className='text-[11px]'>当前落点：{st.gemini_effective}</Badge>
               )}
             </div>
-            <p className='text-xs text-muted-foreground'>agy (Gemini) 与常规外网出口 · 支持手动锁定或自动优选</p>
+            <p className='text-xs text-muted-foreground'>agy (Gemini) 出口 · 只准用日本节点（谷歌订阅为日本地区），自动优选也只在日本节点内选</p>
             {probeRes.gemini && (
               <div className={cn('rounded-md border px-2.5 py-2 text-xs', probeRes.gemini.ok ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300' : 'border-destructive/40 bg-destructive/10 text-destructive')}>
                 <div className='flex items-center justify-between font-medium'>
@@ -1251,7 +1240,7 @@ export function ProxyPage() {
         </Card>
 
         <Card className='border-emerald-500/40'>
-          <CardHeader className='flex flex-row items-center justify-between space-y-0 pb-2'>
+          <CardHeader className='flex flex-row flex-wrap items-center justify-between gap-2 space-y-0 pb-2'>
             <CardTitle className='text-sm font-medium text-muted-foreground'>Codex / OpenAI 专用出口（7891）</CardTitle>
             <div className='flex items-center gap-1.5'>
               {codexNow !== '⚡ Codex 自动优选' && (
@@ -1270,7 +1259,7 @@ export function ProxyPage() {
                 <Badge variant='secondary' className='text-[11px]'>当前落点：{st.codex_effective}</Badge>
               )}
             </div>
-            <p className='text-xs text-muted-foreground'>独立策略组：即使 Gemini 选香港，Codex CLI 仍单独走此节点</p>
+            <p className='text-xs text-muted-foreground'>独立策略组：AI/Google 出口固定日本节点，Codex 单独走此节点</p>
             {probeRes.codex && (
               <div className={cn('rounded-md border px-2.5 py-2 text-xs', probeRes.codex.ok ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300' : 'border-destructive/40 bg-destructive/10 text-destructive')}>
                 <div className='flex items-center justify-between font-medium'>
@@ -1284,12 +1273,45 @@ export function ProxyPage() {
         </Card>
       </div>
 
+      <Card className='border-primary/40'>
+        <CardHeader className='flex flex-row flex-wrap items-center justify-between gap-2 space-y-0 pb-2'>
+          <CardTitle className='text-sm font-medium'>🇯🇵 Gemini 节点（仅日本）</CardTitle>
+          <span className='text-xs text-muted-foreground'>共 {geminiNodes.length} 个 · 非日本节点不能设为 Gemini</span>
+        </CardHeader>
+        <CardContent className='space-y-1.5'>
+          {geminiNodes.map((n: any) => {
+            const name = String(n.name || '')
+            const gAct = name === geminiNow || (!!n.gemini_active && geminiNow === name)
+            const d = delays[name]
+            const hasTested = Object.prototype.hasOwnProperty.call(delays, name)
+            return (
+              <div key={name} className={cn('flex flex-wrap items-center justify-between gap-2 rounded-lg px-3 py-2', gAct ? 'bg-primary/[0.06]' : 'bg-muted/30')}>
+                <div className='flex flex-wrap items-center gap-1.5 min-w-0'>
+                  <span className='text-sm font-medium'>{name}</span>
+                  <Badge variant='outline' className='font-mono text-[10px] px-1.5 py-0'>{n.type || 'proxy'}</Badge>
+                  {gAct && <Badge className='text-[10px] px-1.5 py-0'>Gemini 在用</Badge>}
+                  {hasTested && renderMs(d?.gemini, true)}
+                </div>
+                <div className='flex items-center gap-1.5'>
+                  <Button variant='ghost' size='sm' className='h-7 px-2 text-xs' disabled={testingDelay} onClick={() => testDelay(name, 'gemini')}>测速</Button>
+                  <Button size='sm' variant={gAct ? 'secondary' : 'outline'} className='h-7 px-2.5 text-xs'
+                    disabled={gAct || switchingKey === `gemini:${name}`} onClick={() => selectNode(name, 'gemini')}>
+                    {gAct ? 'Gemini ✓' : switchingKey === `gemini:${name}` ? '切换中…' : '设为 Gemini'}
+                  </Button>
+                </div>
+              </div>
+            )
+          })}
+          {!geminiNodes.length && <p className='py-4 text-center text-xs text-muted-foreground'>暂无日本节点</p>}
+        </CardContent>
+      </Card>
+
       <Card>
         <CardContent className='space-y-2.5 pt-4 pb-4'>
           <div className='flex flex-wrap items-center gap-2'>
             <span className='text-xs font-medium text-muted-foreground shrink-0'>订阅链接：</span>
             <Input value={subUrl} onChange={(e) => { setSubUrl(e.target.value); setSubMasked(false) }}
-              placeholder={subMasked ? '粘贴完整链接可更新' : '粘贴 Clash 订阅链接…'} className='h-8 flex-1 min-w-0 text-xs font-mono sm:min-w-[260px]' />
+              placeholder={subMasked ? '粘贴完整链接可更新' : '粘贴订阅链接…'} className='h-8 flex-1 min-w-0 text-xs font-mono sm:min-w-[260px]' />
             {subMasked && <Badge variant='secondary'>只读脱敏</Badge>}
             <Button size='sm' variant='outline' className='h-8 text-xs' disabled={updatingSub} onClick={updateSubscription}>
               <RefreshCw className={`mr-1.5 size-3.5 ${updatingSub ? 'animate-spin' : ''}`} />{updatingSub ? '更新中…' : '更新订阅'}
@@ -1315,7 +1337,7 @@ export function ProxyPage() {
             <Input value={query} onChange={(e) => setQuery(e.target.value)} onKeyDown={(e) => { if (e.key === 'Escape') setQuery('') }} placeholder='搜节点 / 地区…' className='h-8 pl-8 text-xs' />
           </div>
           <Button size='sm' variant={hideHk ? 'default' : 'outline'} className='h-8 text-xs' onClick={() => setHideHk((v) => !v)}>
-            {hideHk ? '已隐藏港/澳节点' : '隐藏港/澳 (Codex推荐)'}
+            {hideHk ? '已隐藏港/澳节点' : '隐藏港/澳节点'}
           </Button>
           <Button size='sm' variant={onlyAlive ? 'default' : 'outline'} className='h-8 text-xs' onClick={() => setOnlyAlive((v) => !v)}>
             仅看测通节点
@@ -1330,45 +1352,48 @@ export function ProxyPage() {
 
       <Card>
         <div className='max-w-full overflow-x-auto [-webkit-overflow-scrolling:touch]'>
-          <table className='w-full min-w-[680px] text-sm'>
+          <table className='w-full text-sm sm:min-w-[680px]'>
             <thead>
               <tr className='border-b bg-muted/30 text-left text-xs text-muted-foreground'>
-                <th className='px-4 py-2.5 font-medium'>节点名称 ({visibleNodes.length}/{allNodes.length})</th>
-                <th className='px-3 py-2.5 font-medium whitespace-nowrap'>Gemini 连通</th>
-                <th className='px-3 py-2.5 font-medium whitespace-nowrap'>Codex 连通</th>
-                <th className='px-4 py-2.5 text-right font-medium'>操作（分别指定出口）</th>
+                <th className='px-3 py-2.5 font-medium sm:px-4'>节点 ({visibleNodes.length}/{allNodes.length})</th>
+                <th className='px-2 py-2.5 font-medium whitespace-nowrap sm:px-3'>Gemini</th>
+                <th className='hidden px-3 py-2.5 font-medium whitespace-nowrap sm:table-cell'>Codex 连通</th>
+                <th className='px-3 py-2.5 text-right font-medium sm:px-4'>操作</th>
               </tr>
             </thead>
             <tbody className='divide-y'>
               {visibleNodes.map((n: any) => {
                 const name = String(n.name || '')
+                const isHk = !!n.is_hk || /香港|香江|澳门|🇭🇰|🇲🇴/.test(name)
                 const gAct = !!n.gemini_active || name === geminiNow
                 const cAct = !!n.codex_active || name === codexNow
                 const d = delays[name]
                 const hasTested = Object.prototype.hasOwnProperty.call(delays, name)
                 return (
                   <tr key={name} className={cn('hover:bg-muted/30 transition-colors', (gAct || cAct) && 'bg-primary/[0.03]')}>
-                    <td className='px-4 py-2.5'>
+                    <td className='px-3 py-2.5 sm:px-4'>
                       <div className='flex flex-wrap items-center gap-1.5'>
                         <span className='font-medium'>{name}</span>
-                        <Badge variant='outline' className='font-mono text-[10px] px-1.5 py-0'>{n.type || 'proxy'}</Badge>
-                        {n.codex_warn && <Badge variant='secondary' className='text-[10px] px-1.5 py-0 text-amber-600 dark:text-amber-400'>限Codex区</Badge>}
+                        <Badge variant='outline' className='hidden font-mono text-[10px] px-1.5 py-0 sm:inline-flex'>{n.type || 'proxy'}</Badge>
+                        {isHk ? <Badge variant='secondary' className='text-[10px] px-1.5 py-0 text-amber-600 dark:text-amber-400'>香港禁用</Badge> : n.codex_warn && <Badge variant='secondary' className='text-[10px] px-1.5 py-0 text-amber-600 dark:text-amber-400'>限Codex区</Badge>}
                         {gAct && <Badge className='text-[10px] px-1.5 py-0'>Gemini 在用</Badge>}
                         {cAct && <Badge className='bg-emerald-600 hover:bg-emerald-600 text-[10px] px-1.5 py-0'>Codex 在用</Badge>}
                       </div>
                     </td>
-                    <td className='px-3 py-2.5 whitespace-nowrap'>{renderMs(d?.gemini, hasTested)}</td>
-                    <td className='px-3 py-2.5 whitespace-nowrap'>{renderMs(d?.codex, hasTested, n.codex_warn ? '(易403)' : '')}</td>
-                    <td className='px-4 py-2.5'>
+                    <td className='px-2 py-2.5 whitespace-nowrap sm:px-3'>{renderMs(d?.gemini, hasTested)}</td>
+                    <td className='hidden px-3 py-2.5 whitespace-nowrap sm:table-cell'>{renderMs(d?.codex, hasTested, n.codex_warn ? '(易403)' : '')}</td>
+                    <td className='px-3 py-2.5 sm:px-4'>
                       <div className='flex flex-nowrap items-center justify-end gap-1.5'>
-                        <Button variant='ghost' size='sm' className='h-7 px-2 text-xs' disabled={testingDelay} onClick={() => testDelay(name, 'both')}>测速</Button>
-                        <Button size='sm' variant={gAct ? 'secondary' : 'outline'} className='h-7 px-2.5 text-xs'
-                          disabled={gAct || switchingKey === `gemini:${name}`} onClick={() => selectNode(name, 'gemini')}>
-                          {gAct ? 'Gemini ✓' : switchingKey === `gemini:${name}` ? '切换中…' : '设为 Gemini'}
+                        <Button variant='ghost' size='sm' className='h-7 px-1.5 text-[11px] sm:px-2 sm:text-xs' disabled={testingDelay} onClick={() => testDelay(name, 'both')}>测速</Button>
+                        <Button size='sm' variant={gAct ? 'secondary' : 'outline'} className='h-7 px-1.5 text-[11px] sm:px-2.5 sm:text-xs'
+                          title={n.is_japan ? '设为 Gemini 出口' : 'Gemini 只准用日本节点'}
+                          disabled={gAct || !n.is_japan || switchingKey === `gemini:${name}`} onClick={() => selectNode(name, 'gemini')}>
+                          {gAct ? 'Gemini ✓' : !n.is_japan ? <><span className='sm:hidden'>仅日本</span><span className='hidden sm:inline'>Gemini 仅日本</span></> : switchingKey === `gemini:${name}` ? '切换中…' : <><span className='sm:hidden'>Gemini</span><span className='hidden sm:inline'>设为 Gemini</span></>}
                         </Button>
-                        <Button size='sm' variant={cAct ? 'secondary' : 'default'} className={cn('h-7 px-2.5 text-xs', !cAct && 'bg-emerald-600 hover:bg-emerald-700 text-white')}
-                          disabled={cAct || switchingKey === `codex:${name}`} onClick={() => selectNode(name, 'codex')}>
-                          {cAct ? 'Codex ✓' : switchingKey === `codex:${name}` ? '切换中…' : '设为 Codex'}
+                        <Button size='sm' variant={cAct ? 'secondary' : 'default'} className={cn('h-7 px-1.5 text-[11px] sm:px-2.5 sm:text-xs', !cAct && !isHk && 'bg-emerald-600 hover:bg-emerald-700 text-white')}
+                          title={isHk ? 'FM 禁用香港节点（谷歌订阅为日本地区）' : '设为 Codex 出口'}
+                          disabled={cAct || isHk || switchingKey === `codex:${name}`} onClick={() => selectNode(name, 'codex')}>
+                          {cAct ? 'Codex ✓' : isHk ? '香港禁用' : switchingKey === `codex:${name}` ? '切换中…' : <><span className='sm:hidden'>Codex</span><span className='hidden sm:inline'>设为 Codex</span></>}
                         </Button>
                       </div>
                     </td>
@@ -1463,6 +1488,7 @@ export function BiliPage() {
   const [dreamEnd, setDreamEnd] = useState('07:30')
   const [sharePreview, setSharePreview] = useState<any>(null)
   const [extraBusy, setExtraBusy] = useState('')
+  const [foldOpen, setFoldOpen] = useState<Record<string, boolean>>({})
   const [scoreFilter, setScoreFilter] = useState('all')
   const [moodFilter, setMoodFilter] = useState('all')
   const [pickFilter, setPickFilter] = useState('all')
@@ -1919,6 +1945,18 @@ export function BiliPage() {
     if (s === 'qq') return { label: 'QQ 唤起', cls: 'bg-emerald-600/90 text-white' }
     return { label: '手动探索', cls: 'bg-zinc-800/85 text-white' }
   }
+
+  // 无数据卡折叠成一行，点开才展开完整卡（含开关）
+  const foldBar = (key: string, title: string, hint: string) => (
+    <button type='button' onClick={() => setFoldOpen((p) => ({ ...p, [key]: true }))}
+      className='flex w-full items-center gap-2 rounded-xl border bg-card px-4 py-3 text-left text-sm hover:bg-muted/40'>
+      <span className='font-semibold'>{title}</span>
+      <span className='min-w-0 flex-1 truncate text-xs text-muted-foreground'>{hint}</span>
+      <span className='shrink-0 text-xs text-muted-foreground'>暂无数据 ▸ 展开</span>
+    </button>
+  )
+  const foldWrap = (key: string, empty: boolean, title: string, hint: string, card: any) =>
+    empty && !foldOpen[key] ? foldBar(key, title, hint) : card
 
   return (
     <div className='space-y-4'>
@@ -2407,6 +2445,7 @@ export function BiliPage() {
           </CardContent>
         </Card>
 
+        {foldWrap('weekly', weekly.length === 0 && !sharePreview?.share_text, 'B站周记与好片分享', '每周日晚自动写周记，还没有周记', (
         <Card>
           <CardHeader className='pb-3'>
             <CardTitle className='text-sm font-semibold'>B站周记与好片分享</CardTitle>
@@ -2443,10 +2482,12 @@ export function BiliPage() {
             )}
           </CardContent>
         </Card>
+        ))}
       </div>
 
 
       {/* 3.5 B站私信回复 */}
+      {foldWrap('dm', !!dm && !dm.records?.length, 'FM B站私信回复', dm?.enabled ? '已开启，还没有私信记录' : '已关闭', (
       <Card>
         <CardHeader className='pb-3'>
           <CardTitle className='flex flex-wrap items-center gap-2 text-sm font-semibold'>
@@ -2483,9 +2524,11 @@ export function BiliPage() {
           ))}
         </CardContent>
       </Card>
+      ))}
 
 
       {/* 3.55 说说同步B站动态 */}
+      {foldWrap('dyn', !!dynSync && !dynSync.records?.length, '说说同步 B站动态', dynSync?.enabled ? '已开启，还没有同步记录' : '已关闭', (
       <Card>
         <CardHeader className='pb-3'>
           <CardTitle className='flex flex-wrap items-center gap-2 text-sm font-semibold'>
@@ -2521,8 +2564,10 @@ export function BiliPage() {
           ))}
         </CardContent>
       </Card>
+      ))}
 
       {/* 3.56 B站评论区回复 */}
+      {foldWrap('cmt', !!cmt && !cmt.records?.length, 'FM B站评论区回复', cmt?.enabled ? '已开启，还没有评论回复记录' : '已关闭', (
       <Card>
         <CardHeader className='pb-3'>
           <CardTitle className='flex flex-wrap items-center gap-2 text-sm font-semibold'>
@@ -2559,8 +2604,10 @@ export function BiliPage() {
           ))}
         </CardContent>
       </Card>
+      ))}
 
       {/* 3.6 做梦日记 */}
+      {foldWrap('dream', !!dream && !dream.items?.length, 'FM 做梦日记', dream?.enabled ? '已开启，还没有梦' : '已关闭', (
       <Card>
         <CardHeader className='pb-3'>
           <CardTitle className='flex flex-wrap items-center gap-2 text-sm font-semibold'>
@@ -2609,6 +2656,7 @@ export function BiliPage() {
           ))}
         </CardContent>
       </Card>
+      ))}
 
       {/* 4. FM B站观看手账 */}
       <Card>

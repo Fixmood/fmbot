@@ -29,7 +29,9 @@ export async function fmReq<T = any>(
       data = { raw: text }
     }
     if (!res.ok || (data && data.ok === false)) {
-      throw new Error(data?.error || data?.message || `HTTP ${res.status}`)
+      const err: any = new Error(data?.error || data?.message || `HTTP ${res.status}`)
+      err.status = res.status
+      throw err
     }
     if (data && data.data !== undefined && Object.keys(data).length <= 3) {
       return data.data as T

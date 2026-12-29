@@ -2283,7 +2283,7 @@ def test_ai_draw_python310_loader_b64_send_proactive_light_and_qzone_throttle(tm
     assert res["ok"] is True and res["model"] == "gemini-3.1-flash-image" and res["bytes"] == len(png_bytes) and "b64_json" not in json.dumps(res)
     from fmbot.admin_awareness import capability_card_block
     from fmbot.react import SYSTEM_BASE
-    assert "禁止动用重量级 `code_exec`" in SYSTEM_BASE
+    assert "严禁调用 `code_exec` 或 `code_git`" in SYSTEM_BASE
     monkeypatch.setattr(tools_mod, "load_image_providers", lambda *a, **k: merged)
     card_txt = capability_card_block(str(Path(__file__).resolve().parents[1] / "plugins"), ttl=0.0)
     assert "生图通道" in card_txt and "gemini-3.1-flash-image" in card_txt
@@ -2315,3 +2315,46 @@ def test_ai_draw_python310_loader_b64_send_proactive_light_and_qzone_throttle(tm
     spec.loader.exec_module(qz_mod)
     assert qz_mod.INTERACT_POLL_SEC == 1800
     assert qz_mod.INTERACT_MAX_DETAIL_PER_POLL == 3
+
+
+def test_code_exec_policy_guard_and_full_capability_introspection(tmp_path: Path, monkeypatch):
+    from fmbot import tools as tools_mod
+    from fmbot.admin_awareness import capability_card_block
+    from fmbot.config import BotConfig, CredentialVault
+    from fmbot.react import select_tool_schemas
+    from fmbot.skill_forge import SkillForge
+    from fmbot.store import StateStore
+    from fmbot.tools import ToolRegistry
+
+    store = StateStore(tmp_path / "fmbot.db")
+    reg = ToolRegistry(BotConfig(), CredentialVault(), store, SkillForge(tmp_path / "sk", tmp_path / "ws"))
+    schemas = reg.openai_schemas(is_owner=True)
+
+    # 1. Bare "codex" capability/image query must NOT expose code_exec or code_git
+    names_q = {s["function"]["name"] for s in select_tool_schemas("codex生图去哪了", schemas)}
+    assert "code_exec" not in names_q and "code_git" not in names_q
+
+    # 2. Hard policy guard blocks code_exec on capability/config queries
+    blocked = reg.execute("code_exec", {"prompt": "check code"}, ctx={"is_owner": True, "user_text": "codex生图去哪了"})
+    assert blocked["ok"] is False and blocked.get("blocked_by_policy") is True
+
+    # 3. Explicit coding request passes policy guard
+    called = []
+    monkeypatch.setattr(reg.coder, "run_task", lambda *a, **k: (called.append(a[0]) or {"ok": True, "summary": "done"}))
+    ok_res = reg.execute("code_exec", {"prompt": "fix bug"}, ctx={"is_owner": True, "user_text": "帮我改代码修一下这个bug"})
+    assert ok_res["ok"] is True and called == ["fix bug"]
+
+    # 4. admin_status and capability_card_block expose the FULL image fallback chain incl. Codex
+    fake_provs = {
+        "Gemini": {"model": "gemini-3.1-flash-image"},
+        "BCF": {"model": "gpt-image-2"},
+        "WeiLai": {"model": "gpt-image-2.5-flare"},
+        "Codex": {"model": "fm-codex-image"},
+    }
+    monkeypatch.setattr(tools_mod, "load_image_providers", lambda *a, **k: fake_provs)
+    st = reg.execute("admin_status", {"section": "all"}, ctx={"is_owner": True, "chat_kind": "private"})
+    chain_names = [x["provider"] for x in st.get("image_draw_chain", [])]
+    assert chain_names == ["Gemini", "BCF", "WeiLai", "Codex"]
+    assert "enabled_capabilities" in st and "chat_tiers" in st
+    card = capability_card_block(str(Path(__file__).resolve().parents[1] / "plugins"), ttl=0.0)
+    assert "Gemini（gemini-3.1-flash-image）" in card and "Codex（fm-codex-image）" in card

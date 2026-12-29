@@ -387,26 +387,20 @@ export function OverviewPage() {
     const groupMap: Record<string, string> = {}
     groups.forEach((g: any) => { if (g.group_id != null) groupMap[String(g.group_id)] = g.name || String(g.group_id) })
     setData({ mod, hl, groups, groupMap, msgs, aMsg, aLat, lb, quota: null, errs: null, fmbot, watch: ov?.watch || null })
-    fmGet('/api/v2/models/apifuli', 15000).then((a:any)=>setData((prev:any)=>(prev?{...prev,apifuli:a}:prev))).catch(()=>{})
-    fmGet('/api/v2/models/apifuli/nightly', 15000).then((n:any)=>setData((prev:any)=>(prev?{...prev,nightly:n}:prev))).catch(()=>{})
+    const pushFail = (s: string) => setFails((prev) => prev.some((x) => x.startsWith(s.split('：')[0] + '：')) ? prev : [...prev, s])
+    fmGet('/api/v2/models/apifuli', 15000).then((a:any)=>setData((prev:any)=>(prev?{...prev,apifuli:a,apifuliErr:''}:prev)))
+      .catch((e:any)=>{ pushFail(`apifuli 余额：${e?.message || '失败'}`); setData((prev:any)=>(prev?{...prev,apifuliErr:e?.message || '加载失败'}:prev)) })
+    fmGet('/api/v2/models/apifuli/nightly', 15000).then((n:any)=>setData((prev:any)=>(prev?{...prev,nightly:n}:prev)))
+      .catch((e:any)=>pushFail(`夜间任务状态：${e?.message || '失败'}`))
     fmGet('/api/v2/models/quota', 20000).then((q) => setData((prev: any) => (prev ? { ...prev, quota: q, quotaErr: '' } : prev)))
       .catch((e: any) => setData((prev: any) => (prev ? { ...prev, quotaErr: e?.message || '额度加载失败' } : prev)))
     fmGet('/api/errors/stats', 8000).then((e) => setData((prev: any) => (prev ? { ...prev, errs: e } : prev)))
-      .catch((e: any) => setFails((prev) => [...prev, `异常统计：${e?.message || '失败'}`]))
+      .catch((e: any) => pushFail(`异常统计：${e?.message || '失败'}`))
   }, [])
 
   useEffect(() => { load() }, [load])
   useEffect(() => { const f = () => setErrOpen(true); window.addEventListener('fm:open-errors', f); return () => window.removeEventListener('fm:open-errors', f) }, [])
   useAutoRefresh(load, 60000)
-
-  const runSleep = async () => {
-    if (!(await confirmAsk('执行夜间记忆整理 (Sleep)？', '去重记忆文件、压缩空行并清理过期备份。'))) return
-    setBusyBtn('sleep')
-    try {
-      const r = await fmPost('/api/v2/memory/sleep', {})
-      toast.success(`整理完成：清理 ${r.cleaned_files || 0} 个文件，节省 ${r.lines_saved || 0} 行`)
-    } catch (e: any) { toast.error('整理失败：' + e.message) } finally { setBusyBtn('') }
-  }
 
   const runDoctor = async () => {
     setBusyBtn('doctor')
@@ -468,6 +462,25 @@ export function OverviewPage() {
     }
     go('chat')
   }
+  // 慢轨迹点击：按 conv_key 定位原聊天（与轨迹页「去聊天定位」同口径），
+  // ChatPage 读 fm-chat-target 后按轨迹时间拉上下文并高亮触发消息
+  const traceTarget = (t: any): { id: string; kind: string } | null => {
+    const ck = String(t?.conv_key || '')
+    let m = ck.match(/qq_group_(\d+)/); if (m) return { id: m[1], kind: 'group' }
+    m = ck.match(/qq_priv_(\d+)/); if (m) return { id: m[1], kind: 'private' }
+    m = ck.match(/(group|private)[_-]?(\d+)/); if (m) return { id: m[2], kind: m[1] }
+    return null
+  }
+  const jumpToTrace = (t: any) => {
+    const target = traceTarget(t)
+    if (!target) return
+    try { sessionStorage.setItem('fm-chat-target', JSON.stringify({
+      ...target, ts: t.created_at, duration_ms: t.duration_ms || 0,
+      sender_id: t.sender_id || '', message_id: t.message_id || '',
+      prompt: String(t.prompt || '').slice(0, 200),
+    })) } catch {}
+    go('chat')
+  }
   // 最新消息：同人同会话连续消息合并成一行，只展示最近 6 组
   const groupedMsgs: any[] = []
   for (const m of msgList) {
@@ -517,19 +530,6 @@ export function OverviewPage() {
   ].filter(Boolean) as string[]
   const nightlyOn = Object.entries(data.nightly?.switches || {}).filter(([, v]) => v).length
   const nightlyTotal = Object.keys(data.nightly?.switches || {}).length
-  const decidePending = async (kind: 'social' | 'approval', item: any, approve: boolean) => {
-    const label = kind === 'social' ? '社交待审' : (item.title || '高危操作')
-    if (!(await confirmAsk(`${approve ? '批准' : '拒绝'}${label}？`,
-      approve ? '批准后将真实执行。' : '拒绝后该申请作废。', !approve))) return
-    setBusyBtn(`${kind}-${item.id}`)
-    try {
-      await fmPost(kind === 'social' ? '/api/v2/social/decide' : '/api/v2/fmbot/approvals',
-        { id: item.id, approve }, 20000)
-      toast.success(approve ? '已批准' : '已拒绝')
-      await load()
-    } catch (e: any) { toast.error(e?.message || '处理失败') } finally { setBusyBtn('') }
-  }
-
   return (
     <div className='fm-overview flex flex-col gap-2.5 sm:gap-4 lg:min-h-[calc(100dvh-9.5rem)]'>
       {fails.length > 0 && (
@@ -565,7 +565,7 @@ export function OverviewPage() {
               当前模型{quotaAlert && <span className='rounded-full bg-amber-500/15 px-1.5 py-px text-[11px] font-semibold text-amber-600 dark:text-amber-400'>额度告警</span>}
             </div>
             <div className='mt-1 flex min-w-0 items-center gap-2'><span className='truncate text-sm font-semibold'>{mainModel}</span>{fallback?.active ? <span className='shrink-0 rounded-full bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-400'>接力中</span> : <span className='shrink-0 rounded-full bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-400'>未接力</span>}<span className='hidden shrink-0 text-[11px] text-muted-foreground sm:inline'>中位 {fmtMs(p50)}</span></div>
-            {isApifuli ? <div className='mt-1 text-xs text-muted-foreground'>{data.apifuli?.balance ? `余额 ${Number(data.apifuli.balance.remaining ?? 0).toFixed(2)} ${data.apifuli.balance.unit || 'USD'} · 今日 ${data.apifuli.balance.today_requests ?? '—'} 次` : '余额同步中…'}</div> : (!data.quota && !data.quotaErr && <div className='mt-1 hidden text-xs text-muted-foreground sm:block'>额度同步中…</div>)}
+            {isApifuli ? <div className='mt-1 text-xs text-muted-foreground'>{data.apifuli?.balance ? `余额 ${Number(data.apifuli.balance.remaining ?? 0).toFixed(2)} ${data.apifuli.balance.unit || 'USD'} · 今日 ${data.apifuli.balance.today_requests ?? '—'} 次` : data.apifuliErr ? <span className='text-rose-500'>余额加载失败：{data.apifuliErr}</span> : '余额同步中…'}</div> : (!data.quota && !data.quotaErr && <div className='mt-1 hidden text-xs text-muted-foreground sm:block'>额度同步中…</div>)}
             {data.quotaErr && <div className='mt-1 text-xs text-rose-500'>额度加载失败：{data.quotaErr}</div>}
             {!isApifuli && curAccCard?.bars?.length > 0 && (
               <div className='mt-2 flex flex-wrap gap-4'>
@@ -776,8 +776,7 @@ export function OverviewPage() {
                         <div className='truncate text-[13px] font-medium'>{ev.group_name || ev.user_name || ev.kind}{ev.simulated ? '（模拟）' : ''}</div>
                         <div className='truncate text-xs text-muted-foreground'>{ev.detail || ev.kind} · {relTime(ev.created_at)}</div>
                       </div>
-                      <Button size='sm' className='h-7 shrink-0 px-2 text-xs' disabled={busyBtn === `social-${ev.id}`} onClick={() => decidePending('social', ev, true)}>批准</Button>
-                      <Button size='sm' variant='outline' className='h-7 shrink-0 px-2 text-xs' disabled={busyBtn === `social-${ev.id}`} onClick={() => decidePending('social', ev, false)}>拒绝</Button>
+                      <Button size='sm' variant='outline' className='h-7 shrink-0 px-2 text-xs' onClick={() => go('skills')}>去处理</Button>
                     </div>
                   ))}
                   {approvalPending.slice(0, 3).map((a: any) => (
@@ -786,8 +785,7 @@ export function OverviewPage() {
                         <div className='truncate text-[13px] font-medium'>{a.title}</div>
                         <div className='truncate text-xs text-muted-foreground'>{a.kind} · {relTime(a.created_at)}</div>
                       </div>
-                      <Button size='sm' className='h-7 shrink-0 px-2 text-xs' disabled={busyBtn === `approval-${a.id}`} onClick={() => decidePending('approval', a, true)}>批准</Button>
-                      <Button size='sm' variant='outline' className='h-7 shrink-0 px-2 text-xs' disabled={busyBtn === `approval-${a.id}`} onClick={() => decidePending('approval', a, false)}>拒绝</Button>
+                      <Button size='sm' variant='outline' className='h-7 shrink-0 px-2 text-xs' onClick={() => go('skills')}>去处理</Button>
                     </div>
                   ))}
                 </div>
@@ -807,8 +805,10 @@ export function OverviewPage() {
             <div>
               <div className='mb-1 text-xs font-semibold text-muted-foreground'>慢轨迹（≥15s）</div>
               {slowTraces.length ? slowTraces.map((t: any) => (
-                <button key={t.id} type='button' onClick={() => go('skills')} title='去看推理轨迹'
-                  className='flex w-full items-center gap-2 rounded-md px-1 py-1.5 text-left hover:bg-muted/50'>
+                <button key={t.id} type='button' disabled={!traceTarget(t)}
+                  onClick={() => jumpToTrace(t)}
+                  title={traceTarget(t) ? '定位到原聊天' : '无关联会话，无法定位'}
+                  className='flex w-full items-center gap-2 rounded-md px-1 py-1.5 text-left enabled:cursor-pointer enabled:hover:bg-muted/50 disabled:cursor-default disabled:opacity-70'>
                   <span className={cn('shrink-0 font-mono text-[13px] tabular-nums',
                     t.duration_ms >= 180000 ? 'font-bold text-red-500' : t.duration_ms >= 60000 ? 'font-semibold text-orange-500' : 'font-semibold text-amber-500')}>{fmtMs(t.duration_ms)}</span>
                   <span className='min-w-0 flex-1 truncate text-xs text-muted-foreground'>{t.prompt || t.final_answer || '（无提示词记录）'}</span>
@@ -832,7 +832,7 @@ export function OverviewPage() {
                   <div key={`${b.card}-${b.label}-${i}`} className='flex items-center justify-between gap-2 py-0.5 text-[13px]'>
                     <span className='min-w-0 truncate text-muted-foreground'>{b.card} · {b.label}</span>
                     <span className={cn('shrink-0 font-mono font-semibold tabular-nums',
-                      b.status === 'danger' ? 'text-rose-500' : b.status === 'warn' ? 'text-amber-500' : 'text-emerald-500')}>{b.pct_text}</span>
+                      b.status === 'danger' ? 'text-rose-500' : b.status === 'warn' ? 'text-amber-500' : b.status === 'unknown' || b.pct === null || b.pct === undefined ? 'text-muted-foreground' : 'text-emerald-500')}>{b.pct_text || '未知'}</span>
                   </div>
                 ))}
                 {!apifuliBal && !quotaBars.length && <span className='text-[13px] text-muted-foreground'>额度同步中…</span>}
@@ -2435,12 +2435,12 @@ export function ReportPage() {
             <CardHeader className='flex flex-row items-center justify-between pb-2'>
               <div>
                 <CardTitle className='text-base'>当日跟打成绩榜</CardTitle>
-                <CardDescription>超越该群友历史最高瞬时速度时自动亮起「破 PB」徽章，点击成员可看详细发言</CardDescription>
+                <CardDescription>当日 Top5 · 破 PB 自动亮徽章，点击成员看详细发言；完整排行榜在文库与跟打页</CardDescription>
               </div>
-              {Number(t.pb_count || 0) > 0 && <Badge className='bg-emerald-600'>今日 {t.pb_count} 人突破 PB</Badge>}
+              <span className='flex shrink-0 items-center gap-2'>{Number(t.pb_count || 0) > 0 && <Badge className='bg-emerald-600'>今日 {t.pb_count} 人突破 PB</Badge>}<Button variant='ghost' size='sm' onClick={() => go('typing')}>完整排行榜 →</Button></span>
             </CardHeader>
             <CardContent className='divide-y'>
-              {topTyping.length ? topTyping.slice(0, 15).map((r: any, i: number) => (
+              {topTyping.length ? topTyping.slice(0, 5).map((r: any, i: number) => (
                 <button
                   key={r.user_id || i}
                   type='button'

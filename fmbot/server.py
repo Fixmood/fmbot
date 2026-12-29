@@ -31,6 +31,33 @@ def create_http_server(
 ) -> ThreadingHTTPServer:
     admin_q = AdminQueryService(store)
 
+    def _model_fields() -> dict:
+        """health/config 统一模型口径：选中档案(smart)为准，cfg 只作兜底。
+
+        此前 agy_model 直报 cfg 的旧值 gemini-4-hydrogen-medium，与选中档案/
+        agy 桥实际回复的 gemini-4-neon-medium 对不上，各页面口径不一致。
+        """
+        sel = selected_model(store, "smart") or {}
+        provider = str(sel.get("provider") or cfg.primary_provider or "agy")
+        cfg_model = {"agy": getattr(cfg, "agy_model", "") or "gemini-4-neon-medium",
+                     "codex": getattr(cfg, "codex_model", "gpt-6.2-sol"),
+                     "deepseek": getattr(cfg, "deepseek_model", "deepseek-chat")}.get(provider, "")
+        model = str(sel.get("model") or cfg_model or "")
+        effort = str(sel.get("effort") or "")
+        if not effort:
+            for _suf in ("low", "medium", "high"):
+                if model.lower().endswith("-" + _suf):
+                    effort = _suf
+                    break
+        return {
+            "primary_provider": provider,
+            "active_model": model,
+            "agy_model": model if provider == "agy" else (getattr(cfg, "agy_model", "") or "gemini-4-neon-medium"),
+            "codex_model": model if provider == "codex" else getattr(cfg, "codex_model", "gpt-6.2-sol"),
+            "deepseek_model": model if provider == "deepseek" else getattr(cfg, "deepseek_model", "deepseek-chat"),
+            "reasoning_effort": effort or getattr(cfg, "reasoning_effort", ""),
+        }
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, _fmt: str, *_args: object) -> None:
             return
@@ -101,11 +128,7 @@ def create_http_server(
                 self._send_json(HTTPStatus.OK, {
                     "ok": True,
                     "service": "fmbot",
-                    "primary_provider": (selected_model(store, "smart") or {}).get("provider", cfg.primary_provider),
-                    "agy_model": getattr(cfg, "agy_model", ""),
-                    "codex_model": getattr(cfg, "codex_model", "gpt-6.2-sol"),
-                    "deepseek_model": getattr(cfg, "deepseek_model", "deepseek-chat"),
-                    "reasoning_effort": getattr(cfg, "reasoning_effort", ""),
+                    **_model_fields(),
                     "onebot_enabled": cfg.onebot_enabled,
                     "active_groups": cfg.active_groups,
                     "custom_skills": len(tools.forge.list_skills()),
@@ -219,11 +242,7 @@ def create_http_server(
                     "ok": True,
                     "host": cfg.host,
                     "port": cfg.port,
-                    "primary_provider": (selected_model(store, "smart") or {}).get("provider", cfg.primary_provider),
-                    "agy_model": getattr(cfg, "agy_model", ""),
-                    "codex_model": getattr(cfg, "codex_model", "gpt-6.2-sol"),
-                    "deepseek_model": getattr(cfg, "deepseek_model", "deepseek-chat"),
-                    "reasoning_effort": getattr(cfg, "reasoning_effort", ""),
+                    **_model_fields(),
                     "onebot_enabled": cfg.onebot_enabled,
                     "active_groups": cfg.active_groups,
                     "active_users": cfg.active_users,

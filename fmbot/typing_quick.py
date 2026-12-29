@@ -577,9 +577,14 @@ async def deliver_typing_result(tools, action, result, ctx, send, recall, mark_r
     message = ai_contest_message(result.get("text")) if action in ("ai_contest_text", "ai_contest_publish") else result.get("message", "")
     if action in ("ai_contest_text", "ai_contest_publish") and message:
         reason = contest_content_block_reason(message)
+        _en = sum(1 for ch in message if ch.isascii() and ch.isalpha())
+        _zh = sum(1 for ch in message if "\u4e00" <= ch <= "\u9fff")
         if reason:
             print(f"[fmbot-typing] contest text blocked category={reason} contest=555 chat={ctx.get('chat_id')}", flush=True)
             message = CONTEST_BLOCKED_NOTICE
+        elif _en > 20 and _en > _zh:
+            print(f"[fmbot-typing] english 555 blocked chat={ctx.get('chat_id')}", flush=True)
+            message = "这篇 555 赛文是英文的，我就不发了，等中文赛文吧。"
     if action == "library_recall_recent":
         message = f"已撤回 {len(recalled)} 条发文。" + (f"另有 {len(failures)} 条撤回失败。" if failures else "")
     elif result.get("status") == "stopped" and (recalled or failures):
@@ -648,6 +653,10 @@ async def _generate_today_ai_contest(execute, llm):
                 body = str(data.get("body") or "").strip()
                 if not 200 <= len(body) <= 350:
                     continue
+                _en = sum(1 for ch in body if ch.isascii() and ch.isalpha())
+                _zh = sum(1 for ch in body if "\u4e00" <= ch <= "\u9fff")
+                if _en > 20 and _en > _zh:
+                    continue
                 published = await execute({"action": "ai_contest_publish", "text": body,
                                            "title": str(data.get("title") or "").strip()})
                 if published.get("ok") and ai_contest_message(published.get("text")):
@@ -670,7 +679,7 @@ async def dispatch_typing_quick(tools, command: dict, ctx: dict, send, recall=No
     post = []
     if ctx.get("conv_key") and changes_session:
         started = time.monotonic()
-        async with tools.store.group_run(ctx["conv_key"]):
+        async with tools.store.typing_run(ctx["conv_key"]):
             post = await _dispatch_typing_quick(tools, command, ctx, send, recall, forward, llm) or []
         if action == "library_score":
             print(f"[fmbot-typing-timing] score lock_ms={int((time.monotonic()-started)*1000)} "
@@ -678,7 +687,7 @@ async def dispatch_typing_quick(tools, command: dict, ctx: dict, send, recall=No
     else:
         post = await _dispatch_typing_quick(tools, command, ctx, send, recall, forward, llm) or []
     # Ack registration, score-archive completion and the 555 rank image
-    # run here, outside group_run, so a manual 续段 is never queued
+    # run here, outside typing_run, so a manual 续段 is never queued
     # behind them.
     async def run_step(step):
         try:
@@ -820,12 +829,12 @@ async def _dispatch_typing_quick(tools, command: dict, ctx: dict, send, recall, 
         return post
     if act == "library_score":
         started = time.monotonic()
-        # Archive runs concurrently with the score->next-segment call and
-        # is awaited after the group lock is released; it is never
-        # dropped, and the 555 rank image waits for it so the just
-        # archived score is included.
-        archive_task = asyncio.create_task(
-            execute({"action": "typing_score_archive", "text": command["text"]}))
+        # Archive starts only after the next segment is sent (post-lock
+        # step below): running it concurrently made its DB writes fight
+        # the score->next call for the domain SQLite write lock and
+        # spiked 续段 latency (2026-12-29). It is never dropped, and the
+        # 555 rank image still waits for it so the just archived score
+        # is included.
         if contest_score_segment(command["text"]):
             # 今日赛文成绩：只收录，不自动续文（见 _CONTEST_SEGMENTS）。
             result = {"status": "ignored", "contest_segment": True}
@@ -840,9 +849,10 @@ async def _dispatch_typing_quick(tools, command: dict, ctx: dict, send, recall, 
               f"send_done_ms={int((time.monotonic()-started)*1000)} chat={ctx.get('chat_id')}",
               flush=True)
 
-        async def finish_archive(archive_task=archive_task):
+        async def finish_archive():
             archive_started = time.monotonic()
-            archive = await archive_task
+            archive = await execute(
+                {"action": "typing_score_archive", "text": command["text"]})
             print(f"[fmbot-typing-timing] archive_wait_ms="
                   f"{int((time.monotonic()-archive_started)*1000)} chat={ctx.get('chat_id')}",
                   flush=True)

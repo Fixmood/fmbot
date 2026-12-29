@@ -7,7 +7,7 @@ import { Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { fmGet, fmPost, fmtTime } from '@/lib/fm-api'
-import { confirmAsk, Empty, ErrorState, PageSkeleton } from './app'
+import { confirmAsk, Empty, ErrorState, go, PageSkeleton } from './app'
 
 /* FM 行为管理：每群回复风格/触发词、敏感词/黑名单、定时消息、存图图库。
    数据直达 fmbot（/api/v2/behavior/*），保存后下一条消息即生效，无需重启。 */
@@ -164,7 +164,7 @@ export function BehaviorPage() {
       <Card>
         <CardHeader className='pb-2'><CardTitle className='text-base'>定时消息</CardTitle></CardHeader>
         <CardContent className='space-y-3'>
-          <p className='text-xs text-muted-foreground'>到点 FM 把正文原样发到所选群（上方选中的群）。群未启用/离线时会顺延重试。</p>
+          <p className='text-xs text-muted-foreground'>到点 FM 把正文原样发到所选群（上方选中的群）。群未启用/离线时会顺延重试。定时消息在此统一新建与取消；系统定时器在<button type='button' className='mx-0.5 underline underline-offset-2' onClick={() => go('security')}>安全与定时</button>页查看。</p>
           <Textarea value={schedText} onChange={(e) => setSchedText(e.target.value)} rows={2} placeholder='要发送的内容' />
           <div className='flex flex-wrap items-center gap-2'>
             <Input type='datetime-local' value={schedAt} onChange={(e) => setSchedAt(e.target.value)} className='w-auto min-w-0' aria-label='发送时间' />

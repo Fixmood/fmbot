@@ -28,7 +28,7 @@ from .behavior_admin import behavior_block_reason
 from .chat_control import decode_huma, deletion_match, fix_codes, guarded_bot, huma_annotation
 from .config import BotConfig, CredentialVault, save_runtime_overrides
 import threading
-from .media_bridge import archive_image, read_archived_image, report_domain_event, to_cq_image
+from .media_bridge import archive_image, read_archived_image, report_domain_event, to_cq_image, to_cq_record
 from .persona import format_qq_reply
 from .typing_quick import dispatch_typing_quick, is_typing_score, typing_quick_command
 
@@ -1781,6 +1781,9 @@ class OneBotClient:
             async def send_image(raw):
                 await self._send_reply_chunks(mtype, target_id, [to_cq_image(raw)])
 
+            async def send_record(raw):
+                await self._send_reply_chunks(mtype, target_id, [to_cq_record(raw)])
+
             async def collect_images():
                 return await self._collect_save_images(evt, img_urls or [], conv_key, uid)
 
@@ -1806,7 +1809,7 @@ class OneBotClient:
                 self.react.store.forget_sent(conv_key, message_id)
 
             event = self._plugin_event(evt, text, is_owner, img_urls, send={
-                "send_text": send_text, "send_image": send_image,
+                "send_text": send_text, "send_image": send_image, "send_record": send_record,
                 "collect_images": collect_images, "send_like": send_like,
                 "resolve_name": resolve_name, "recall_message": recall_message,
                 "list_sent": list_sent, "forget_sent": forget_sent})

@@ -641,45 +641,95 @@ def op_stats(params: dict) -> dict:
     }
 
 
-def op_cron(params: dict) -> dict:
+def _cron_sources() -> list[tuple[str, str, bool]]:
+    """(来源标签, 文本, 是否 cron.d 格式)。root crontab 之外再读 fm 用户 crontab
+    与 /etc/cron.d/fm-*——FM 的定时（555 预生成/夜间任务/赛文同步等）分散在这三处，
+    只读 root 一份会漏掉大半，后台「系统定时」就对不上实际。"""
+    sources: list[tuple[str, str, bool]] = []
     try:
         completed = subprocess.run([CRONTAB, "-l"], capture_output=True, text=True,
                                    encoding="utf-8", errors="replace", timeout=20, cwd="/")
-        raw = completed.stdout or ""
-        error = ""
-        if completed.returncode != 0:
-            error = (completed.stderr or "").strip()[:500]
-            raw = ""
-    except subprocess.TimeoutExpired:
-        raise RuntimeError("crontab -l 超时")
-    lines = [line for line in raw.splitlines() if line.strip()]
+        if completed.returncode == 0 and (completed.stdout or "").strip():
+            sources.append(("root crontab", completed.stdout, False))
+    except Exception:
+        pass
+    for user in ("fm",):
+        for spool in (f"/var/spool/cron/crontabs/{user}", f"/var/spool/cron/{user}"):
+            try:
+                with open(spool, encoding="utf-8", errors="replace") as handle:
+                    text = handle.read()
+            except OSError:
+                continue
+            if text.strip():
+                sources.append((f"{user} crontab", text, False))
+            break
+    try:
+        names = sorted(os.listdir("/etc/cron.d"))
+    except OSError:
+        names = []
+    for name in names:
+        if not name.startswith("fm-"):
+            continue
+        try:
+            with open(os.path.join("/etc/cron.d", name), encoding="utf-8", errors="replace") as handle:
+                text = handle.read()
+        except OSError:
+            continue
+        if text.strip():
+            sources.append((f"/etc/cron.d/{name}", text, True))
+    return sources
+
+
+def op_cron(params: dict) -> dict:
+    sources = _cron_sources()
+    lines: list[str] = []
+    raw_parts: list[str] = []
+    for label, text, _is_crond in sources:
+        raw_parts.append(f"# ── {label} ──\n{text.rstrip()}")
+        lines.extend(line for line in text.splitlines() if line.strip())
+    raw = "\n".join(raw_parts)
     return {"lines": lines, "count": len(lines), "raw": raw[:20000],
-            "error": error, "source": "host:crontab -l"}
+            "error": "" if sources else "未读到任何 crontab",
+            "source": "host:crontab(root+fm)+/etc/cron.d/fm-*",
+            "sources": [label for label, _text, _c in sources]}
 
 
-def _cron_entries(raw: str) -> list[dict]:
-    """把 crontab 文本解析成 {line, schedule, command, is_ops_agent}。"""
+def _cron_entries(raw: str = "") -> list[dict]:
+    """把各来源 crontab 解析成 {line, schedule, command, source, is_ops_agent}。
+
+    直接读 _cron_sources() 拿结构化来源（cron.d 格式多一个 user 字段）；
+    raw 参数保留兼容旧调用（无来源信息时按普通 crontab 解析）。
+    """
     entries: list[dict] = []
-    for line in (raw or "").splitlines():
-        text = line.strip()
-        if not text or text.startswith("#"):
-            continue
-        parts = text.split()
-        if text.startswith("@") and len(parts) >= 2:
-            schedule = parts[0]
-            command = " ".join(parts[1:])
-        elif len(parts) >= 6:
-            schedule = " ".join(parts[:5])
-            command = " ".join(parts[5:])
-        else:
-            continue
-        entries.append({
-            "line": text[:1000],
-            "schedule": schedule,
-            "command": command[:500],
-            "is_ops_agent": "ops_agent.py" in command,
-            "env": "=" in schedule and not schedule.startswith("*") and not schedule[0].isdigit(),
-        })
+    blocks = _cron_sources() if not raw else [("crontab", raw, False)]
+    for label, text, is_crond in blocks:
+        for line in (text or "").splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", stripped):
+                continue  # SHELL=/PATH= 等环境行不是任务
+            parts = stripped.split()
+            if stripped.startswith("@") and len(parts) >= 2:
+                schedule = parts[0]
+                rest = parts[2:] if is_crond and len(parts) >= 3 else parts[1:]
+                command = " ".join(rest)
+            elif len(parts) >= 6:
+                schedule = " ".join(parts[:5])
+                rest = parts[6:] if is_crond and len(parts) >= 7 else parts[5:]
+                command = " ".join(rest)
+            else:
+                continue
+            if not command:
+                continue
+            entries.append({
+                "line": stripped[:1000],
+                "schedule": schedule,
+                "command": command[:500],
+                "source": label,
+                "is_ops_agent": "ops_agent.py" in command,
+                "env": False,
+            })
     return entries
 
 
@@ -688,7 +738,7 @@ def op_cron_list(params: dict) -> dict:
     payload = op_cron(params)
     return {
         **payload,
-        "entries": _cron_entries(payload.get("raw") or ""),
+        "entries": _cron_entries(),
         "writable": False,
         "can_set": False,
         "note": "只读：cron_set 未实现（固定 501）；改 crontab 必须人工在宿主机执行并留证据。",

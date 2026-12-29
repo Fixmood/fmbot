@@ -34,6 +34,8 @@ class MessageEvent:
     # 核心注入的发送回调（route 阶段为 None，execute 阶段可用）
     send_text: Optional[Callable[[str], Awaitable[None]]] = None
     send_image: Optional[Callable[[bytes], Awaitable[None]]] = None
+    # 核心注入：发语音条（mp3 等音频 bytes，协议端转 QQ silk 格式）。
+    send_record: Optional[Callable[[bytes], Awaitable[None]]] = None
     # 核心注入：收集本条要存的图片（同消息/引用/最近一张），返回
     # {"items": [(ref, sha256), ...], "source": str, "source_message_id": str, "failed": int}
     # 核心没提供时插件自行下载 image_urls。

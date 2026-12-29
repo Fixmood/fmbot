@@ -1196,6 +1196,9 @@ def _init_schema(db: sqlite3.Connection) -> None:
     ensure_column(db, "library_session_modes", "requested_length", "INTEGER NOT NULL DEFAULT 0")
     ensure_column(db, "library_session_modes", "requested_genre", "TEXT NOT NULL DEFAULT ''")
     ensure_column(db, "library_session_modes", "auto_continue_same", "INTEGER NOT NULL DEFAULT 0")
+    ensure_column(db, "library_session_modes", "allow_english", "INTEGER NOT NULL DEFAULT 0")
+    ensure_column(db, "library_previous_sessions", "allow_english", "INTEGER NOT NULL DEFAULT 0")
+    ensure_column(db, "contest_sessions", "allow_english", "INTEGER NOT NULL DEFAULT 0")
     ensure_column(db, "library_previous_sessions", "requested_length", "INTEGER NOT NULL DEFAULT 0")
     ensure_column(db, "library_previous_sessions", "requested_genre", "TEXT NOT NULL DEFAULT ''")
     ensure_column(db, "recall_records", "image_urls_json", "TEXT NOT NULL DEFAULT '[]'")
@@ -2799,15 +2802,26 @@ def _build_library_id_index(db: sqlite3.Connection) -> dict:
     by_genre: dict[str, list] = {}
     by_difficulty_genre: dict[tuple, list] = {}
     all_ids: list = []
-    for text_id, char_count, difficulty, primary_genre, genres_json in db.execute(
-        "SELECT l.text_id, l.char_count, r.difficulty, c.primary_genre, c.genres_json "
-        "FROM library_texts l "
-        "LEFT JOIN library_rankings r ON r.text_id=l.text_id "
-        "LEFT JOIN library_classifications c ON c.text_id=l.text_id "
-        "WHERE l.category<>'fm_single_chars'"
+    english_ids: list = []
+    # Three sequential scans merged in memory: the LEFT JOIN version
+    # random-reads the fat library_texts rows and took ~2.8s, and the
+    # 10-minute background refresh then stalled score->next picks
+    # (2026-12-29 续段慢实测 score_ms=3347). Scans total ~0.5s.
+    _difficulty = {str(r[0]): r[1] for r in db.execute(
+        "SELECT text_id, difficulty FROM library_rankings")}
+    _genre = {str(r[0]): (r[1], r[2]) for r in db.execute(
+        "SELECT text_id, primary_genre, genres_json FROM library_classifications")}
+    for text_id, char_count, title in db.execute(
+        "SELECT text_id, char_count, title FROM library_texts "
+        "WHERE category<>'fm_single_chars'"
     ):
+        difficulty = _difficulty.get(str(text_id))
+        primary_genre, genres_json = _genre.get(str(text_id), (None, None))
         entry = (str(text_id), int(char_count or 0))
         all_ids.append(entry)
+        _title = str(title or "")
+        if "英语" in _title or "英文" in _title or re.search(r"[A-Za-z]{4,}", _title):
+            english_ids.append(entry)
         genres = set()
         if primary_genre:
             genres.add(str(primary_genre))
@@ -2827,7 +2841,8 @@ def _build_library_id_index(db: sqlite3.Connection) -> dict:
     except Exception:
         db_path = ""
     return {"at": time.time(), "db_path": db_path, "by_difficulty": by_difficulty,
-            "by_genre": by_genre, "by_difficulty_genre": by_difficulty_genre, "all": all_ids}
+            "by_genre": by_genre, "by_difficulty_genre": by_difficulty_genre, "all": all_ids,
+            "english": english_ids}
 
 
 def _refresh_library_id_index_async(db_path_hint=None) -> None:
@@ -2881,7 +2896,23 @@ def _library_id_index(db: sqlite3.Connection) -> dict:
         return _LIBRARY_ID_CACHE
 
 
-def _pick_library_segment_fast(db, difficulty, length, exclude_text_id, avoid_text_ids, genre=""):
+def _english_dominant(body: str) -> bool:
+    """英文段判定：拉丁字母 >20 且多于汉字（2026-12-29 全链路规则：
+    没提到发英文就不要发英文，唯一放行口是用户明确提到英文）。"""
+    en = sum(1 for ch in body if ch.isascii() and ch.isalpha())
+    zh = sum(1 for ch in body if "\u4e00" <= ch <= "\u9fff")
+    return en > 20 and en > zh
+
+
+def _wants_english(text: str) -> bool:
+    t = str(text or "").casefold()
+    if "英文" in t or "英语" in t or "english" in t:
+        return True
+    # 明确报英文标题（如 ChurningDay）也算提到英文；fm 等短词不算。
+    return bool(re.search(r"[a-z]{4,}", t))
+
+
+def _pick_library_segment_fast(db, difficulty, length, exclude_text_id, avoid_text_ids, genre="", language="zh"):
     """Random-sample from the cached id index; probe segment heads with
     substr instead of loading full texts, fetch the chosen row by PK.
     Pools widen stepwise (difficulty+genre -> genre -> difficulty -> all)
@@ -2890,7 +2921,9 @@ def _pick_library_segment_fast(db, difficulty, length, exclude_text_id, avoid_te
     (genre match first, then difficulty distance) is returned instead
     of ever falling back to an ORDER BY RANDOM() full scan."""
     index = _library_id_index(db)
-    if difficulty and genre:
+    if language == "en" and index.get("english"):
+        pools = [(index["english"], False)]
+    elif difficulty and genre:
         pools = [(index["by_difficulty_genre"].get((difficulty, genre), []), True),
                  (index["by_genre"].get(genre, []), True),
                  (index["by_difficulty"].get(difficulty, []), False),
@@ -2924,6 +2957,15 @@ def _pick_library_segment_fast(db, difficulty, length, exclude_text_id, avoid_te
             if len(content) < length:
                 continue
             body = content[:length]
+            # 英文段难度分恒为 0、永远精确命中淼档，随机选文时
+            # 会远超其在文库中的占比被选中（2026-12-29 实测淼池
+            # 英文占 8%，群里连着发英文）。随机发文只发中文段；
+            # 按标题/关键词明确搜英文文的路径不受影响。
+            _en_dom = _english_dominant(body)
+            if language == "zh" and _en_dom:
+                continue
+            if language == "en" and not _en_dom:
+                continue
             score, actual = get_library_ranker().rank(body)
             distance = (abs(LIBRARY_DIFFICULTIES.index(actual) - target)
                         if difficulty and actual in LIBRARY_DIFFICULTIES else 0)
@@ -2967,18 +3009,24 @@ def pick_library_segment(
     exclude_text_id: str = "",
     genre: str = "",
     avoid_text_ids: list[str] | None = None,
+    allow_english: bool = False,
 ) -> tuple[sqlite3.Row, str, float, str] | None:
     requested_genre = resolve_library_genre(genre) or resolve_library_genre(query)
     search_query = library_query_without_genre(query, requested_genre)
+    # 只说「发英文文」没给标题：随机抽英文段；没提英文：随机只抽中文段。
+    if allow_english and re.fullmatch(
+            r"(?:发|来)?(?:一?篇)?(?:英文|英语|english)(?:文|文章)?", search_query, re.IGNORECASE):
+        search_query = ""
     if not search_query:
         # Cached-pool sampling only; never ORDER BY RANDOM() full scans.
+        language = "en" if allow_english else "zh"
         fast = _pick_library_segment_fast(
-            db, difficulty, length, exclude_text_id, avoid_text_ids, requested_genre)
+            db, difficulty, length, exclude_text_id, avoid_text_ids, requested_genre, language)
         if fast is None and (exclude_text_id or avoid_text_ids):
             # Pool exhausted by exclusions (tiny library): allow repeats
             # rather than answering not_found.
             fast = _pick_library_segment_fast(
-                db, difficulty, length, "", [], requested_genre)
+                db, difficulty, length, "", [], requested_genre, language)
         return fast
     pattern = f"%{search_query}%"
     base_where = "l.category<>'fm_single_chars'"
@@ -3017,6 +3065,9 @@ def pick_library_segment(
             if len(content) < length:
                 continue
             body = content[:length]
+            if not allow_english and _english_dominant(body):
+                print(f"[fm-domain] english segment skipped in search pick title={row['title']}", flush=True)
+                continue
             score, actual = get_library_ranker().rank(body)
             return row, body, score, actual
         return None
@@ -3033,7 +3084,7 @@ def pick_library_segment(
         tuple(base_params + [length]),
     ).fetchall()
     if not candidates and exclude_text_id:
-        return pick_library_segment(db, query, difficulty, length)
+        return pick_library_segment(db, query, difficulty, length, allow_english=allow_english)
     seen = set()
     for row in candidates:
         if row["text_id"] in seen:
@@ -3045,6 +3096,9 @@ def pick_library_segment(
         if len(content) < length:
             continue
         body = content[:length]
+        if not allow_english and _english_dominant(body):
+            print(f"[fm-domain] english segment skipped in search pick title={row['title']}", flush=True)
+            continue
         score, actual = get_library_ranker().rank(body)
         if actual == difficulty:
             return row, body, score, actual
@@ -3111,6 +3165,7 @@ def contest_session_id(platform: str, chat_id: str, requester_id: str) -> str:
 def pick_contest_row(
     db: sqlite3.Connection, query: str, source_group: str,
     competition_date: str = "", exclude_text_id: str = "",
+    allow_english: bool = False,
 ):
     where = ["(title LIKE ? OR content LIKE ?)", "source_group LIKE ?", "competition_date LIKE ?"]
     params = [f"%{query}%", f"%{query}%", f"%{source_group}%", f"%{competition_date}%"]
@@ -3122,6 +3177,11 @@ def pick_contest_row(
         " ORDER BY competition_date DESC LIMIT 500",
         tuple(params),
     ).fetchall()
+    if not allow_english:
+        kept = [r for r in rows if not _english_dominant(clean_historical_contest_body(read_contest_content(r), r["title"]))]
+        if len(kept) != len(rows):
+            print(f"[fm-domain] english contest rows skipped {len(rows) - len(kept)}", flush=True)
+        rows = kept
     return random.choice(rows) if rows else None
 
 
@@ -3158,7 +3218,8 @@ def start_contest_session(db: sqlite3.Connection, payload: dict) -> dict:
     query = str(payload.get("query") or "").strip()
     source_group = str(payload.get("source") or "").strip()
     competition_date = str(payload.get("date") or "").strip()
-    row = pick_contest_row(db, query, source_group, competition_date)
+    allow_english = bool(payload.get("allow_english"))
+    row = pick_contest_row(db, query, source_group, competition_date, allow_english=allow_english)
     if not row:
         return {"status": "not_found", "message": "没有找到符合条件的历史赛文。"}
     now = time.time()
@@ -3172,7 +3233,9 @@ def start_contest_session(db: sqlite3.Connection, payload: dict) -> dict:
         "created_at": now, "updated_at": now,
     }
     db.execute(
-        "INSERT INTO contest_sessions VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+        "INSERT INTO contest_sessions (session_id,platform,chat_id,requester_id,requester_name,"
+        "query_text,source_group,initial_date,last_text_id,title,status,last_message_id,created_at,updated_at) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
         "ON CONFLICT(platform,chat_id,requester_id) DO UPDATE SET "
         "session_id=excluded.session_id,requester_name=excluded.requester_name,"
         "query_text=excluded.query_text,source_group=excluded.source_group,"
@@ -3181,6 +3244,8 @@ def start_contest_session(db: sqlite3.Connection, payload: dict) -> dict:
         "created_at=excluded.created_at,updated_at=excluded.updated_at",
         tuple(session.values()),
     )
+    db.execute("UPDATE contest_sessions SET allow_english=? WHERE session_id=?",
+               (1 if allow_english else 0, session["session_id"]))
     message, segment_id, body = format_contest_segment(db, session, row)
     db.commit()
     return {
@@ -3204,6 +3269,7 @@ def continue_contest_session(db: sqlite3.Connection, payload: dict) -> dict:
         return {"status": "idle", "message": "你在当前会话里没有正在进行的赛文。"}
     selected = pick_contest_row(
         db, row["query_text"], row["source_group"], "", row["last_text_id"],
+        allow_english=bool(row["allow_english"]) if "allow_english" in row.keys() else False,
     )
     if not selected:
         return {
@@ -3273,29 +3339,31 @@ def save_previous_library_session(
     if not row:
         return
     mode = db.execute(
-        "SELECT requested_difficulty,requested_length,requested_genre,auto_continue_same FROM library_session_modes WHERE session_id=?",
+        "SELECT requested_difficulty,requested_length,requested_genre,auto_continue_same,allow_english FROM library_session_modes WHERE session_id=?",
         (row["session_id"],),
     ).fetchone()
     requested_difficulty = str(mode["requested_difficulty"]) if mode else ""
     requested_length = int(mode["requested_length"]) if mode else 0
     requested_genre = str(mode["requested_genre"]) if mode else ""
+    allow_english = int(mode["allow_english"]) if mode else 0
     db.execute(
         "INSERT INTO library_previous_sessions "
         "(platform,chat_id,requester_id,text_id,title,difficulty,difficulty_score,segment_length,"
-    "next_offset,segment_no,total_chars,requested_difficulty,requested_genre,requested_length,created_at,saved_at) "
-        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+    "next_offset,segment_no,total_chars,requested_difficulty,requested_genre,requested_length,created_at,saved_at,allow_english) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
         "ON CONFLICT(platform,chat_id,requester_id) DO UPDATE SET "
         "text_id=excluded.text_id,title=excluded.title,difficulty=excluded.difficulty,"
         "difficulty_score=excluded.difficulty_score,segment_length=excluded.segment_length,"
         "next_offset=excluded.next_offset,segment_no=excluded.segment_no,"
         "total_chars=excluded.total_chars,requested_difficulty=excluded.requested_difficulty,"
         "requested_genre=excluded.requested_genre,requested_length=excluded.requested_length,"
-        "created_at=excluded.created_at,saved_at=excluded.saved_at",
+        "created_at=excluded.created_at,saved_at=excluded.saved_at,allow_english=excluded.allow_english",
         (
             platform, chat_id, requester_id, row["text_id"], row["title"],
             row["difficulty"], row["difficulty_score"], row["segment_length"],
             row["next_offset"], row["segment_no"], row["total_chars"],
             requested_difficulty, requested_genre, requested_length, row["created_at"], time.time(),
+            allow_english,
         ),
     )
 
@@ -3316,6 +3384,7 @@ def start_library_session(db: sqlite3.Connection, payload: dict) -> dict:
             raise ValueError(f"length must be between 1 and {LIBRARY_MAX_LENGTH}")
         fixed_length = length
     avoid_text_ids = recent_library_text_ids(db, platform, chat_id, requester_id)
+    allow_english = bool(payload.get("allow_english"))
     selected = pick_library_segment(
         db,
         query,
@@ -3324,12 +3393,14 @@ def start_library_session(db: sqlite3.Connection, payload: dict) -> dict:
         str(payload.get("exclude_text_id") or "").strip(),
         requested_genre,
         avoid_text_ids,
+        allow_english,
     )
     if not selected and avoid_text_ids:
         # 排除之后一篇都抽不到（池子真的发完了）：退回不排除。
         # 宁可重复一篇，也不能让「文来」直接回答「没有文章」。
         selected = pick_library_segment(
-            db, query, difficulty, length, str(payload.get("exclude_text_id") or "").strip(), requested_genre
+            db, query, difficulty, length, str(payload.get("exclude_text_id") or "").strip(), requested_genre,
+            allow_english=allow_english,
         )
     if not selected:
         detail = f"“{difficulty}”难度区间" if difficulty else "要求"
@@ -3367,10 +3438,10 @@ def start_library_session(db: sqlite3.Connection, payload: dict) -> dict:
         tuple(session.values()),
     )
     db.execute(
-        "INSERT INTO library_session_modes (session_id,requested_difficulty,requested_length,requested_genre,auto_continue_same) "
-        "VALUES (?, ?, ?, ?, 0) ON CONFLICT(session_id) DO UPDATE SET "
-        "requested_difficulty=excluded.requested_difficulty,requested_length=excluded.requested_length,requested_genre=excluded.requested_genre,auto_continue_same=0",
-        (session["session_id"], difficulty, fixed_length, requested_genre),
+        "INSERT INTO library_session_modes (session_id,requested_difficulty,requested_length,requested_genre,auto_continue_same,allow_english) "
+        "VALUES (?, ?, ?, ?, 0, ?) ON CONFLICT(session_id) DO UPDATE SET "
+        "requested_difficulty=excluded.requested_difficulty,requested_length=excluded.requested_length,requested_genre=excluded.requested_genre,auto_continue_same=0,allow_english=excluded.allow_english",
+        (session["session_id"], difficulty, fixed_length, requested_genre, 1 if allow_english else 0),
     )
     db.commit()
     message, segment_id = format_library_segment(db, session, body)
@@ -3398,7 +3469,7 @@ def continue_library_session(db: sqlite3.Connection, payload: dict) -> dict:
     if not row:
         return {"status": "idle", "message": "你在当前会话里没有正在进行的发文。"}
     mode = db.execute(
-        "SELECT requested_difficulty,requested_length,requested_genre FROM library_session_modes WHERE session_id=?",
+        "SELECT requested_difficulty,requested_length,requested_genre,allow_english FROM library_session_modes WHERE session_id=?",
         (row["session_id"],),
     ).fetchone()
     requested_difficulty = str(mode["requested_difficulty"]) if mode else str(row["difficulty"])
@@ -3413,6 +3484,7 @@ def continue_library_session(db: sqlite3.Connection, payload: dict) -> dict:
         "length": requested_length,
         "genre": requested_genre,
         "exclude_text_id": row["text_id"],
+        "allow_english": bool(mode["allow_english"]) if mode else False,
     })
 
 
@@ -3429,11 +3501,12 @@ def continue_same_library_session(db: sqlite3.Connection, payload: dict) -> dict
     content = normalize_library_content(row["content"])
     start = int(row["next_offset"])
     mode = db.execute(
-        "SELECT requested_difficulty,requested_genre FROM library_session_modes WHERE session_id=?",
+        "SELECT requested_difficulty,requested_genre,allow_english FROM library_session_modes WHERE session_id=?",
         (row["session_id"],),
     ).fetchone()
     requested_difficulty = str(mode["requested_difficulty"]) if mode else str(row["difficulty"])
     requested_genre = str(mode["requested_genre"]) if mode else ""
+    allow_english = bool(mode["allow_english"]) if mode else False
     mode_name = "随机文来" if not requested_difficulty else f"{requested_difficulty}难度"
     if start >= len(content):
         return {
@@ -3443,9 +3516,55 @@ def continue_same_library_session(db: sqlite3.Connection, payload: dict) -> dict
             "requested_difficulty": requested_difficulty,
             "requested_genre": requested_genre,
         }
-    end = min(start + int(row["segment_length"]), len(content))
-    body = content[start:end]
-    score, actual_difficulty = get_library_ranker().rank(body)
+    # 续段段级复核（2026-12-29）：首段选文时已按实际段复核难度，
+    # 但同篇后续段落难度会漂移（实测水/易/难续段命中率仅三到五成）。
+    # 指定了难度就逐段算分，偏离目标档的段跳过；同篇内找不到命中段
+    # （或扫描上限内没有）就换一篇同难度新文。没指定难度（随机文来）
+    # 不复核，保持原样续。英文规则不变：没提英文续到英文段静默换中文。
+    segment_length = max(1, int(row["segment_length"]))
+    candidate_start = start
+    skipped_segments = 0
+    body = ""
+    end = start
+    score = 0.0
+    actual_difficulty = requested_difficulty
+    while candidate_start < len(content) and skipped_segments <= 200:
+        end = min(candidate_start + segment_length, len(content))
+        body = content[candidate_start:end]
+        if not allow_english and _english_dominant(body):
+            # 没提英文却续到英文段（旧会话随机抽中的）：静默换一篇中文。
+            print(f"[fm-domain] english continuation swapped title={row['title']}", flush=True)
+            result = start_library_session(db, {
+                "platform": platform, "chat_id": chat_id, "requester_id": requester_id,
+                "requester_name": row["requester_name"], "difficulty": requested_difficulty,
+                "length": segment_length, "genre": requested_genre,
+                "exclude_text_id": row["text_id"], "allow_english": False,
+            })
+            result["restarted"] = True
+            result["skipped_segments"] = skipped_segments
+            return result
+        score, actual_difficulty = get_library_ranker().rank(body)
+        if not requested_difficulty or actual_difficulty == requested_difficulty:
+            break
+        skipped_segments += 1
+        candidate_start = end
+    else:
+        body = ""
+    if not body or (requested_difficulty and actual_difficulty != requested_difficulty):
+        print(
+            f"[fm-domain] continuation difficulty swap title={row['title']} "
+            f"target={requested_difficulty} skipped={skipped_segments}",
+            flush=True,
+        )
+        result = start_library_session(db, {
+            "platform": platform, "chat_id": chat_id, "requester_id": requester_id,
+            "requester_name": row["requester_name"], "difficulty": requested_difficulty,
+            "length": segment_length, "genre": requested_genre,
+            "exclude_text_id": row["text_id"], "allow_english": allow_english,
+        })
+        result["restarted"] = True
+        result["skipped_segments"] = skipped_segments
+        return result
     article = db.execute("SELECT * FROM library_texts WHERE text_id=?", (row["text_id"],)).fetchone()
     metadata = classify_library_row(db, article) if article else {"primary_genre": "综合文学", "genres": ["综合文学"], "form": "小说/叙事", "difficulty": actual_difficulty, "difficulty_score": score, "confidence": 0}
     session = dict(row)
@@ -3470,7 +3589,7 @@ def continue_same_library_session(db: sqlite3.Connection, payload: dict) -> dict
         "difficulty": actual_difficulty, "score": score,
         "segment_no": session["segment_no"], "next_offset": end,
         "total_chars": len(content), "completed": end >= len(content),
-        "continuation_mode": "same_article",
+        "continuation_mode": "same_article", "skipped_segments": skipped_segments,
         "genre": metadata["primary_genre"], "genres": metadata["genres"], "form": metadata["form"],
         "article_difficulty": metadata["difficulty"], "article_score": metadata["difficulty_score"],
         "metadata_summary": library_metadata_summary(metadata, actual_difficulty, score),
@@ -3518,12 +3637,13 @@ def continue_previous_library_session(db: sqlite3.Connection, payload: dict) -> 
         ),
     )
     db.execute(
-        "INSERT INTO library_session_modes (session_id,requested_difficulty,requested_length,requested_genre,auto_continue_same) "
-        "VALUES (?,?,?,?,1) ON CONFLICT(session_id) DO UPDATE SET "
-        "requested_difficulty=excluded.requested_difficulty,requested_length=excluded.requested_length,requested_genre=excluded.requested_genre,auto_continue_same=1",
+        "INSERT INTO library_session_modes (session_id,requested_difficulty,requested_length,requested_genre,auto_continue_same,allow_english) "
+        "VALUES (?,?,?,?,1,?) ON CONFLICT(session_id) DO UPDATE SET "
+        "requested_difficulty=excluded.requested_difficulty,requested_length=excluded.requested_length,requested_genre=excluded.requested_genre,auto_continue_same=1,allow_english=excluded.allow_english",
         (
             current["session_id"], previous["requested_difficulty"],
             previous["requested_length"], previous["requested_genre"],
+            int(previous["allow_english"]) if "allow_english" in previous.keys() else 0,
         ),
     )
     db.execute(
@@ -4267,6 +4387,8 @@ def publish_ai_contest_text(db: sqlite3.Connection, payload: dict) -> dict:
     if existing and not bool(payload.get("replace")):
         return {"status": "existing", "text": dict(existing)}
     body = normalize_library_content(str(payload.get("body") or ""))
+    if _english_dominant(body):
+        raise ValueError("AI contest text must be Chinese, English body rejected")
     if not min_chars <= len(body) <= max_chars:
         raise ValueError(f"AI contest body must contain {min_chars} to {max_chars} characters")
     title = str(payload.get("title") or "").strip()[:160]
@@ -8645,6 +8767,9 @@ class Api(BaseHTTPRequestHandler):
                     "AND competition_date LIKE ? ORDER BY competition_date DESC LIMIT 100",
                     (f"%{text}%", f"%{text}%", f"%{source_group}%", f"%{competition_date}%"),
                 ).fetchall()
+                if query.get("allow_english", [""])[0] not in ("1", "true"):
+                    rows = [r for r in rows if not _english_dominant(
+                        clean_historical_contest_body(read_contest_content(r), r["title"]))]
                 if not rows:
                     return self.json(None)
                 result = dict(random.choice(rows))
@@ -8659,6 +8784,9 @@ class Api(BaseHTTPRequestHandler):
                 if today_only or not competition_date:
                     competition_date = public_competition_date()
                 row = db.execute("SELECT * FROM ai_contest_texts WHERE competition_date=?", (competition_date,)).fetchone()
+                if row and _english_dominant(str(row["body"] or "")):
+                    print(f"[fm-domain] english ai contest hidden date={competition_date}", flush=True)
+                    return self.json(None)
                 return self.json(dict(row) if row else None)
             if request.path == "/ai-contest/policy":
                 return self.json(read_setting(db, "ai_contest_policy", AI_CONTEST_POLICY_DEFAULTS))

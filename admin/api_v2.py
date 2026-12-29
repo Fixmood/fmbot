@@ -21,6 +21,7 @@ import shutil
 import sqlite3
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable
 from urllib.parse import urlencode
 
@@ -49,12 +50,23 @@ def _fmbot_service_token() -> str:
 
 
 _COUNTS_CACHE={}
+_COUNTS_CACHE_PATHS=("/v1/admin/groups/counts","/v1/admin/overview","/v1/config","/v1/admin/members")
+_COUNTS_CACHE_MAX=64
+
+def _counts_cache_put(path, value):
+    # 只缓存白名单路径，总量封顶淘汰最旧（以前任意 GET 都进缓存且永不淘汰）。
+    if path.split("?")[0] not in _COUNTS_CACHE_PATHS:
+        return
+    import time as _t
+    _COUNTS_CACHE[path]=(_t.time(),value)
+    while len(_COUNTS_CACHE)>_COUNTS_CACHE_MAX:
+        _COUNTS_CACHE.pop(min(_COUNTS_CACHE, key=lambda k: _COUNTS_CACHE[k][0]), None)
 
 def _fmbot_req(method: str, path: str, payload: dict | None = None, timeout: float = 10.0) -> dict:
     import time as _t
-    if method=="GET" and path.split("?")[0] in ("/v1/admin/groups/counts","/v1/admin/overview","/v1/config","/v1/admin/members"):
+    if method=="GET" and path.split("?")[0] in _COUNTS_CACHE_PATHS:
         _ent=_COUNTS_CACHE.get(path)
-        if _ent and _t.time()-_ent[0]<(15.0 if "counts" in path or "overview" in path else 60.0):
+        if _ent and _t.time()-_ent[0]<(30.0 if "counts" in path or "overview" in path else 60.0):
             return _ent[1]
     from urllib.request import Request, urlopen
     from urllib.error import HTTPError
@@ -72,7 +84,7 @@ def _fmbot_req(method: str, path: str, payload: dict | None = None, timeout: flo
         with urlopen(req, timeout=timeout) as resp:
             parsed = json.loads(resp.read().decode("utf-8", errors="replace"))
             if method=="GET" and isinstance(parsed,dict):
-                _COUNTS_CACHE[path]=(_t.time(),parsed)
+                _counts_cache_put(path,parsed)
             return parsed if isinstance(parsed, dict) else {}
     except HTTPError as exc:
         body = exc.read().decode("utf-8", errors="replace")
@@ -99,6 +111,118 @@ def _selected_profile() -> dict:
     selected = res.get("selected") or {}
     prof = profiles.get(selected.get("smart")) or {}
     return prof if isinstance(prof, dict) else {}
+
+
+# ── 模型名统一口径 ──────────────────────────────────────────────
+# 真相源优先级：fmbot 选中档案(smart) > agy 桥 active_model > fmbot /v1/config。
+# 各页面(概览/技能/模型/插件/顶栏)都从这里取，避免 cfg 里旧的
+# gemini-4-hydrogen-medium 与实际回复的 gemini-4-neon-medium 对不上。
+_AGY_ACTIVE_CACHE: dict = {"at": 0.0, "model": ""}
+_CANON_MODEL_CACHE: dict = {"at": 0.0, "state": {}}
+
+
+def _model_effort_suffix(model: str) -> str:
+    m = str(model or "").strip().lower()
+    for suf in ("low", "medium", "high"):
+        if m.endswith("-" + suf):
+            return suf
+    return ""
+
+
+def _agy_bridge_active_model() -> str:
+    now = time.time()
+    if now - float(_AGY_ACTIVE_CACHE.get("at") or 0) < 10.0:
+        return str(_AGY_ACTIVE_CACHE.get("model") or "")
+    model = ""
+    try:
+        from urllib.request import urlopen as _urlopen
+        with _urlopen("http://172.20.0.1:18788/health", timeout=2.0) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+        if isinstance(data, dict):
+            model = str(data.get("active_model") or "").strip()
+    except Exception:
+        model = ""
+    _AGY_ACTIVE_CACHE.update({"at": now, "model": model})
+    return model
+
+
+_PRESENCE_CACHE: dict = {"at": 0.0, "state": {}}
+
+
+def bot_presence() -> dict:
+    """侧栏真在线：同时探 fmbot health 与 agy 桥 health（并行，缓存 5s）。
+    任一挂了就明说离线；模型名只认桥 health 的 active_model，
+    桥离线时模型为空，不拿配置/默认值冒充。"""
+    now = time.time()
+    cached = _PRESENCE_CACHE.get("state") or {}
+    if cached and now - float(_PRESENCE_CACHE.get("at") or 0) < 5.0:
+        return dict(cached)
+    results: dict = {}
+
+    def _probe(key: str, url: str) -> None:
+        try:
+            from urllib.request import urlopen as _urlopen
+            with _urlopen(url, timeout=2.0) as resp:
+                data = json.loads(resp.read().decode("utf-8", "replace"))
+            results[key] = data if isinstance(data, dict) else {}
+        except Exception as exc:
+            results[key] = {"_error": str(exc)[:160]}
+
+    threads = [
+        threading.Thread(target=_probe, args=("fmbot", FMBOT_URL + "/health"), daemon=True),
+        threading.Thread(target=_probe, args=("bridge", "http://172.20.0.1:18788/health"), daemon=True),
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=2.5)
+    fb = results.get("fmbot") or {}
+    br = results.get("bridge") or {}
+    fmbot_online = bool(fb.get("ok"))
+    bridge_online = bool(br.get("ok"))
+    state = {
+        "fmbot_online": fmbot_online,
+        "bridge_online": bridge_online,
+        "bot_online": bool(fmbot_online and bridge_online),
+        "model": str(br.get("active_model") or "") if bridge_online else "",
+        "fmbot_model": str(fb.get("active_model") or "") if fmbot_online else "",
+        "fmbot_error": "" if fmbot_online else str(fb.get("_error") or "fmbot health 未返回 ok"),
+        "bridge_error": "" if bridge_online else str(br.get("_error") or "桥 health 未返回 ok"),
+    }
+    _PRESENCE_CACHE.update({"at": now, "state": dict(state)})
+    return state
+
+
+def canonical_model_state() -> dict:
+    """当前已选/实际模型统一口径：{provider, model, effort, source}，缓存 15s。"""
+    now = time.time()
+    cached = _CANON_MODEL_CACHE.get("state") or {}
+    if cached and now - float(_CANON_MODEL_CACHE.get("at") or 0) < 15.0:
+        return dict(cached)
+    state: dict = {}
+    sel = _selected_profile()
+    if sel.get("provider") and sel.get("model"):
+        model = str(sel["model"]).strip()
+        state = {"provider": str(sel["provider"]).strip().lower(), "model": model,
+                 "effort": str(sel.get("effort") or "").strip().lower() or _model_effort_suffix(model),
+                 "source": "selected_profile"}
+    if not state:
+        bridge = _agy_bridge_active_model()
+        if bridge:
+            state = {"provider": "agy", "model": bridge,
+                     "effort": _model_effort_suffix(bridge), "source": "agy_bridge"}
+    if not state:
+        fb_cfg = _fmbot_req("GET", "/v1/config", timeout=4.0)
+        provider = str(fb_cfg.get("primary_provider") or "agy").strip().lower()
+        model = str(fb_cfg.get("agy_model") if provider == "agy" else
+                    fb_cfg.get("codex_model") if provider == "codex" else
+                    fb_cfg.get("deepseek_model") or "").strip()
+        state = {"provider": provider, "model": model or "gemini-4-neon-medium",
+                 "effort": str(fb_cfg.get("reasoning_effort") or "").strip().lower()
+                 or _model_effort_suffix(model),
+                 "source": "fmbot_config"}
+    _CANON_MODEL_CACHE.update({"at": now, "state": dict(state)})
+    return state
 
 
 def _load_group_aliases() -> dict[str, str]:
@@ -135,6 +259,29 @@ def _bot_db() -> sqlite3.Connection:
     # The runtime directory is mounted read-only in fm-admin. SQLite cannot
     # create its journal/shm files there, so use a fresh immutable read handle.
     return sqlite3.connect(f"file:{BOT_DB}?mode=ro&immutable=1", uri=True, timeout=5)
+
+
+def _ensure_recorded_at_index() -> None:
+    """analytics/export 区间查询用 INDEXED BY ix_chat_log_recorded_at；
+    回退库缺索引时在导入时补建（已建则一次 sqlite_master 查询即返回）。"""
+    try:
+        conn = sqlite3.connect(BOT_DB, timeout=30)
+        try:
+            conn.execute("PRAGMA busy_timeout=30000")
+            row = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='index' AND name='ix_chat_log_recorded_at'"
+            ).fetchone()
+            if not row:
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS ix_chat_log_recorded_at ON chat_log(recorded_at)")
+                conn.commit()
+        finally:
+            conn.close()
+    except Exception:
+        pass
+
+
+_ensure_recorded_at_index()
 
 
 def _query(sql: str, params: tuple = ()) -> list[dict]:
@@ -364,19 +511,20 @@ def media_file_read(file_id: str) -> tuple[bytes, str]:
 
 def message_search(query: str, chat: str, days: int, limit: int, offset: int = 0,
                    has_images: bool = False, bot_only: bool = False) -> dict:
+    limit = max(1, min(200, int(limit or 100)))
+    offset = max(0, min(100000, int(offset or 0)))
+    days = max(0, min(3650, int(days or 0)))
     fb = _fmbot_req("GET", "/v1/admin/messages?" + urlencode({
         "q": query or "",
         "chat": chat or "",
-        "days": int(days or 0),
-        "limit": int(limit or 100),
-        "offset": int(offset or 0),
+        "days": days,
+        "limit": limit,
+        "offset": offset,
         "has_images": "1" if has_images else "0",
         "bot": "1" if bot_only else "0",
     }))
     if isinstance(fb.get("rows"), list):
         return fb
-    limit = max(1, min(200, limit))
-    offset = max(0, offset)
     where = " WHERE 1=1"
     params: list[Any] = []
     if query:
@@ -420,6 +568,8 @@ def _audit_events(kind: str, days: int, limit: int) -> list[dict]:
 
 
 def tools_audit(days: int, tool: str, status: str, limit: int) -> dict:
+    days = max(1, min(90, int(days or 7)))
+    limit = max(1, min(500, int(limit or 200)))
     fb = _fmbot_req("GET", "/v1/admin/tools?" + urlencode({"days": days, "tool": tool or "", "status": status or "", "limit": limit}))
     if isinstance(fb.get("audit_rows"), list):
         rows = fb["audit_rows"]
@@ -440,6 +590,7 @@ def tools_audit(days: int, tool: str, status: str, limit: int) -> dict:
 
 
 def tools_stats(days: int) -> dict:
+    days = max(1, min(90, int(days or 7)))
     fb = _fmbot_req("GET", "/v1/admin/tools?" + urlencode({"days": days, "limit": 200}))
     if isinstance(fb.get("stats_rows"), list):
         rows = fb["stats_rows"]
@@ -526,21 +677,60 @@ def watch_summary(goals: list | None = None, now: float | None = None) -> dict:
     }
 
 
+_FALLBACK_GROUP_COUNTS_CACHE: dict = {"at": 0.0, "counts": {}, "chat_groups": set()}
+_FALLBACK_GROUP_COUNTS_LOCK = threading.Lock()
+
+
+def _fallback_group_counts(ttl: float = 30.0) -> tuple[dict, set]:
+    """counts 接口不可用时的回退：chat_log 全表 GROUP BY 只扫一遍，结果缓存 30 秒。
+
+    主路径走 fmbot /v1/admin/groups/counts（本身 15 秒缓存）；回退以前每请求
+    扫两遍全表（计数 + DISTINCT 群），慢且无缓存。
+    """
+    now = time.time()
+    with _FALLBACK_GROUP_COUNTS_LOCK:
+        if now - float(_FALLBACK_GROUP_COUNTS_CACHE["at"] or 0) < ttl:
+            return (dict(_FALLBACK_GROUP_COUNTS_CACHE["counts"]),
+                    set(_FALLBACK_GROUP_COUNTS_CACHE["chat_groups"]))
+    rows = _query(
+        "SELECT chat_id, COUNT(*) n, "
+        "MAX(CASE WHEN kind_key='ChatGroup' THEN 1 ELSE 0 END) is_group "
+        "FROM chat_log WHERE chat_id IS NOT NULL GROUP BY chat_id")
+    counts = {str(row.get("chat_id")): int(row.get("n") or 0) for row in rows}
+    chat_groups = {str(row.get("chat_id")) for row in rows if row.get("is_group")}
+    with _FALLBACK_GROUP_COUNTS_LOCK:
+        _FALLBACK_GROUP_COUNTS_CACHE.update(at=now, counts=counts, chat_groups=chat_groups)
+    return dict(counts), set(chat_groups)
+
+
+def _safe_call(fn: Callable[[], Any], default: Any) -> Any:
+    try:
+        return fn()
+    except Exception:
+        return default
+
+
 def groups_overview(domain: Callable[[str], Any]) -> dict:
-    raw = domain("/groups") or {}
+    scopes = set(humanlike_scopes())
+    # 四个外呼并行：domain 群列表 / fmbot counts / config / behavior 开关，
+    # 以前串行叠加，任一慢就拖住整页。
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        f_raw = pool.submit(_safe_call, lambda: domain("/groups"), {})
+        f_counts = pool.submit(_fmbot_req, "GET", "/v1/admin/groups/counts")
+        f_cfg = pool.submit(_fmbot_req, "GET", "/v1/config", None, 4.0)
+        f_beh = pool.submit(_fmbot_req, "GET", "/v1/behavior/overview", None, 6.0)
+        raw = f_raw.result() or {}
+        fb_gc = f_counts.result() or {}
+        _cfg = f_cfg.result() or {}
+        _beh = f_beh.result() or {}
     items = raw.get("groups") or raw.get("data") or raw
     if isinstance(items, dict):
         items = items.get("groups", [])
-    scopes = set(humanlike_scopes())
-    fb_gc = _fmbot_req("GET", "/v1/admin/groups/counts")
     if isinstance(fb_gc.get("counts"), dict):
         counts = {str(k): int(v) for k, v in fb_gc["counts"].items()}
         chat_groups = {str(x) for x in (fb_gc.get("chat_groups") or [])}
     else:
-        counts = {str(row.get("chat_id")): row.get("n") for row in _query(
-            "SELECT chat_id, COUNT(*) n FROM chat_log GROUP BY chat_id")}
-        chat_groups = {str(row.get("chat_id")) for row in _query(
-            "SELECT DISTINCT CAST(chat_id AS TEXT) chat_id FROM chat_log WHERE kind_key='ChatGroup' AND chat_id IS NOT NULL")}
+        counts, chat_groups = _fallback_group_counts()
 
     by_id: dict[str, dict] = {}
     for group in items if isinstance(items, list) else []:
@@ -579,9 +769,7 @@ def groups_overview(domain: Callable[[str], Any]) -> dict:
                 }
     # 每群开关总览字段（集成）：复读取 domain features、拟人取 scopes、
     # 白名单取 fmbot active_groups、存图取 behavior overview 的 saved_image map，四项均可真切换。
-    _cfg = _fmbot_req("GET", "/v1/config", None, 4.0)
     _active = {str(x) for x in (_cfg.get("active_groups") or [])} if isinstance(_cfg, dict) else set()
-    _beh = _fmbot_req("GET", "/v1/behavior/overview", None, 6.0)
     _stash = _beh.get("saved_image") if isinstance(_beh, dict) and isinstance(_beh.get("saved_image"), dict) else {}
     for _gid, _it in by_id.items():
         _feats = _it.get("features") if isinstance(_it.get("features"), dict) else {}
@@ -598,7 +786,10 @@ def groups_overview(domain: Callable[[str], Any]) -> dict:
         if gid in by_id:
             by_id[gid]["name"] = alias
     result = sorted(by_id.values(), key=lambda r: -r["messages"])
-    return {"groups": result}
+    # _switch_ctx 供 app.py groups 路由给 OneBot 独有群补开关时复用，
+    # 免得 config/behavior 再外呼一遍；路由层会 pop 掉，不下发前端。
+    return {"groups": result,
+            "_switch_ctx": {"active_groups": sorted(_active), "saved_image": _stash}}
 
 
 def group_detail(group_id: str, domain: Callable[[str], Any]) -> dict:
@@ -660,12 +851,27 @@ def overview(domain: Callable[[str], Any], rpc: Callable[[str, Any], Any]) -> di
     config = _config()
     chat_models = [v for k, v in config["chat_models"].items() if k.endswith(".model")]
     efforts = [v for k, v in config["chat_models"].items() if k.endswith(".reasoning_effort")]
-    health = domain("/health") or {}
-    stats = domain("/stats") or {}
+    # 概览外呼并行（domain health/stats、fmbot overview/config/选中档案、
+    # 拟人/盯梢/工具统计互不依赖），以前全串行。
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        f_health = pool.submit(_safe_call, lambda: domain("/health"), {})
+        f_stats = pool.submit(_safe_call, lambda: domain("/stats"), {})
+        f_fb_ov = pool.submit(_fmbot_req, "GET", "/v1/admin/overview")
+        f_fb_cfg = pool.submit(_fmbot_req, "GET", "/v1/config")
+        f_sel = pool.submit(_safe_call, _selected_profile, {})
+        f_hl = pool.submit(_safe_call, humanlike_state, {})
+        f_watch = pool.submit(_safe_call, watch_summary, {})
+        f_tools = pool.submit(_safe_call, lambda: tools_stats(7), {})
+        health = f_health.result() or {}
+        stats = f_stats.result() or {}
+        fb_ov = f_fb_ov.result() or {}
+        fb_cfg = f_fb_cfg.result() or {}
+        _sel = f_sel.result() or {}
+        _humanlike = f_hl.result() or {}
+        _watch = f_watch.result() or {}
+        _tools = f_tools.result() or {}
     inner = stats.get("data") if isinstance(stats, dict) else None
     stats = inner if isinstance(inner, dict) else stats if isinstance(stats, dict) else {}
-    fb_ov = _fmbot_req("GET", "/v1/admin/overview")
-    fb_cfg = _fmbot_req("GET", "/v1/config")
     if "messages" in fb_ov:
         counts = {
             "messages": int(fb_ov.get("messages") or 0),
@@ -685,7 +891,7 @@ def overview(domain: Callable[[str], Any], rpc: Callable[[str, Any], Any]) -> di
         last_at = str((last[0]["at"] if last else "") or "")[:19]
     active_p = str(fb_cfg.get("primary_provider") or "")
     active_m = (
-        fb_cfg.get("agy_model") or "gemini-4-hydrogen" if active_p == "agy" else
+        fb_cfg.get("agy_model") or "gemini-4-neon-medium" if active_p == "agy" else
         fb_cfg.get("codex_model") or "gpt-6.2-sol" if active_p == "codex" else
         fb_cfg.get("deepseek_model") or "deepseek-chat" if active_p == "deepseek" else
         (chat_models[0] if chat_models else "")
@@ -694,21 +900,30 @@ def overview(domain: Callable[[str], Any], rpc: Callable[[str, Any], Any]) -> di
         _bridge = _codex_bridge_cfg()
         if _bridge.get("model"):
             active_m = str(_bridge["model"]).strip()
-    _sel = _selected_profile()
     if _sel.get("provider") and _sel["provider"] != "codex" and _sel.get("model"):
         active_p = str(_sel["provider"]).strip().lower()
         active_m = str(_sel["model"]).strip()
+    elif active_p in ("agy", "agy-acp", "") and str(_sel.get("provider") or "").lower() != "codex":
+        # 无选中档案时以 agy 桥 active_model 为准，不拿 cfg 旧值冒充
+        _bridge_m = _agy_bridge_active_model()
+        if _bridge_m:
+            active_p = "agy"
+            active_m = _bridge_m
+    _effort = str(_sel.get("effort") or "").strip().lower() or _model_effort_suffix(str(active_m)) \
+        or str(fb_cfg.get("reasoning_effort") or (efforts[0] if efforts else ""))
     return {
         "config": _mask_secret_values(config),
         "chat_model": active_m,
+        "active_model": active_m,
+        "agy_model": active_m if active_p in ("agy", "agy-acp") else _agy_bridge_active_model(),
         "primary_provider": active_p,
-        "reasoning_effort": str(fb_cfg.get("reasoning_effort") or (efforts[0] if efforts else "")),
+        "reasoning_effort": _effort,
         "health": health,
         "stats": stats,
         "chat": {**counts, "last_at": last_at},
-        "humanlike": humanlike_state(),
-        "watch": watch_summary(),
-        "tools": tools_stats(7),
+        "humanlike": _humanlike,
+        "watch": _watch,
+        "tools": _tools,
         "now": time.time(),
     }
 
@@ -885,7 +1100,7 @@ def charts_messages(days: int = 14, chat: str = "") -> list[dict]:
         "SELECT substr(datetime(substr(recorded_at,1,19), '+%d hours'),1,10) day, "
         "COUNT(*) total, SUM(CASE WHEN is_bot=1 THEN 1 ELSE 0 END) bot, "
         "SUM(CASE WHEN is_bot=0 THEN 1 ELSE 0 END) human "
-        "FROM chat_log WHERE substr(recorded_at,1,19) >= ?" % LOCAL_OFFSET_HOURS
+        "FROM chat_log INDEXED BY ix_chat_log_recorded_at WHERE recorded_at >= ?" % LOCAL_OFFSET_HOURS
     )
     params: list[Any] = [since]
     if chat:
@@ -941,7 +1156,7 @@ def top_groups(days: int = 30, limit: int = 15, domain: Any = None) -> list[dict
         "SELECT CAST(chat_id AS TEXT) chat_id, MAX(kind_key) kind, COUNT(*) messages, "
         "SUM(CASE WHEN is_bot=1 THEN 1 ELSE 0 END) bot, "
         "SUM(CASE WHEN is_bot=0 THEN 1 ELSE 0 END) human, MAX(recorded_at) last_at "
-        "FROM chat_log WHERE chat_id IS NOT NULL AND substr(recorded_at,1,19) >= ? "
+        "FROM chat_log INDEXED BY ix_chat_log_recorded_at WHERE chat_id IS NOT NULL AND recorded_at >= ? "
         "GROUP BY chat_id ORDER BY messages DESC LIMIT ?",
         (since, limit),
     )
@@ -2653,17 +2868,91 @@ def doctor_check(domain: Callable[..., Any], rpc: Callable[..., Any]) -> dict:
     return {"passed": passed, "total": len(checks), "all_ok": passed == len(checks), "checks": checks}
 
 
-def plugins_get() -> dict:
-    plugins_data: dict = {
-        "casual_punct_tune": False, "casual_max_chars": 30,
-        "motif_dedupe": True, "opener_suppress": True,
-        "upstream_error_mask": True, "short_reply_bias": True,
-        "allow_admin_tools": False, "strict_owner_auth": True,
-        "guardrails_enabled": True, "smart_flash_route": True,
-        "judge_low_route": True, "casual_low_route": False,
-        "casual_light_tools": False, "chat_singleflight": True,
-        "memory_rag_enabled": True,
+def fm_plugins_state() -> dict:
+    """10 个 FM 插件真启用状态，与能力卡同源：
+    plugins/*/plugin.yaml 的 enabled（未写默认开）+ fmbot.db kv_state.tool_disabled。
+    任一源读不到就明说，不拿默认全开冒充。"""
+    plugins_dir = os.environ.get("FM_PLUGINS_DIR", "/fmbot-plugins")
+    disabled: set = set()
+    db_ok = True
+    db_err = ""
+    try:
+        conn = sqlite3.connect("file:/fmbot-data/fmbot.db?mode=ro&immutable=1", uri=True, timeout=3)
+        try:
+            row = conn.execute("SELECT value FROM kv_state WHERE key='tool_disabled'").fetchone()
+        finally:
+            conn.close()
+        if row:
+            parsed = json.loads(row[0] or "{}")
+            if isinstance(parsed, dict):
+                disabled = {str(k) for k, v in parsed.items() if v}
+    except Exception as exc:
+        db_ok = False
+        db_err = str(exc)[:160]
+    items: list = []
+    dir_ok = os.path.isdir(plugins_dir)
+    if dir_ok:
+        for name in sorted(os.listdir(plugins_dir)):
+            mf = os.path.join(plugins_dir, name, "plugin.yaml")
+            if not os.path.isfile(mf):
+                continue
+            pid = name
+            pname = name
+            version = ""
+            desc = ""
+            yaml_enabled = True
+            yaml_explicit = False
+            try:
+                with open(mf, encoding="utf-8", errors="ignore") as fh:
+                    for raw in fh:
+                        if not raw.strip() or raw[:1] in (" ", "\t", "#"):
+                            continue
+                        ln = raw.strip()
+                        if ln.startswith("config:"):
+                            break
+                        for key in ("id", "name", "version", "description"):
+                            if ln.startswith(key + ":"):
+                                val = ln.split(":", 1)[1].strip().strip("'\"")
+                                if key == "id" and val:
+                                    pid = val
+                                elif key == "name" and val:
+                                    pname = val
+                                elif key == "version":
+                                    version = val
+                                elif key == "description":
+                                    desc = val
+                        if ln.startswith("enabled:"):
+                            yaml_explicit = True
+                            yaml_enabled = ln.split(":", 1)[1].strip().lower() not in ("false", "no", "0", "off")
+            except Exception as exc:
+                items.append({"id": pid, "name": pname, "version": version, "description": desc,
+                              "yaml_enabled": None, "yaml_explicit": False, "db_disabled": None,
+                              "enabled": None, "error": str(exc)[:160]})
+                continue
+            db_disabled = pid in disabled or pname in disabled
+            items.append({
+                "id": pid, "name": pname, "version": version, "description": desc,
+                "yaml_enabled": yaml_enabled, "yaml_explicit": yaml_explicit,
+                "db_disabled": db_disabled if db_ok else None,
+                "enabled": bool(yaml_enabled and not db_disabled) if db_ok else None,
+            })
+    return {
+        "ok": bool(dir_ok and items),
+        "dir_ok": dir_ok,
+        "db_ok": db_ok,
+        "error": "" if dir_ok else f"插件目录未挂载或不存在（{plugins_dir}），读不到 plugin.yaml",
+        "db_error": db_err,
+        "source": "plugin.yaml enabled + fmbot.db tool_disabled（与 FM 能力卡同源）",
+        "items": items,
+        "total": len(items),
+        "enabled_count": sum(1 for it in items if it.get("enabled")),
     }
+
+
+def plugins_get() -> dict:
+    # 桥策略开关：桥不可达时 plugins/stats 一律空、ok=False 明说离线，
+    # 不再用写死默认值装全开；触发计数是桥进程内存计数，重启清零。
+    plugins_data: dict = {}
     stats_data: dict = {}
     active_model = ""
     traces: list = []
@@ -2674,20 +2963,27 @@ def plugins_get() -> dict:
         with urlopen("http://172.20.0.1:18788/health", timeout=2.5) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         if isinstance(data, dict) and isinstance(data.get("plugins"), dict):
-            plugins_data.update(data["plugins"])
+            plugins_data = dict(data["plugins"])
             stats_data = data.get("plugin_stats") or {}
             active_model = str(data.get("active_model") or "")
             ok = True
-        try:
-            with urlopen("http://172.20.0.1:18788/traces?limit=15", timeout=2.0) as tresp:
-                tdata = json.loads(tresp.read().decode("utf-8"))
-            if isinstance(tdata, dict) and isinstance(tdata.get("traces"), list):
-                traces = tdata["traces"]
-        except Exception:
-            pass
+        else:
+            err = "桥 health 返回里没有 plugins 字段"
+        if ok:
+            try:
+                with urlopen("http://172.20.0.1:18788/traces?limit=15", timeout=2.0) as tresp:
+                    tdata = json.loads(tresp.read().decode("utf-8"))
+                if isinstance(tdata, dict) and isinstance(tdata.get("traces"), list):
+                    traces = tdata["traces"]
+            except Exception:
+                pass
     except Exception as exc:
         err = str(exc)
-    out = {"ok": ok, "source": "fm-agy-bridge", "plugins": plugins_data, "stats": stats_data, "active_model": active_model, "traces": traces}
+    out = {"ok": ok, "bridge_online": ok, "source": "fm-agy-bridge",
+           "plugins": plugins_data, "stats": stats_data,
+           "stats_note": "触发计数为桥进程内存计数，桥重启后清零",
+           "active_model": active_model, "traces": traces,
+           "fm_plugins": fm_plugins_state()}
     if err:
         out["error"] = err
     return out
@@ -2798,7 +3094,7 @@ def models_overview(rpc: Callable[..., Any] | None = None) -> dict:
     chat, image, audio, _error = _llm_sections()
     fb_cfg = _fmbot_req("GET", "/v1/config", timeout=4.0)
     fb_p = str(fb_cfg.get("primary_provider") or "").strip().lower()
-    agy_m = str(fb_cfg.get("agy_model") or "").strip() or "gemini-4-hydrogen-medium"
+    agy_m = str(fb_cfg.get("agy_model") or "").strip()
     codex_m = str(fb_cfg.get("codex_model") or "").strip() or "gpt-6.2-sol"
     ds_m = str(fb_cfg.get("deepseek_model") or "").strip() or "deepseek-chat"
     cur_effort = str(fb_cfg.get("reasoning_effort") or "").strip().lower() or "low"
@@ -2816,6 +3112,16 @@ def models_overview(rpc: Callable[..., Any] | None = None) -> dict:
             agy_m = str(_sel["model"]).strip()
         elif fb_p == "deepseek" and _sel.get("model"):
             ds_m = str(_sel["model"]).strip()
+    if not (fb_p == "agy" and _sel.get("model")):
+        # 选中档案不是 agy 时，Gemini 卡仍以 agy 桥 active_model 为准展示
+        _bridge_m = _agy_bridge_active_model()
+        if _bridge_m:
+            agy_m = _bridge_m
+    if not agy_m:
+        agy_m = "gemini-4-neon-medium"
+    if fb_p == "agy":
+        cur_effort = (str(_sel.get("effort") or "").strip().lower()
+                      or _model_effort_suffix(agy_m) or cur_effort or "medium")
     apifuli_m = str(_apifuli_cfg().get("model") or "").strip()
     if fb_p == "apifuli" and _sel.get("model"):
         apifuli_m = str(_sel["model"]).strip()
@@ -2870,12 +3176,21 @@ def models_overview(rpc: Callable[..., Any] | None = None) -> dict:
             "badge": "热切换 · 多模态识图",
             "models": [
                 {
+                    "id": "gemini-4-neon",
+                    "name": "Gemini 4 Neon",
+                    "provider": "agy-acp",
+                    "desc": "日常主力多模态大模型（gemini-4-neon-medium），快速响应且支持读图",
+                    "active": current_provider == "agy-acp" and "neon" in agy_m,
+                    "current_effort": _model_effort_suffix(agy_m) if "neon" in agy_m else "medium",
+                    "efforts": ["low", "medium", "high"],
+                },
+                {
                     "id": "gemini-4-hydrogen",
                     "name": "Gemini 4 Hydrogen",
                     "provider": "agy-acp",
-                    "desc": "日常主力多模态大模型，快速响应且支持读图",
-                    "active": current_provider == "agy-acp" and ("hydrogen" in agy_m or not agy_m),
-                    "current_effort": cur_effort if current_provider == "agy-acp" else "medium",
+                    "desc": "上一代主力多模态大模型，快速响应且支持读图",
+                    "active": current_provider == "agy-acp" and "hydrogen" in agy_m,
+                    "current_effort": _model_effort_suffix(agy_m) if "hydrogen" in agy_m else "medium",
                     "efforts": ["low", "medium", "high"],
                 },
                 {
@@ -3031,7 +3346,7 @@ def _apifuli_http(path: str, payload=None, timeout=20.0, stream=False):
         raise ApiError("请先填写 apifuli API key", 400)
     data = json.dumps(payload).encode() if payload is not None else None
     req = Request(APIFULI_BASE + path, data=data, method="POST" if payload is not None else "GET",
-                  headers={"Authorization": "Bearer " + key, "Content-Type": "application/json", "Accept": "application/json"})
+                  headers={"Authorization": "Bearer " + key, "Content-Type": "application/json", "Accept": "application/json", "User-Agent": "OpenAI/Python 1.58.1"})  # Cloudflare 拦 urllib UA
     return urlopen(req, timeout=timeout)
 
 def apifuli_status(fetch_models=False) -> dict:
@@ -3167,8 +3482,12 @@ def models_switch(provider: object, effort: object, rpc: Callable[..., Any] | No
     if wanted_effort and wanted_effort not in ("none", "minimal", "low", "medium", "high", "xhigh", "max"):
         raise ApiError("effort 只支持 none / minimal / low / medium / high / xhigh / max")
     wanted_model = str(model_id or "").strip()
-    if name == "agy-acp" and wanted_model == "gemini-4-hydrogen" and wanted_effort in ("low", "medium", "high"):
-        wanted_model = f"gemini-4-hydrogen-{wanted_effort}"
+    if name == "agy-acp" and wanted_effort in ("low", "medium", "high"):
+        for _base in ("gemini-4-neon", "gemini-4-hydrogen"):
+            if wanted_model == _base or wanted_model in (
+                    f"{_base}-low", f"{_base}-medium", f"{_base}-high"):
+                wanted_model = f"{_base}-{wanted_effort}"
+                break
     bridge_model = ""
     bridge_effort = ""
     if name == "fm-codex":
@@ -3548,7 +3867,7 @@ def export_chat_csv(days: object = 7, chat: object = "", limit_rows: int = CHAT_
     cursor = 0
     while emitted < limit_rows:
         sql = ("SELECT id, recorded_at, chat_id, kind_key, sender_id, sender_username, is_bot, "
-               "body_text, image_urls FROM chat_log WHERE id > ? AND substr(recorded_at,1,19) >= ?")
+               "body_text, image_urls FROM chat_log INDEXED BY ix_chat_log_recorded_at WHERE id > ? AND recorded_at >= ?")
         params: list[Any] = [cursor, since]
         if chat_text:
             sql += " AND CAST(chat_id AS TEXT) = ?"
