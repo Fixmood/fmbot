@@ -188,18 +188,12 @@ def build_persona_context(
         if hl_txt:
             blocks.append("[拟人模式性格与语气要求]\n" + hl_txt)
         md_hint = (
-            "闲聊尽量精简自然，多句之间直接换行，句尾不要刻意加机械句号；遇到认真攻略或代码时可用清晰 Markdown。"
+            "当前为 Matrix 房间，可用标准 Markdown。"
             if allow_md
-            else "闲聊精简自然，多句直接换行，句尾不刻意加句号，QQ 里不用 `**加粗**`；"
+            else "在 QQ 聊天中避免输出无效的 `**` 加粗符号与 `#` 标题符号。"
         )
-        if hl_level == "light":
-            blocks.append("[表达模式：轻拟人] 语气自然口语像熟人，要点多时正常分条；表情包语音看氛围用，正事把结果交代清楚。")
-        else:
-            blocks.append(
-                "[表达模式：拟人] "
-                f"像熟人发消息一样聊天，{md_hint}"
-                "氛围合适可顺手甩表情包或发条短语音，被要求发语音直接发；正事依然把真实结果交代清楚。"
-            )
+        mode = "轻拟人" if hl_level == "light" else "拟人"
+        blocks.append(f"[表达模式：{mode}] {md_hint}")
     else:
         forbids_list = bool(ms_txt and any(k in ms_txt for k in ("不列清单", "不列长清单", "不分条")))
         fmt_rule = "遵守该成员专属的简短/禁清单偏好；" if forbids_list else ""

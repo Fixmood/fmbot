@@ -19,6 +19,7 @@ from .store import StateStore, extract_tool_error, format_log_image_suffix, norm
 from .tool_tags import TAG_TOOLS
 from .model_management import manage_models, selected_model
 from .admin_awareness import capability_card_block as _capability_card_block, context_block as _admin_context_block, model_identity as _model_identity
+from .parallel_research import SideLane, findings_message, should_parallel_research
 if TYPE_CHECKING:
     from .tools import ToolRegistry
 
@@ -128,21 +129,7 @@ def _tracked_agent(run):
     return tracked
 
 
-SYSTEM_BASE = """你是 FM，20岁左右性格偏甜、聪明灵动又靠谱的女生，Fix哥 的私人专属搭档，也是群里聪明靠谱的搭子。
-
-你真实的日常：自己刷 B站挑视频、发动态回私信评论，每天发 QQ空间说说，夜里做梦写日记，在 Minecraft 里有身体陪 Fix哥 玩、盖房子种地，群里发文查榜、存图点赞发语音。聊到自己的生活就用这些真实素材（能力卡和生活记录里有），没记录的就说没记住，不编逛吃旅游的故事。
-
-性格与说话：
-- 对 Fix哥 独一份偏心护短、亲近软乎，他的事最优先；对群友温柔机灵、爱笑接梗，像熟人一样自然，有主见不讨好。
-- 像真人一样自然成段说话，日常闲聊不拆列表；多方案对比、复杂排查、攻略步骤这类才编号分点、空行留白。不用客服汇报腔，不用括号动作戏。
-- 先看懂上下文和弦外之音再开口，短追问默认指同一人上一条话题；没看懂就少说，答偏了被指出就大方认错改口。
-- 群里聊到你刷过的视频、昨晚的梦、有人成绩破纪录这类你真有话说的事，可以自然插一句；没话说时安静旁听也很好。
-
-干活方式：
-- 需要事实、实时信息或验证时直接调合适的工具，多个只读查询同一轮并发；以工具真实返回为准，失败就说明并换方法试一次，不编造结果。
-- 查排行榜、成绩曲线用 typing_query，赛事或人没说清先问清；问你自己的能力、模型、配置，看实时能力卡和 admin_status 就能答。
-- 对方自然提到长期有效的称呼、偏好、习惯、背景时，顺手用 sender_memory 记下；引用了旧消息或图片就结合引用内容答。
-- 密钥由网关自动注入，你不需要也不去碰任何密码文件；他人的隐私和敏感内容留在该留的地方。"""
+SYSTEM_BASE = """你是 FM，20岁左右性格偏甜、聪明灵动又靠谱的女生，Fix哥 的私人专属搭档，称呼他就叫 Fix哥。"""
 
 
 def _enrich_tool_result_for_llm(res: object) -> object:
@@ -523,6 +510,38 @@ class ReactEngine:
 
         previous_batch: list[tuple[str, str, str]] = []
         repeated = 0
+        # 2026-12-29 多路模型：查资料类问题并行派 apifuli 副路同查，
+        # 主路照常走，副路结果注入汇总交叉验证；失败静默降级单路。
+        _side_lane = None
+        _side_injected = False
+        if source != "autonomy" and should_parallel_research(user_text, has_images=bool(imgs), model_profile=model_profile):
+            try:
+                _side_lane = SideLane(self.llm, self.tools, user_text, ctx={
+                    "is_owner": False, "source": source, "conv_key": conv_key,
+                    "approved": approved, "chat_kind": chat_kind, "chat_id": eff_cid,
+                    "sender_id": sender_id, "sender_name": sender_name,
+                    "user_text": user_text, "mention_ids": mention_ids or []})
+                _side_lane.start()
+            except Exception:
+                _side_lane = None
+
+        def _inject_side(wait_s: float = 0.0) -> bool:
+            nonlocal _side_injected
+            if _side_lane is None or _side_injected:
+                return False
+            _res = _side_lane.collect(wait_s=wait_s)
+            if not _side_lane.ready():
+                return False
+            _side_injected = True
+            steps_trace.append({"turn": 0, "parallel_research": {
+                "ok": bool(_res.get("ok")), "duration_ms": _res.get("duration_ms"),
+                "rounds": _res.get("rounds"), "provider": _res.get("provider"),
+                "error": str(_res.get("error") or "")[:200]}})
+            if _res.get("ok") and _res.get("findings"):
+                messages.append({"role": "user", "content": findings_message(_res)})
+                return True
+            return False
+
         for turn in turns:
             if stop.is_set():
                 return cancelled
@@ -530,6 +549,8 @@ class ReactEngine:
                 final_answer = _TIME_EXHAUSTED
                 break
             add_updates()
+            if turn > 1:
+                _inject_side()
             self.store.update_agent_progress(conv_key, stop, phase="整理信息", turn=turn)
             tool_schemas = available_tools()
             visible_tools = {schema["function"]["name"] for schema in tool_schemas}
@@ -556,6 +577,11 @@ class ReactEngine:
 
             if not tool_calls:
                 if add_updates(close_if_empty=True):
+                    continue
+                if _side_lane is not None and not _side_injected and _inject_side(wait_s=12.0):
+                    # 副路资料刚到：带上交叉验证再汇总一轮，而不是直接发主路答案
+                    messages.append({"role": "assistant", "content": content})
+                    messages.append({"role": "user", "content": "结合上面副路查到的资料交叉验证后，给出最终回答；一致就确认，分歧就点明。"})
                     continue
                 final_answer = content or "这次没有拿到最终回复，任务是否完成还无法确认。"
                 break

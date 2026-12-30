@@ -178,6 +178,11 @@ def test_live_contest_default_999_and_contest_score_bypasses_lock(tmp_path, monk
             lock_calls.append(key)
             yield
 
+        @asynccontextmanager
+        async def typing_run(self, key):
+            lock_calls.append(key)
+            yield
+
     class _FakeTools:
         def __init__(self):
             self.store = _FakeStore()

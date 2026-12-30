@@ -1642,7 +1642,7 @@ def prefix_apply(dry_run: object = False) -> dict:
         "request_id": out.get("request_id"),
         "elapsed_ms": out.get("elapsed_ms"),
         "duration_ms": out.get("duration_ms"),
-        "source": "host-ops-agent:docker restart fm-cosmobot",
+        "source": "host-ops-agent:systemctl restart fmbot.service",
     })
     if dry:
         data["note"] = ("dry-run：只校验重启计划，没有重启 bot。"

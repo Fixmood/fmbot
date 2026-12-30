@@ -53,7 +53,7 @@ def test_historical_contest_sends_literal_and_registers_session(typing):
     ]})]
     assert calls[-2:] == [
         ("/contest/session/start", {}, {"platform": "qq", "chat_id": "9001", "requester_id": "101",
-                                        "requester_name": "群友", "query": "江南", "source": "虎杯", "date": "2026-09-01"}),
+                                        "requester_name": "群友", "query": "江南", "allow_english": False, "source": "虎杯", "date": "2026-09-01"}),
         ("/library/session/sent", {}, {"session_id": "historical", "message_id": "1"}),
     ]
     assert registry.store.is_bot_reply("qq_group_9001", "1")

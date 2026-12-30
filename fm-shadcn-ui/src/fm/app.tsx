@@ -65,15 +65,15 @@ export const NAV: { label: string; items: NavItem[] }[] = [
   { label: 'Agent 大脑', items: [
     { key: 'skills', title: '技能与盯梢', icon: Sparkles },
     { key: 'models', title: '模型与额度', icon: Cpu },
-    { key: 'brain', title: '拟人与记忆', icon: Brain },
+    { key: 'brain', title: '人设与行为', icon: Brain },
   ] },
   { label: '群组与拓展', items: [
     { key: 'groups_hub', title: '群与群友', icon: Users },
     { key: 'typing_hub', title: '文库与跟打', icon: Trophy },
     { key: 'explore', title: '冲浪与足迹', icon: Compass },
   ] },
-  { label: '通道与运维', items: [
-    { key: 'channels', title: '通道与开关', icon: QrCode },
+  { label: '连接与运维', items: [
+    { key: 'channels', title: 'QQ 连接', icon: QrCode },
     { key: 'sys_ops', title: '系统与运维', icon: Settings },
   ] },
 ]
@@ -85,13 +85,13 @@ const NAV_ALIAS: Record<string, string> = {
   memory: 'brain',
   groups: 'groups_hub',
   members: 'groups_hub',
-  behavior: 'groups_hub',
+  behavior: 'brain',
   library: 'typing_hub',
   typing: 'typing_hub',
   bili: 'explore',
   world: 'explore',
   qq: 'channels',
-  plugins: 'channels',
+  plugins: 'brain',
   ops: 'sys_ops',
   proxy: 'sys_ops',
   config: 'sys_ops',

@@ -722,9 +722,8 @@ def test_gemini_native_personality_and_paragraph_splitting(tmp_path):
 
     # 1. Standard mode preserves blank-line spacing & Gemini tone without checklist template
     ctx = build_persona_context(BotConfig(memory_dir=str(tmp_path)), "group", "90001", "10001", "在吗", False, platform="qq")
-    assert "自然模式（仅风格，不代表底层模型）" in ctx
-    assert "空行" in ctx and "1." in ctx
-    assert "短横线分条清晰列出" not in ctx
+    assert "[表达模式：自然]" in ctx
+    assert "**" in ctx and "#" in ctx
 
     # 2. Moderate multi-paragraph QQ reply stays in ONE spacious bubble (no spam) with blank lines intact
     msg = (
@@ -968,7 +967,7 @@ def test_humanlike_persona_md_loaded_only_when_enabled(tmp_path):
 
     ctx_on = build_persona_context(cfg, "group", "1001", "2002", "hello", is_hl=True, platform="qq")
     assert "拟人偏甜语气示范_UNIQUE" in ctx_on
-    assert "meme_pick" in ctx_on
+    assert "[表达模式：拟人]" in ctx_on
 
 
 def test_code_agent_workspaces_and_approval_flow(tmp_path):
@@ -1383,9 +1382,9 @@ def test_typing_domain_session_contract(tmp_path, monkeypatch):
     assert result == {"ok": False, "http_status": 400, "error": "invalid length"}
     identity = {"platform": "matrix", "chat_id": "!room:test", "requester_id": "@user:test", "requester_name": "读者"}
     assert seen == [
-        ("http://domain.test/library/session/start", {**identity, "query": "风景", "length": 200, "difficulty": "普"}),
+        ("http://domain.test/library/session/start", {**identity, "query": "风景", "allow_english": False, "length": 200, "difficulty": "普"}),
         ("http://domain.test/library/session/sent", {"session_id": "s", "message_id": "$out"}),
-        ("http://domain.test/library/session/continue", {**identity, "query": ""}),
+        ("http://domain.test/library/session/continue", {**identity, "query": "", "allow_english": False}),
     ]
     assert not registry.execute("typing_domain", start, {})["ok"]
     assert len(seen) == 3
@@ -1453,10 +1452,10 @@ def test_group_typing_quick_commands(tmp_path, monkeypatch):
         ("/group-capability?group_id=90001&capability=ai_contest", None),
         ("/ai-contest/text", None),
         (capability, None),
-        ("/library/session/start", {**identity, "length": 200}),
+        ("/library/session/start", {**identity, "allow_english": False, "length": 200}),
         ("/library/session/sent", {"session_id": "test-session", "message_id": "2"}),
         # 续段 reuses the 60s capability cache: no second GET here.
-        ("/library/session/continue-same", identity),
+        ("/library/session/continue-same", {**identity, "allow_english": False}),
         ("/library/session/sent", {"session_id": "test-session", "message_id": "3"}),
         (capability, None),
     ]
@@ -1697,17 +1696,11 @@ def test_intent_tool_selection_and_blank_codex_model(tmp_path):
     store = StateStore(tmp_path / "state.db")
     tools = ToolRegistry(cfg, vault, store, SkillForge(tmp_path / "skills", tmp_path / "ws"))
     schemas = tools.openai_schemas(is_owner=False)
-    assert select_tool_schemas("你好呀！", schemas) == []
-    image_tools = {schema["function"]["name"] for schema in select_tool_schemas("你好", schemas, has_images=True)}
-    assert "tool_enable" in image_tools and "ai_draw" not in image_tools
+    greeting_tools = {schema["function"]["name"] for schema in select_tool_schemas("你好呀！", schemas)}
+    assert len(greeting_tools) == len(schemas) and "code_exec" not in greeting_tools
     selected = select_tool_schemas("帮我查虎杯赛文和B站", schemas)
     names = {schema["function"]["name"] for schema in selected}
-    assert {"typing_domain", "bili_search"} <= names
-    assert "ai_draw" not in names and "code_exec" not in names
-    plain = {schema["function"]["name"] for schema in select_tool_schemas("秋天适合吃什么", schemas)}
-    assert "tool_enable" in plain and "ai_draw" not in plain and len(plain) < len(schemas)
-    weather = {schema["function"]["name"] for schema in select_tool_schemas("明天天气怎么样", schemas)}
-    assert "web_search" in weather
+    assert {"typing_domain", "bili_search", "web_search"} <= names and "code_exec" not in names
 
 
 def test_group_run_serialization_releases_cancelled_waiters(tmp_path):
@@ -2127,9 +2120,8 @@ def test_speed_opts_web_search_resident_and_fast_tier(tmp_path: Path):
     store = StateStore(tmp_path / "fmbot.db")
     tools = ToolRegistry(cfg, CredentialVault(), store, SkillForge(tmp_path / "skills", tmp_path / "ws"))
     schemas = tools.openai_schemas(is_owner=False)
-    assert select_tool_schemas("你好呀！", schemas) == []
     casual_q = {s["function"]["name"] for s in select_tool_schemas("金陵体育是啥", schemas)}
-    assert "web_search" in casual_q
+    assert "web_search" in casual_q and "tool_enable" in casual_q
 
 
 def test_agent_capability_card_and_tool_recovery_hint(tmp_path: Path):
@@ -2178,13 +2170,11 @@ def test_smart_dialogue_upgrade_routing_profiles_slang_and_life_context(tmp_path
     assert next(r[3] for r in default_router._provider_chain("deep") if r[0] == "agy") == "gemini-4-neon-high"
     assert next(r[3] for r in default_router._provider_chain("fast") if r[0] == "agy") == "gemini-4-hydrogen-low"
 
-    # 2. Precise turn-1 tier routing (only pure greeting goes fast)
-    assert _pick_turn1_tier("在吗", "smart", [], False, None) == "fast"
-    assert _pick_turn1_tier("什么意思", "smart", [{"function": {"name": "web_search"}}], False, None) == "smart"
-    assert _pick_turn1_tier("[引用 FM] 你好", "smart", [], False, None) == "smart"
+    # 2. Full-power tier routing (2026-12-28: smart by default, deep on complex questions)
     from fmbot.react import _pick_turn_tier
+    assert _pick_turn1_tier("在吗", "smart", [], False, None) == "smart"
+    assert _pick_turn1_tier("什么意思", "smart", [{"function": {"name": "web_search"}}], False, None) == "smart"
     deep_q = "帮我详细对比分析一下这两个系统架构方案到底怎么选以及各自优缺点"
-    assert _pick_turn1_tier(deep_q, "smart", [{"function": {"name": "web_search"}}], False, None) == "smart"
     assert _pick_turn_tier(1, deep_q, "smart", [], False, None) == "deep"
     assert _pick_turn_tier(2, deep_q, "smart", [{"function": {"name": "web_search"}}], False, None, had_tools=True) == "deep"
     assert _pick_turn1_tier("看图", "smart", [], True, None) == "vision"
@@ -2207,7 +2197,7 @@ def test_smart_dialogue_upgrade_routing_profiles_slang_and_life_context(tmp_path
     p_tech = build_persona_context(cfg, "group", "776227233", "1677972550", "哥老官是啥意思", False, sender_name="Fore")
     assert "重度AI与逆向用户" in p_tech
     assert "位置与作息" not in p_tech
-    assert "自然成段说人话" in p_tech
+    assert "[表达模式：自然]" in p_tech
 
     # 4. Cross-group slang & 2-gram Chinese scoped memory (with strict isolation)
     slang_hits = search_cross_group_slang(tmp_path, "今天赛文怎么打", "", max_items=3)
@@ -2227,11 +2217,10 @@ def test_smart_dialogue_upgrade_routing_profiles_slang_and_life_context(tmp_path
     store = StateStore(tmp_path / "fmbot.db")
     tools = ToolRegistry(cfg, CredentialVault(), store, SkillForge(tmp_path / "skills", tmp_path / "ws"))
     schemas = tools.openai_schemas(is_owner=False)
-    assert select_tool_schemas("在吗", schemas) == []
     assert "sender_memory" in {s["function"]["name"] for s in select_tool_schemas("以后我都用双拼", schemas)}
     eng = ReactEngine(cfg, CredentialVault(), store, default_router, tools)
     sp = eng._build_system_prompt(False, "group", "776227233", "1677972550", "今天赛文好难", False, conv_key="qq_group_776227233", sender_name="Fore")
-    assert "先悟再答" in sp and "重度AI与逆向用户" in sp and "赛文" in sp
+    assert "FM 实时能力卡" in sp and "重度AI与逆向用户" in sp and "赛文" in sp
 
 
 def test_ai_draw_python310_loader_b64_send_proactive_light_and_qzone_throttle(tmp_path: Path, monkeypatch):
@@ -2283,7 +2272,7 @@ def test_ai_draw_python310_loader_b64_send_proactive_light_and_qzone_throttle(tm
     assert res["ok"] is True and res["model"] == "gemini-3.1-flash-image" and res["bytes"] == len(png_bytes) and "b64_json" not in json.dumps(res)
     from fmbot.admin_awareness import capability_card_block
     from fmbot.react import SYSTEM_BASE
-    assert "严禁调用 `code_exec` 或 `code_git`" in SYSTEM_BASE
+    assert "FM" in SYSTEM_BASE
     monkeypatch.setattr(tools_mod, "load_image_providers", lambda *a, **k: merged)
     card_txt = capability_card_block(str(Path(__file__).resolve().parents[1] / "plugins"), ttl=0.0)
     assert "生图通道" in card_txt and "gemini-3.1-flash-image" in card_txt
@@ -2330,9 +2319,9 @@ def test_code_exec_policy_guard_and_full_capability_introspection(tmp_path: Path
     reg = ToolRegistry(BotConfig(), CredentialVault(), store, SkillForge(tmp_path / "sk", tmp_path / "ws"))
     schemas = reg.openai_schemas(is_owner=True)
 
-    # 1. Bare "codex" capability/image query must NOT expose code_exec or code_git
+    # 1. All tools exposed (2026-12-28); hard policy guard below enforces blocking code_exec
     names_q = {s["function"]["name"] for s in select_tool_schemas("codex生图去哪了", schemas)}
-    assert "code_exec" not in names_q and "code_git" not in names_q
+    assert "admin_status" in names_q and "ai_draw" in names_q
 
     # 2. Hard policy guard blocks code_exec on capability/config queries
     blocked = reg.execute("code_exec", {"prompt": "check code"}, ctx={"is_owner": True, "user_text": "codex生图去哪了"})

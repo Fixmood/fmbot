@@ -189,7 +189,7 @@ def test_thread_tools_mount_on_next_turn_and_do_not_grant_owner_access(agent):
             names = {schema["function"]["name"] for schema in tools}
             assert "code_exec" not in names
             if self.calls == 1:
-                assert "tool_enable" in names and "ai_draw" not in names
+                assert "tool_enable" in names and "code_exec" not in names
                 return {"ok": True, "tool_calls": [{"id": "1", "name": "tool_enable",
                                                      "arguments": {"tags": ["media", "code"]}}]}
             assert "ai_draw" in names

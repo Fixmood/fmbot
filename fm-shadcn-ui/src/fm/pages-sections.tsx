@@ -75,10 +75,12 @@ function TabbedHub({
 export function BrainPage() {
   return (
     <TabbedHub
-      title='拟人与记忆'
+      title='人设与行为'
       tabs={[
         { key: 'humanlike', label: '拟人模式', icon: Sparkles, component: HumanlikePage },
         { key: 'memory', label: '人设与记忆', icon: Brain, component: MemoryPage },
+        { key: 'behavior', label: 'FM 行为', icon: SlidersHorizontal, component: BehaviorPage },
+        { key: 'plugins', label: '策略开关', icon: Puzzle, component: PluginsPage },
       ]}
     />
   )
@@ -91,7 +93,6 @@ export function GroupsHubPage() {
       tabs={[
         { key: 'groups', label: '群与房间', icon: Users, component: GroupsPage },
         { key: 'members', label: '群友档案', icon: UserRound, component: MembersPage },
-        { key: 'behavior', label: 'FM 行为', icon: SlidersHorizontal, component: BehaviorPage },
       ]}
     />
   )
@@ -122,15 +123,7 @@ export function ExplorePage() {
 }
 
 export function ChannelsPage() {
-  return (
-    <TabbedHub
-      title='通道与开关'
-      tabs={[
-        { key: 'qq', label: 'QQ 连接', icon: QrCode, component: QQPage },
-        { key: 'plugins', label: '策略开关', icon: Puzzle, component: PluginsPage },
-      ]}
-    />
-  )
+  return <QQPage />
 }
 
 export function SysOpsPage() {

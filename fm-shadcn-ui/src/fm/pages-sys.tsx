@@ -690,11 +690,12 @@ export function OpsPage() {
   const load = useCallback(async (grepVal = '') => {
     const logPath = '/api/v2/ops/logs?tail=80' + (grepVal.trim() ? '&grep=' + encodeURIComponent(grepVal.trim()) : '')
     const fails: string[] = []
-    const [logs, errs, ops, baks] = await Promise.all([
+    const [logs, errs, ops, baks, audit] = await Promise.all([
       fmGet(logPath).catch((e: any) => { fails.push('日志：' + e.message); return { lines: [] } }),
       fmGet('/api/errors/stats').catch((e: any) => { fails.push('异常：' + e.message); return { items: [] } }),
       fmGet('/api/v2/ops/stats?wait=1', 30000).catch((e: any) => { fails.push('运维统计：' + e.message); return {} }),
       fmGet('/api/v2/backup/list').catch((e: any) => { fails.push('备份：' + e.message); return { items: [] } }),
+      fmGet('/api/v2/ops/audit').catch((e: any) => { fails.push('自查：' + e.message); return null }),
     ])
     setPartErr(fails); setLoadedAt(Date.now())
     setData({
@@ -706,6 +707,7 @@ export function OpsPage() {
       cacheAge: ops.cache_age_seconds ?? ops.age_seconds,
       cached: ops.cached,
       baks: baks.items || baks.backups || [],
+      audit,
     })
   }, [])
 
@@ -752,6 +754,54 @@ export function OpsPage() {
         } />
             {partErr.length > 0 && <div className='rounded-xl border border-amber-500/40 bg-amber-500/5 px-3 py-2 text-xs text-amber-700 dark:text-amber-400'>部分数据加载失败（显示可能不完整）：{partErr.join('；')}</div>}
       {(data.cached || data.cacheAge != null) && <div className='text-xs text-muted-foreground'>运维统计{data.cached ? '来自缓存' : ''}{data.cacheAge != null ? `，缓存年龄 ${Math.round(Number(data.cacheAge))} 秒` : ''}，点「刷新全部」强制更新。</div>}
+      {data.audit && (
+        <Card>
+          <CardHeader className='flex flex-row flex-wrap items-center justify-between gap-2 pb-2'>
+            <div className='flex items-center gap-2'>
+              <CardTitle className='text-base'>FM 每日自查与哨兵健康</CardTitle>
+              {(data.audit.sentinel_alerts || []).length === 0
+                ? <Badge variant='secondary' className='bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'>哨兵全部正常</Badge>
+                : <Badge variant='destructive'>{(data.audit.sentinel_alerts || []).length} 项哨兵告警</Badge>}
+            </div>
+            <span className='text-xs text-muted-foreground'>
+              近 24h 回复 {data.audit.reply_count_24h ?? 0} 次 · 平均 {((Number(data.audit.avg_ms_24h) || 0) / 1000).toFixed(1)}s · 工具报错 {data.audit.tool_failed_24h ?? 0} · 慢对话 {(data.audit.slow_traces || []).length}
+            </span>
+          </CardHeader>
+          <CardContent className='space-y-3 text-xs'>
+            {(data.audit.sentinel_alerts || []).length > 0 && (
+              <div className='space-y-1.5'>
+                {(data.audit.sentinel_alerts || []).map((al: any) => (
+                  <div key={al.key} className='flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/5 px-3 py-1.5'>
+                    <span className='text-amber-800 dark:text-amber-300'>{al.msg}</span>
+                    <span className='font-mono text-[11px] text-muted-foreground'>{al.key}{al.ts_text ? ` · ${al.ts_text}` : ''}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+            {(data.audit.slow_traces || []).length > 0 && (
+              <div className='space-y-1'>
+                <div className='font-medium text-muted-foreground'>近 24h 慢对话（≥25s）</div>
+                {(data.audit.slow_traces || []).slice(0, 3).map((st: any, idx: number) => (
+                  <div key={idx} className='flex items-center justify-between gap-2 rounded border px-2.5 py-1'>
+                    <span className='truncate'>{st.at_text} · {st.sender || '—'}：{st.prompt}</span>
+                    <span className='shrink-0 font-mono text-amber-600 dark:text-amber-400'>{((Number(st.duration_ms) || 0) / 1000).toFixed(1)}s</span>
+                  </div>
+                ))}
+              </div>
+            )}
+            {data.audit.audit_markdown && (
+              <details className='rounded-lg border bg-muted/20 p-2.5'>
+                <summary className='cursor-pointer font-medium'>
+                  查看最新每日自查简报（{data.audit.audit_updated_text || 'latest'}）
+                </summary>
+                <pre className='mt-2 max-h-64 overflow-auto whitespace-pre-wrap font-mono text-[11px] leading-relaxed text-muted-foreground'>
+                  {data.audit.audit_markdown}
+                </pre>
+              </details>
+            )}
+          </CardContent>
+        </Card>
+      )}
       <div className='grid gap-4 sm:grid-cols-2 lg:grid-cols-4'>
         {[
           { k: `CPU 负载 (${cores} 核)`, v: load1.toFixed(2), pct: Math.max(4, cpuPct), s: `5m ${host?.load?.['5m'] ?? '—'} · 15m ${host?.load?.['15m'] ?? '—'}` },

@@ -23,6 +23,7 @@ export function ModelsPage() {
   const [authCode, setAuthCode] = useState('')
   const [authBusy, setAuthBusy] = useState(false)
   const [busy, setBusy] = useState('')
+  const [imgTest, setImgTest] = useState<Record<string, { ok: boolean; text: string }>>({})
   const [refreshingQuota, setRefreshingQuota] = useState(false)
   const [needRestart, setNeedRestart] = useState(false)
   const [partErr, setPartErr] = useState<Record<string, string>>({})
@@ -744,7 +745,7 @@ export function ModelsPage() {
       </section>
       <section className='space-y-3'>
         <div className='flex flex-wrap items-center justify-between gap-2 border-b pb-2'>
-          <div className='flex items-center gap-2'>
+          <div className='flex flex-wrap items-center gap-2'>
             <h2 className='text-base font-semibold'>生图模型管理</h2>
             <Badge variant='secondary' className='text-[11px]'>主生图：{imgData?.current || '—'}{imgData?.fallback ? ` · 备用：${imgData.fallback}` : ''}</Badge>
             {imgData?.current && imgData.current === imgData.fallback && <Badge variant='destructive' className='text-[11px]'>主备相同，备用不起作用</Badge>}
@@ -753,6 +754,20 @@ export function ModelsPage() {
             <Plus className='mr-1 size-3.5' />新增生图通道
           </Button>
         </div>
+        {(Array.isArray(imgData?.chain) && imgData.chain.length > 0 || imgData?.chat_tiers) && (
+          <div className='flex flex-wrap items-center gap-2 rounded-lg border bg-muted/30 px-3 py-2 text-[11px] text-muted-foreground'>
+            {Array.isArray(imgData?.chain) && imgData.chain.length > 0 && (
+              <span className='font-mono'>
+                接力顺序：{imgData.chain.map((c: any) => `${c.provider}(${c.timeout_s}s)`).join(' → ')}
+              </span>
+            )}
+            {imgData?.chat_tiers && (
+              <span className='ml-auto font-mono'>
+                对话分档：fast={imgData.chat_tiers.fast} · smart={imgData.chat_tiers.smart} · deep={imgData.chat_tiers.deep}
+              </span>
+            )}
+          </div>
+        )}
         <div className='grid gap-4 md:grid-cols-2 lg:grid-cols-3'>
           {(imgData?.items || []).map((im: any) => (
             <Card key={im.provider} className={cn('transition-all', im.current && 'border-primary ring-1 ring-primary')}>
@@ -795,8 +810,36 @@ export function ModelsPage() {
                         finally { setBusy('') }
                       }}>{im.fallback ? '当前备用' : '设为备用'}</Button>
                   </div>
-                  <Button size='sm' variant='ghost' className='h-7 text-xs' onClick={() => setImgForm({ ...im, api_key: '', isNew: false })}>编辑</Button>
+                  <div className='flex items-center gap-1'>
+                    <Button size='sm' variant='outline' className='h-7 text-xs' disabled={!!busy}
+                      onClick={async () => {
+                        setBusy('imgtest:' + im.provider)
+                        try {
+                          const r: any = await fmPost('/api/v2/models/images/test', { provider: im.provider }, 130000)
+                          const sec = ((Number(r?.elapsed_ms) || 0) / 1000).toFixed(1)
+                          if (r?.ok) {
+                            const kb = r?.bytes ? ` · ${Math.round(r.bytes / 1024)}KB` : ''
+                            setImgTest((p) => ({ ...p, [im.provider]: { ok: true, text: `正常 ${sec}s${kb}` } }))
+                            toast.success(`${im.provider} 实测成功（${sec}s）`)
+                          } else {
+                            setImgTest((p) => ({ ...p, [im.provider]: { ok: false, text: `失败 ${sec}s` } }))
+                            toast.error(`${im.provider} 实测失败：${r?.error || '未知错误'}`)
+                          }
+                        } catch (e: any) {
+                          setImgTest((p) => ({ ...p, [im.provider]: { ok: false, text: '请求出错' } }))
+                          toast.error(`${im.provider} 实测失败：` + e.message)
+                        } finally {
+                          setBusy('')
+                        }
+                      }}>{busy === 'imgtest:' + im.provider ? '测速中…' : '实测'}</Button>
+                    <Button size='sm' variant='ghost' className='h-7 text-xs' onClick={() => setImgForm({ ...im, api_key: '', isNew: false })}>编辑</Button>
+                  </div>
                 </div>
+                {imgTest[im.provider] && (
+                  <div className={cn('text-[11px] font-mono', imgTest[im.provider].ok ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400')}>
+                    最近实测：{imgTest[im.provider].text}
+                  </div>
+                )}
               </CardContent>
             </Card>
           ))}

@@ -13,6 +13,7 @@ import secrets
 import threading
 import time
 import subprocess
+import sys
 import tomllib
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -618,7 +619,13 @@ def sanitize_error(message: object) -> str:
     return text[:500]
 
 
+def _is_legacy_rpc_disabled(item: object) -> bool:
+    return isinstance(item, dict) and item.get("component") == "rpc" and str(item.get("error") or "") == "Cosmobot RPC 未启用。"
+
+
 def record_error(component: str, error: object, actor: str = "system", path: str | None = None) -> None:
+    if component == "rpc" and str(error) == "Cosmobot RPC 未启用。":
+        return
     item = {
         "component": component,
         "error": sanitize_error(error),
@@ -2011,7 +2018,7 @@ def _percentile_nearest(values: list, pct: float) -> float:
 
 
 def error_stats() -> dict:
-    errors = list(read_state().get("recent_errors", []))
+    errors = [x for x in read_state().get("recent_errors", []) if not _is_legacy_rpc_disabled(x)]
     by_component = {}
     daily = {}
     slow_daily = {}
@@ -2083,9 +2090,9 @@ def log_stream() -> dict:
 def fetch_rpc(method: str, params: dict | None = None, timeout: float | None = None) -> dict:
     """Call one read-only RPC method without exposing the bearer token."""
     if not RPC_ENABLED:
-        result = {"ok": False, "error": "Cosmobot RPC 未启用。"}
-        record_error("rpc", result["error"])
-        return result
+        # 旧 Cosmobot 已下线、现行 fmbot 不依赖此 RPC；未启用是预期状态，
+        # 不记异常、不刷日志（此前每次概览/健康检查调用都刷一条今日异常）。
+        return {"ok": False, "disabled": True, "error": "Cosmobot RPC 未启用。"}
     if not RPC_TOKEN:
         result = {"ok": False, "error": "Cosmobot RPC 已启用，但未配置 FM_RPC_TOKEN。"}
         record_error("rpc", result["error"])
@@ -2286,6 +2293,9 @@ def config_sync_status(snapshot_result: dict) -> dict:
         "applied": False,
         "reason": None,
     }
+    if snapshot_result.get("disabled"):
+        status.update(ok=True, applied=True, reason="旧 Cosmobot RPC 未启用，配置同步不适用。")
+        return status
     if not snapshot_result.get("ok"):
         status.update(ok=False, applied=False, reason=snapshot_result.get("error", "无法读取 Cosmobot 当前配置。"))
         return status
@@ -2429,18 +2439,18 @@ def observability_overview(query: dict) -> dict:
     rpc_tasks = results["rpc_tasks"]
     task_data = rpc_tasks.get("data") if rpc_tasks.get("ok") else None
     entries = task_data.get("entries", []) if isinstance(task_data, dict) else (task_data if isinstance(task_data, list) else [])
-    errors = list(reversed(read_state()["recent_errors"]))[:20]
+    errors = [x for x in reversed(read_state()["recent_errors"]) if not _is_legacy_rpc_disabled(x)][:20]
     return {
         "ok": True,
         "generated_at": time.time(),
         "config_sync": config_sync_status(rpc_snapshot),
-        "rpc": {"ok": rpc_snapshot["ok"] and rpc_tasks["ok"], "reason": None if rpc_snapshot["ok"] and rpc_tasks["ok"] else (rpc_snapshot.get("error") or rpc_tasks.get("error"))},
+        "rpc": ({"ok": True, "disabled": True, "reason": "旧 Cosmobot RPC 未启用，现行 FM 不依赖"} if not RPC_ENABLED else {"ok": rpc_snapshot["ok"] and rpc_tasks["ok"], "reason": None if rpc_snapshot["ok"] and rpc_tasks["ok"] else (rpc_snapshot.get("error") or rpc_tasks.get("error"))}),
         "domain": {"ok": domain_health["ok"] and domain_stats["ok"], "reason": None if domain_health["ok"] and domain_stats["ok"] else (domain_health.get("error") or domain_stats.get("error"))},
         "domain_stats": domain_stats,
         # P2: running 以前是 len(entries)——那是全部条目数（实测 2343），
         # 而真正在跑的只有个位数。现在按标签分类后再统计。
         "tasks": {
-            "ok": rpc_tasks["ok"],
+            "ok": rpc_tasks["ok"] or not RPC_ENABLED,
             # 统计在全量上算，但只带出最近若干条。
             # 机器人这张表是只增不减的流水（实测每小时 +59 条），
             # 全量转发会让这个接口的响应随时间无限膨胀（现在已 567 KB）。
@@ -2474,7 +2484,7 @@ def health_score() -> dict:
     score = (30 if domain_ok else 0) + (25 if len(recent) <= 2 else 15 if len(recent) <= 10 else 0) + (20 if rpc_ok else 0) + config_points + (10 if tasks_ok else 0)
     issues = []
     if not domain_ok: issues.append({"issue":"FM Domain 离线","suggestion":"检查 Domain 容器和数据库连接。"})
-    if not rpc_ok: issues.append({"issue":"Cosmobot RPC 不可用","suggestion":"检查 RPC 服务和令牌配置。"})
+    if RPC_ENABLED and not rpc_ok: issues.append({"issue":"Cosmobot RPC 不可用","suggestion":"检查 RPC 服务和令牌配置。"})
     if len(recent) > 2: issues.append({"issue":f"最近 1 小时有 {len(recent)} 条错误","suggestion":"查看运行状态和审计日志定位失败请求。"})
     if sync.get("saved") and not sync.get("applied"):
         issues.append({
@@ -2981,6 +2991,65 @@ def _collect_models_quota_uncached(force: bool = False) -> dict:
     }
 
 
+def _test_image_provider(provider_name: str = "") -> dict:
+    """对指定（或当前主力）生图通道发极简测试请求，返回耗时与成败状态。"""
+    import base64 as _b64
+    rt_dir = Path("/runtime") if Path("/runtime/config.toml").exists() else Path("/opt/fmbot/legacy-runtime")
+    cfg_p = rt_dir / "config.toml"
+    parsed = tomllib.loads(cfg_p.read_text(encoding="utf-8", errors="ignore")) if cfg_p.exists() else {}
+    llm_sec = parsed.get("llm") if isinstance(parsed.get("llm"), dict) else {}
+    img_map = dict(llm_sec.get("image_provider") or {})
+    try:
+        _ov = json.loads(Path("/data/image-providers-override.json").read_text(encoding="utf-8"))
+        if isinstance(_ov, dict):
+            for _k, _v in _ov.items():
+                if isinstance(_v, dict):
+                    img_map[_k] = {**(img_map.get(_k) or {}), **_v}
+    except Exception:
+        pass
+    target = (provider_name or "").strip()
+    if not target:
+        for d in (Path("/data"), rt_dir):
+            f = d / "image-model-selection"
+            if f.exists() and f.read_text(encoding="utf-8", errors="ignore").strip():
+                target = f.read_text(encoding="utf-8", errors="ignore").strip()
+                break
+    prof = img_map.get(target)
+    if not isinstance(prof, dict):
+        return {"ok": False, "provider": target, "error": f"未找到生图通道：{target}"}
+    base_url = str(prof.get("base_url") or "").rstrip("/")
+    model = str(prof.get("model") or "")
+    key = str(prof.get("api_key") or "")
+    if not base_url:
+        return {"ok": False, "provider": target, "model": model, "error": "缺少 base_url"}
+    url = base_url + ("/images/generations" if base_url.endswith("/v1") else "/v1/images/generations")
+    timeout_s = 120.0 if target == "Codex" else 45.0
+    headers = {"Content-Type": "application/json", "User-Agent": "fm-admin/1.0"}
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    t0 = time.monotonic()
+    try:
+        req = Request(
+            url,
+            data=json.dumps({"model": model, "prompt": "a tiny minimal white cat icon", "n": 1, "size": "1024x1024"}).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        with urlopen(req, timeout=timeout_s) as resp:
+            body = json.loads(resp.read().decode("utf-8", errors="ignore") or "{}")
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        d0 = (body.get("data") or [{}])[0] if isinstance(body.get("data"), list) and body.get("data") else {}
+        b64_s = str(d0.get("b64_json") or "") if isinstance(d0, dict) else ""
+        img_u = str((d0.get("url") if isinstance(d0, dict) else "") or body.get("url") or "")
+        n_bytes = len(_b64.b64decode(b64_s)) if b64_s else 0
+        if not n_bytes and not img_u:
+            return {"ok": False, "provider": target, "model": model, "elapsed_ms": elapsed_ms, "error": "返回体不含图片数据"}
+        return {"ok": True, "provider": target, "model": model, "elapsed_ms": elapsed_ms, "bytes": n_bytes, "has_url": bool(img_u)}
+    except Exception as exc:
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        return {"ok": False, "provider": target, "model": model, "elapsed_ms": elapsed_ms, "error": str(exc)[:220]}
+
+
 def _collect_image_providers_quota() -> dict:
     """采集所有生图通道配置及实时余额（60 秒缓存，切换/保存时失效）。"""
     if _IMG_CACHE["data"] is not None and time.time() - _IMG_CACHE["ts"] < 60:
@@ -3066,7 +3135,49 @@ def _collect_image_providers_quota_uncached() -> dict:
             "current": name == cur_sel,
             "fallback": name == fb_sel,
         })
-    return {"current": cur_sel, "fallback": fb_sel, "items": items}
+    order: list[str] = []
+    for _n in (cur_sel, fb_sel, "Gemini", "BCF", "WeiLai", "Codex", *sorted(img_map.keys())):
+        if _n and _n not in order and _n in img_map:
+            order.append(_n)
+    chain = [
+        {
+            "rank": idx + 1,
+            "provider": _n,
+            "model": str((img_map.get(_n) or {}).get("model") or ""),
+            "timeout_s": 120 if _n == "Codex" else 45,
+        }
+        for idx, _n in enumerate(order)
+    ]
+    chat_tiers = {"smart": "gemini-4-neon-medium", "deep": "gemini-4-neon-high", "fast": "gemini-4-hydrogen-low"}
+    try:
+        import sqlite3 as _sq3
+        _fdb = os.environ.get("FM_ACTIVE_BOT_DB", "/fmbot-data/fmbot.db")
+        if os.path.isfile(_fdb):
+            _conn = _sq3.connect(f"file:{_fdb}?mode=ro&immutable=1", uri=True, timeout=3)
+            try:
+                _row = _conn.execute("SELECT value FROM kv_state WHERE key='model_catalog:v1'").fetchone()
+            finally:
+                _conn.close()
+            if _row and _row[0]:
+                _cat = json.loads(_row[0])
+                _sel_id = str((_cat.get("selected") or {}).get("smart") or "")
+                _prof = (_cat.get("profiles") or {}).get(_sel_id) or {}
+                _sm = str(_prof.get("model") or "").strip()
+                if _sm:
+                    chat_tiers["smart"] = _sm
+                    if _sm.endswith("-medium"):
+                        chat_tiers["deep"] = _sm[:-len("-medium")] + "-high"
+                    elif _sm.endswith("-low"):
+                        chat_tiers["deep"] = _sm[:-len("-low")] + "-high"
+                    else:
+                        chat_tiers["deep"] = _sm
+                _fid = str((_cat.get("selected") or {}).get("fast") or "")
+                _fprof = (_cat.get("profiles") or {}).get(_fid) or {}
+                if _fprof.get("model"):
+                    chat_tiers["fast"] = str(_fprof["model"])
+    except Exception:
+        pass
+    return {"current": cur_sel, "fallback": fb_sel, "items": items, "chain": chain, "chat_tiers": chat_tiers}
 
 
 _TAVILY_QUOTA_CACHE: dict = {"ts": 0.0, "cooldown_until": 0.0, "items": []}
@@ -4973,6 +5084,8 @@ class Api(BaseHTTPRequestHandler):
             elif route == "ops/cron":
                 # v4：只读 crontab（解析成 schedule/command）+ 15s 缓存；cron_set 未实现→501
                 data = v4.ops_cron_list(arg("wait", "1"), arg("force"))
+            elif route == "ops/audit":
+                data = v2.ops_audit_summary()
             elif route == "ops/result":
                 data = v2.ops_result_view(arg("request_id"))
             elif route == "ops/rollback":
@@ -5605,6 +5718,14 @@ class Api(BaseHTTPRequestHandler):
                 data = json.loads(urlopen(req, timeout=6.0).read().decode("utf-8"))
             elif route == "models/images":
                 data = _collect_image_providers_quota()
+            elif route == "models/images/test":
+                if self.command != "POST":
+                    method_not_allowed("POST")
+                    return
+                if not self.require_admin():
+                    return
+                payload = self.read_json() or {}
+                data = _test_image_provider(str(payload.get("provider") or ""))
             elif route == "models/images/select":
                 if self.command != "POST":
                     method_not_allowed("POST")
@@ -6623,7 +6744,7 @@ class Api(BaseHTTPRequestHandler):
         if str(self.headers.get("If-None-Match") or "") == _etag and candidate.suffix.lower() != ".html" and candidate.name != "version.json":
             self.send_response(HTTPStatus.NOT_MODIFIED)
             self.send_header("ETag", _etag)
-            self.send_header("Cache-Control", "public, max-age=31536000, immutable" if candidate.parent.name == "fm-assets" else "public, max-age=86400")
+            self.send_header("Cache-Control", "no-store" if _stat.st_size == 0 else ("public, max-age=31536000, immutable" if candidate.parent.name == "fm-assets" else "public, max-age=86400"))
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
@@ -6668,6 +6789,9 @@ class Api(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
             self.send_header("Pragma", "no-cache")
             self.send_header("Expires", "0")
+        elif _stat.st_size == 0:
+            # 0 字节文件绝不长缓存：曾有空 bundle 带 immutable 被浏览器缓存一年致黑屏。
+            self.send_header("Cache-Control", "no-store")
         elif candidate.parent.name == "fm-assets":
             self.send_header("Cache-Control", "public, max-age=31536000, immutable")
         elif candidate.parent.name == "images":
@@ -6816,13 +6940,23 @@ def _feed_nightly_experience() -> None:
         print(f"[forge-feed] fed {len(lessons)} lessons from {ran_at}", flush=True)
 
 
+class _QuietThreadingHTTPServer(ThreadingHTTPServer):
+    """Suppress noisy tracebacks when browsers drop keep-alive sockets mid-response."""
+
+    def handle_error(self, request, client_address) -> None:
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError, TimeoutError)):
+            return
+        super().handle_error(request, client_address)
+
+
 def main() -> None:
     host = os.environ.get("FM_ADMIN_HOST", "127.0.0.1")
     port = int(os.environ.get("FM_ADMIN_PORT", "8090"))
     read_auth()
     threading.Thread(target=_nightly_feed_loop, daemon=True, name="nightly-feed").start()
     print(f"FM Control Center listening on http://{host}:{port}", flush=True)
-    srv = ThreadingHTTPServer((host, port), Api)
+    srv = _QuietThreadingHTTPServer((host, port), Api)
     srv.daemon_threads = True
     srv.serve_forever()
 

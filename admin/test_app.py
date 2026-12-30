@@ -2,6 +2,7 @@ import json
 import os
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -17,6 +18,9 @@ class AdminApiTest(unittest.TestCase):
         self.old_auth = app.AUTH_PATH
         app.STATE_PATH = Path(self.tmp.name) / "state.json"
         app.AUTH_PATH = Path(self.tmp.name) / "auth.json"
+        if hasattr(app, "_STATE_MEM"):
+            app._STATE_MEM["recent_errors"] = None
+            app._STATE_MEM["audit"] = None
         salt = "testsalt"
         app.AUTH_PATH.write_text(json.dumps({
             "admin_username": "admin",
@@ -84,7 +88,7 @@ class AdminApiTest(unittest.TestCase):
                 return {"ok": False, "error": "RPC timeout"}
             return {"ok": True, "data": {"entries": []}}
 
-        with patch.object(app, "fetch_domain", side_effect=domain), patch.object(app, "fetch_rpc", side_effect=rpc):
+        with patch.object(app, "RPC_ENABLED", True), patch.object(app, "fetch_domain", side_effect=domain), patch.object(app, "fetch_rpc", side_effect=rpc):
             status, payload = self.request("GET", "/api/observability/overview")
         self.assertEqual(status, 200)
         self.assertTrue(payload["ok"])
@@ -244,6 +248,40 @@ class AdminApiTest(unittest.TestCase):
             status, rolled_back = self.request("POST", "/api/runtime/config/rollback", {"version_id": version_id})
         self.assertEqual(status, 200)
         self.assertIn("version_id", rolled_back)
+
+
+    def test_backup_prefers_active_fmbot_db_and_ops_audit(self):
+        import api_v2
+        import sqlite3
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            active_db = tdp / "fmbot.db"
+            conn = sqlite3.connect(str(active_db))
+            conn.execute("CREATE TABLE traces (created_at REAL, sender_name TEXT, prompt TEXT, provider TEXT, duration_ms INTEGER)")
+            conn.execute("CREATE TABLE tool_calls (created_at REAL, tool TEXT, ok INTEGER, error TEXT)")
+            now = time.time()
+            conn.execute("INSERT INTO traces VALUES (?, 'u', 'hi', 'agy:neon', 5000)", (now,))
+            conn.execute("INSERT INTO traces VALUES (?, 'u', 'slow q', 'agy:neon', 31000)", (now,))
+            conn.execute("INSERT INTO tool_calls VALUES (?, 'web_search', 0, 'timeout')", (now,))
+            conn.commit()
+            conn.close()
+            bak_dir = tdp / "backups"
+            audit_md = tdp / "daily_audit_latest.md"
+            audit_md.write_text("# audit test", encoding="utf-8")
+            with patch.object(api_v2, "ACTIVE_BOT_DB", str(active_db)), patch.object(
+                api_v2, "BACKUP_DIR", str(bak_dir)
+            ), patch.object(api_v2, "DAILY_AUDIT_PATH", str(audit_md)):
+                res = api_v2.backup_create_bot("tester")
+                self.assertTrue(res["file"].startswith("fmbot-"))
+                self.assertTrue(res["verify"]["ok"])
+                lst = api_v2.backup_list()
+                self.assertEqual((lst.get("backups") or lst.get("items"))[0]["db"], "bot")
+                aud = api_v2.ops_audit_summary()
+                self.assertEqual(aud["reply_count_24h"], 2)
+                self.assertEqual(aud["tool_failed_24h"], 1)
+                self.assertEqual(len(aud["slow_traces"]), 1)
+                self.assertIn("audit test", aud["audit_markdown"])
 
 
 if __name__ == "__main__":

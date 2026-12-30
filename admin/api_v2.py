@@ -32,6 +32,8 @@ except ModuleNotFoundError:  # pragma: no cover - 老版本 Python 兜底
 
 RUNTIME = "/runtime"
 BOT_DB = os.path.join(RUNTIME, "cosmobot.sqlite3")
+ACTIVE_BOT_DB = os.environ.get("FM_ACTIVE_BOT_DB", "/fmbot-data/fmbot.db")
+DAILY_AUDIT_PATH = os.environ.get("FM_DAILY_AUDIT", "/fmbot-data/workspace/daily_audit_latest.md")
 HUMANLIKE_DIR = os.path.join(RUNTIME, "humanlike")
 GROUP_ALIASES_FILE = "/data/group_aliases.json"
 
@@ -2403,7 +2405,7 @@ def config_toml_read() -> dict:
         "chat_providers": sorted(((parsed or {}).get("llm") or {}).get("chat_provider", {}).keys())
         if isinstance(parsed, dict) else [],
         "backups": _list_runtime_backups(CONFIG_TOML_PATH + ".bak-admin-", 10),
-        "restart_required_hint": "config.toml 由 bot 启动时加载；保存后需重启 fm-cosmobot 才会生效（POST /api/v2/deploy/act action=restart）。",
+        "restart_required_hint": "config.toml 由 bot 启动时加载；保存后需重启 fmbot.service 才会生效（POST /api/v2/deploy/act action=restart）。",
     }
 
 
@@ -2516,7 +2518,7 @@ def config_toml_write(content: object, actor: str = "admin") -> dict:
         "mode": oct(os.stat(CONFIG_TOML_PATH).st_mode & 0o777),
         "restart_required": True,
         "applied": False,
-        "note": "已备份并校验；config.toml 在 bot 启动时加载，需要重启 fm-cosmobot 生效（POST /api/v2/deploy/act {\"action\":\"restart\"}）。",
+        "note": "已备份并校验；config.toml 在 bot 启动时加载，需要重启 fmbot.service 生效（POST /api/v2/deploy/act {\"action\":\"restart\"}）。",
     }
 
 
@@ -3998,14 +4000,14 @@ def backup_list() -> dict:
         names = []
     now = time.time()
     for name in names:
-        if not name.endswith(".sqlite3"):
+        if not name.endswith((".sqlite3", ".db")):
             continue
         path = os.path.join(BACKUP_DIR, name)
         try:
             stat = os.stat(path)
         except OSError:
             continue
-        database = "bot" if name.startswith("cosmobot") else "domain" if name.startswith("fm-domain") else "other"
+        database = "bot" if name.startswith(("fmbot-", "cosmobot")) else "domain" if name.startswith("fm-domain") else "other"
         items.append({
             "file": name,
             "path": path,
@@ -4043,18 +4045,21 @@ def backup_create_bot(actor: str = "admin") -> dict:
         os.makedirs(BACKUP_DIR, exist_ok=True)
     except OSError as exc:
         raise ApiError("无法创建备份目录 " + BACKUP_DIR + "：" + str(exc), 500)
+    use_active = os.path.isfile(ACTIVE_BOT_DB)
+    src_db = ACTIVE_BOT_DB if use_active else BOT_DB
+    prefix = "fmbot-" if use_active else "cosmobot-"
     try:
-        source_size = os.path.getsize(BOT_DB)
+        source_size = os.path.getsize(src_db)
         free = shutil.disk_usage(BACKUP_DIR).free
     except OSError as exc:
         raise ApiError("读取数据库/磁盘信息失败：" + str(exc), 500)
     if free < source_size * 1.3 + 50 * 1024 * 1024:
         raise ApiError("磁盘剩余空间不足：%s，备份需要约 %s" % (_human_size(free), _human_size(source_size * 1.3)), 507)
-    name = "cosmobot-" + _stamp() + ".sqlite3"
+    name = prefix + _stamp() + ".sqlite3"
     path = os.path.join(BACKUP_DIR, name)
     started = time.time()
     try:
-        source = _bot_db()
+        source = _open_sqlite_ro_compat(src_db, timeout=30) if use_active else _bot_db()
         try:
             target = sqlite3.connect(path, timeout=30)
             try:
@@ -4073,10 +4078,10 @@ def backup_create_bot(actor: str = "admin") -> dict:
     verify = _verify_sqlite_file(path)
     if not verify["ok"]:
         raise ApiError("备份文件校验失败：%s（文件保留：%s）" % (verify.get("error") or "未知", path), 500)
-    pruned = _prune_dir_backups("cosmobot-", 5, keep_name=name)
+    pruned = _prune_dir_backups(prefix, 5, keep_name=name)
     return {
         "db": "bot",
-        "source": BOT_DB,
+        "source": src_db,
         "path": path,
         "file": name,
         "size": size,
@@ -4501,3 +4506,115 @@ def apifuli_nightly_update(payload) -> dict:
         with open(APIFULI_NIGHTLY_TRIGGER, "w") as f:
             f.write("run")
     return apifuli_nightly_status()
+
+
+def _open_sqlite_ro_compat(db_path: str, timeout: float = 10.0) -> sqlite3.Connection:
+    """Open SQLite read-only, falling back to immutable=1 when directory is mounted read-only (WAL)."""
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=timeout)
+        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+        return conn
+    except sqlite3.OperationalError:
+        return sqlite3.connect(f"file:{db_path}?mode=ro&immutable=1", uri=True, timeout=timeout)
+
+
+def ops_audit_summary() -> dict:
+    """GET /api/v2/ops/audit：每日自查简报 + 哨兵告警 + 近 24h 工具报错与慢对话。"""
+    now = time.time()
+    since = now - 86400
+    audit_md = ""
+    audit_mtime = 0
+    try:
+        if os.path.isfile(DAILY_AUDIT_PATH):
+            with open(DAILY_AUDIT_PATH, encoding="utf-8", errors="ignore") as f:
+                audit_md = f.read(16000)
+            audit_mtime = int(os.path.getmtime(DAILY_AUDIT_PATH))
+    except OSError:
+        pass
+
+    sentinel_alerts: list[dict] = []
+    sentinel_ok = False
+    try:
+        from urllib.request import urlopen as _uopen
+        with _uopen("http://172.20.0.1:18788/sentinel", timeout=2.5) as resp:
+            sj = json.loads(resp.read().decode("utf-8", errors="ignore") or "{}")
+        if isinstance(sj, dict):
+            sentinel_ok = True
+            act = sj.get("active") if isinstance(sj.get("active"), dict) else {}
+            for k, v in act.items():
+                if isinstance(v, dict):
+                    ts_v = int(v.get("ts") or 0)
+                    sentinel_alerts.append({
+                        "key": str(k),
+                        "msg": str(v.get("msg") or k),
+                        "ts": ts_v,
+                        "ts_text": time.strftime("%Y-%m-%d %H:%M", time.localtime(ts_v)) if ts_v else "",
+                    })
+    except Exception:
+        sentinel_ok = False
+
+    stats: dict = {
+        "reply_count_24h": 0,
+        "avg_ms_24h": 0,
+        "tool_total_24h": 0,
+        "tool_failed_24h": 0,
+        "tool_errors_top": [],
+        "slow_traces": [],
+        "db_ok": False,
+    }
+    if os.path.isfile(ACTIVE_BOT_DB):
+        try:
+            conn = _open_sqlite_ro_compat(ACTIVE_BOT_DB, timeout=5)
+            try:
+                row = conn.execute(
+                    "SELECT COUNT(*), AVG(duration_ms) FROM traces WHERE created_at >= ?",
+                    (since,),
+                ).fetchone()
+                stats["reply_count_24h"] = int(row[0] or 0)
+                stats["avg_ms_24h"] = int(round(row[1] or 0))
+                trow = conn.execute(
+                    "SELECT COUNT(*), SUM(CASE WHEN ok=0 THEN 1 ELSE 0 END) FROM tool_calls WHERE created_at >= ?",
+                    (since,),
+                ).fetchone()
+                stats["tool_total_24h"] = int(trow[0] or 0)
+                stats["tool_failed_24h"] = int(trow[1] or 0)
+                errs = conn.execute(
+                    "SELECT tool, COUNT(*) AS cnt, MAX(error) FROM tool_calls "
+                    "WHERE created_at >= ? AND ok=0 GROUP BY tool ORDER BY cnt DESC LIMIT 5",
+                    (since,),
+                ).fetchall()
+                stats["tool_errors_top"] = [
+                    {"tool": str(r[0]), "count": int(r[1]), "sample_error": str(r[2] or "")[:160]}
+                    for r in errs
+                ]
+                slows = conn.execute(
+                    "SELECT created_at, sender_name, prompt, provider, duration_ms FROM traces "
+                    "WHERE created_at >= ? AND duration_ms >= 25000 ORDER BY duration_ms DESC LIMIT 5",
+                    (since,),
+                ).fetchall()
+                stats["slow_traces"] = [
+                    {
+                        "at": int(r[0] or 0),
+                        "at_text": time.strftime("%m-%d %H:%M", time.localtime(float(r[0] or 0))),
+                        "sender": str(r[1] or ""),
+                        "prompt": str(r[2] or "").replace("\n", " ")[:60],
+                        "provider": str(r[3] or ""),
+                        "duration_ms": int(r[4] or 0),
+                    }
+                    for r in slows
+                ]
+                stats["db_ok"] = True
+            finally:
+                conn.close()
+        except Exception as exc:
+            stats["db_error"] = str(exc)[:140]
+
+    return {
+        "ok": True,
+        "audit_markdown": audit_md,
+        "audit_updated_at": audit_mtime,
+        "audit_updated_text": time.strftime("%Y-%m-%d %H:%M", time.localtime(audit_mtime)) if audit_mtime else "",
+        "sentinel_ok": sentinel_ok,
+        "sentinel_alerts": sentinel_alerts,
+        **stats,
+    }
